@@ -66,6 +66,22 @@ def _truthiness_terms(node):
         yield node
 
 
+def _field_root(target):
+    if (
+        isinstance(target, ast.Call)
+        and isinstance(target.func, ast.Attribute)
+        and target.func.attr in {"get", "pop"}
+        and 1 <= len(target.args) <= 2
+        and not target.keywords
+        and all(isinstance(arg, ast.Constant) for arg in target.args)
+        and isinstance(target.args[0].value, str)
+    ):
+        target = target.func.value
+    while isinstance(target, ast.Attribute):
+        target = target.value
+    return target if isinstance(target, ast.Name) else None
+
+
 def _field_bindings(fields):
     if not isinstance(fields, dict) or not fields:
         raise ValueError("fields must be a non-empty map of input names to Python expressions")
@@ -84,11 +100,11 @@ def _field_bindings(fields):
         )
         if length_binding:
             target = node.args[0]
-        root = target
-        while isinstance(root, ast.Attribute):
-            root = root.value
-        if not isinstance(root, ast.Name):
-            raise ValueError("field expressions must be names, attributes, or len() of those")
+        if (root := _field_root(target)) is None:
+            raise ValueError(
+                "field expressions must be names, attributes, literal-key get()/pop() lookups, "
+                "or len() of those"
+            )
         expression_key = ast.unparse(node)
         expressions.setdefault(expression_key, []).append(field)
         roots[expression_key] = root.id
@@ -102,8 +118,8 @@ def python_numeric_boundaries(
 ) -> dict[str, list[int | float]]:
     """Return cutoff hints for explicit numeric value and sequence length bindings.
 
-    Bindings are names, attribute paths, or len() of either. The function reads
-    simple comparisons, truthiness guards, and constant indexing. The caller
+    Bindings are names, attribute paths, literal-key lookups, or lengths of those.
+    The function reads comparisons, truthiness guards, fallback operands, and indexing. The caller
     supplies the finite test domain and verifies the observed behavior.
     """
     expressions, lengths, _ = _field_bindings(fields)
@@ -134,6 +150,12 @@ def python_numeric_boundaries(
             for condition in _truthiness_terms(node.test):
                 add(expressions, condition, 0)
                 add(lengths, condition, 0)
+        elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            # Only operands before the last one are tested for truthiness by or.
+            for operand in node.values[:-1]:
+                for condition in _truthiness_terms(operand):
+                    add(expressions, condition, 0)
+                    add(lengths, condition, 0)
         elif isinstance(node, ast.Subscript):
             index = _number(node.slice)
             if type(index) is int:

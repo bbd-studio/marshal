@@ -120,3 +120,34 @@ def choose(amount, capacity, heads, ceiling):
     assert python_numeric_comparison_pairs(source, "choose", bindings) == [
         ["capacity", "runtime_limit"]
     ]
+
+
+def test_fallbacks_offer_zero_for_nonfinal_operands_and_lookup_lengths():
+    source = """
+def choose(count, tail, first, opts):
+    count = count or 10
+    budget = opts.get("tokens") or first or tail
+    config = opts.pop("processor", None) or {}
+    final = another or tail
+    return budget, config, final, count
+"""
+    fields = {
+        "rounds": "count",
+        "last": "tail",
+        "backup": "first",
+        "tokens": 'opts.get("tokens")',
+        "processor_items": "len(opts.pop('processor', None))",
+    }
+    assert python_numeric_boundaries(source, "choose", fields) == {
+        "backup": [0],
+        "processor_items": [0],
+        "rounds": [0],
+        "tokens": [0],
+    }
+
+
+def test_lookup_bindings_require_literal_keys_and_a_simple_receiver():
+    source = "def f(data, key): return data.get(key) or 12"
+    for binding in ("data.get(key)", "data.pop('x', other())", "call().get('x')"):
+        with pytest.raises(ValueError, match="literal-key"):
+            python_numeric_boundaries(source, "f", {"values": binding})

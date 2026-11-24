@@ -410,9 +410,11 @@ limit to the expanded grid. This works for both individual and paired test plans
 
 Use `python-boundaries source.py PackageClass.method fields.json` to generate threshold hints from
 a supplied Python function or method. The fields file maps plan field names to names, attribute
-paths, or lengths, such as `{"count":"n","batch_size":"len(items)"}`. This command parses source
-without executing it. It recognizes literal comparisons, truthiness guards, length-related
-presence checks and constant indexing. Pass its JSON output to `--numeric-boundaries`; the
+paths, literal-key `get()` or `pop()` calls, or their lengths, such as
+`{"count":"n","batch_size":"len(items)","tokens":"usage.get('completion_tokens')"}`. This command
+parses source without executing it. It recognizes literal comparisons, truthiness guards,
+nonfinal operands in `or` fallbacks, length-related presence checks and constant indexing.
+A zero hint from a fallback calls for a behavior check. It does not establish that the default is wrong. Pass its JSON output to `--numeric-boundaries`; the
 planner still needs the test domain and any permitted integer ranges. Python callers can use
 `marshal_core.review_python_boundaries.python_numeric_boundaries`.
 
