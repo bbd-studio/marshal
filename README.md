@@ -337,6 +337,11 @@ equality. Every element must have the selector field. Matching elements must sat
 numeric relation, including having both numeric operands present. A result with no matching
 elements passes and reports zero matches.
 
+Set `"compare_previous":true` on a relation with `for_each` to compare the current element's
+left operand with the previous matching element's right operand. For example, use `"/sequence"`
+for both operands and `">="` to check nondecreasing order across a stream. Fewer than two matches
+produce no pairs. A failure identifies both array elements.
+
 When the tested operation raises, record
 `{"status":"raised","exception_type":"ValueError","message":"optional text"}`.
 For a check that expects an exception, provide `expected_exception` in place of `expected`.

@@ -325,6 +325,7 @@ class NumericRelation(BaseModel):
     right: NumericOperand
     for_each: str | None = None
     where: NumericRelationSelector | None = None
+    compare_previous: bool = False
 
     @field_validator("for_each")
     @classmethod
@@ -332,9 +333,11 @@ class NumericRelation(BaseModel):
         return _validate_relation_pointer(pointer) if pointer is not None else None
 
     @model_validator(mode="after")
-    def validate_selector_scope(self):
+    def validate_collection_options(self):
         if self.where is not None and self.for_each is None:
             raise ValueError("numeric relation where requires for_each")
+        if self.compare_previous and self.for_each is None:
+            raise ValueError("numeric relation compare_previous requires for_each")
         return self
 
     @field_validator("left", "right")
@@ -1003,9 +1006,11 @@ def _numeric_operand(value: JsonValue, operand: NumericOperand) -> tuple[Fractio
     return aggregate, f"sum {_preview(str(aggregate))} from {count} members"
 
 
-def _evaluate_relation(value: JsonValue, relation: NumericRelation) -> tuple[str, str]:
-    left, left_evidence = _numeric_operand(value, relation.left)
-    right, right_evidence = _numeric_operand(value, relation.right)
+def _evaluate_relation(
+    left_value: JsonValue, right_value: JsonValue, relation: NumericRelation
+) -> tuple[str, str]:
+    left, left_evidence = _numeric_operand(left_value, relation.left)
+    right, right_evidence = _numeric_operand(right_value, relation.right)
     evidence = (
         f"Numeric relation {_operand_label(relation.left)} "
         f"{relation.operator} {_operand_label(relation.right)}. "
@@ -1029,6 +1034,7 @@ def _evaluate_collection(
     collection_path = _decode_pointer(pointer)
     selector = relation.where
     matched = 0
+    previous: tuple[int, JsonValue] | None = None
     for index, item in enumerate(collection):
         if selector is not None:
             selected = _matches_selector(item, selector)
@@ -1037,10 +1043,30 @@ def _evaluate_collection(
             if not selected:
                 continue
         matched += 1
-        status, evidence = _evaluate_relation(item, relation)
+        right_value = item
+        previous_index = None
+        if relation.compare_previous:
+            prior = previous
+            previous = index, item
+            if prior is None:
+                continue
+            previous_index, right_value = prior
+        status, evidence = _evaluate_relation(item, right_value, relation)
         if status == "fail":
             location = _encode_pointer((*collection_path, str(index)))
+            if previous_index is not None:
+                earlier = _encode_pointer((*collection_path, str(previous_index)))
+                return "fail", (
+                    f"Relation failed at {_preview(json.dumps(location))} "
+                    f"with previous element {_preview(json.dumps(earlier))}. {evidence}"
+                )
             return "fail", f"Relation failed at {_preview(json.dumps(location))}. {evidence}"
+    if relation.compare_previous:
+        return (
+            "pass",
+            f"Relation held for {max(0, matched - 1)} consecutive pairs among {matched} "
+            f"matching array elements at {_preview(json.dumps(pointer))}.",
+        )
     if selector is not None:
         return (
             "pass",
@@ -1061,7 +1087,7 @@ def _observe_relation(
         status = "fail"
         evidence = f"Expected a result with numeric fields. Observed {_describe_outcome(observed)}."
     elif relation.for_each is None:
-        status, evidence = _evaluate_relation(observed.value, relation)
+        status, evidence = _evaluate_relation(observed.value, observed.value, relation)
     else:
         status, evidence = _evaluate_collection(observed.value, relation, relation.for_each)
     return CheckObservation(
@@ -1076,6 +1102,8 @@ def _observe_relation(
 def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity) -> str:
     if isinstance(check, _NumericRelationIdentity):
         policy = check.relation.model_dump(exclude_none=True)
+        if not check.relation.compare_previous:
+            policy.pop("compare_previous")
         if check.relation.where is not None:
             policy["where"] = check.relation.where.model_dump()
         for name, operand in (("left", check.relation.left), ("right", check.relation.right)):

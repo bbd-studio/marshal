@@ -1681,3 +1681,82 @@ def test_filtered_count_selector_changes_definition_in_independent_reports():
     result = merge_value_runs("patch", base, run("head", False))
     assert compare_checks(result.checks)["incomparable"] == ["count"]
     assert result.checks[0].head.status == "fail"
+
+
+def test_numeric_relations_compare_consecutive_selected_items_and_locate_both():
+    from marshal_core.review_values import NumericRelationCheck
+
+    events = [
+        {"kind": "read", "index": 1},
+        {"kind": "note"},
+        {"kind": "read", "index": 2},
+    ]
+
+    def check(label, rows):
+        return NumericRelationCheck.model_validate(
+            {
+                "id": label,
+                "title": label,
+                "relation": {
+                    "for_each": "/stream",
+                    "where": {"path": "/kind", "equals": "read"},
+                    "left": "/index",
+                    "operator": ">=",
+                    "right": "/index",
+                    "compare_previous": True,
+                },
+                "base": {"status": "observed", "value": {"stream": events}},
+                "head": {"status": "observed", "value": {"stream": rows}},
+            }
+        )
+
+    report = compare_checks(
+        evidence(
+            [
+                check("reordered", events[::-1]),
+                check("one", events[:2]),
+                check("missing", [events[0], events[1], {"kind": "read"}]),
+                check("unknown-kind", [events[0], {}, events[2]]),
+            ]
+        ).checks
+    )
+    assert report["regressions"] == ["reordered", "missing", "unknown-kind"]
+    assert (
+        'at "/stream/2" with previous element "/stream/0"'
+        in report["comparisons"][0]["head"]["evidence"]
+    )
+    assert "0 consecutive pairs among 1" in report["comparisons"][1]["head"]["evidence"]
+
+
+def test_previous_relation_requires_a_collection_and_binds_to_the_rule():
+    from marshal_core.review_values import NumericRelation, NumericRelationRunCheck
+
+    with pytest.raises(ValueError, match="compare_previous requires for_each"):
+        NumericRelation(left="/number", operator=">=", right="/number", compare_previous=True)
+
+    def run(revision, compare_previous):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                NumericRelationRunCheck(
+                    id="range",
+                    title="range",
+                    definition_sha256="b" * 64,
+                    relation=NumericRelation(
+                        for_each="/segments",
+                        left="/start",
+                        operator=">=",
+                        right="/end",
+                        compare_previous=compare_previous,
+                    ),
+                    observation=ObservedValue(
+                        value={"segments": [{"start": 1, "end": 2}, {"start": 2, "end": 3}]}
+                    ),
+                )
+            ],
+        )
+
+    base = run("base", True)
+    assert merge_value_runs("patch", base, run("head", True)).checks[0].head.status == "pass"
+    drift = merge_value_runs("patch", base, run("head", False))
+    assert compare_checks(drift.checks)["incomparable"] == ["range"]
