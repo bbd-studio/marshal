@@ -275,11 +275,26 @@ class NumericArrayCount(BaseModel):
         return _validate_relation_pointer(pointer)
 
 
-NumericOperand = str | NumericSum | NumericArraySum | NumericArrayCount
+class NumericArrayExtreme(BaseModel):
+    """Select the minimum or maximum numeric value from an array."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    extreme: Literal["min", "max"]
+    array: str
+    item: str = ""
+
+    @field_validator("array", "item")
+    @classmethod
+    def validate_pointer(cls, pointer: str) -> str:
+        return _validate_relation_pointer(pointer)
+
+
+NumericOperand = str | NumericSum | NumericArraySum | NumericArrayCount | NumericArrayExtreme
 
 
 class NumericRelation(BaseModel):
-    """Compare numeric fields, exact sums, or array counts."""
+    """Compare numeric fields and aggregates within one observed output."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -873,12 +888,41 @@ def _numeric_array_count(
     return Fraction(len(first_indices)), evidence
 
 
+def _numeric_array_extreme(
+    value: JsonValue, operand: NumericArrayExtreme
+) -> tuple[Fraction | None, str]:
+    items = _follow_pointer(value, operand.array)
+    if not isinstance(items, list) or not items:
+        explanation = "empty array" if items == [] else _relation_value(items)
+        return None, f"expected a nonempty array at {operand.array!r}, got {explanation}"
+    array_path = _decode_pointer(operand.array)
+    item_path = _decode_pointer(operand.item)
+    before = operator.lt if operand.extreme == "min" else operator.gt
+    chosen = None
+    selected_index = 0
+    for index, entry in enumerate(items):
+        number = _follow_pointer(entry, operand.item)
+        if not _is_finite_number(number):
+            location = _encode_pointer((*array_path, str(index), *item_path))
+            return (
+                None,
+                f"non-numeric member at {_preview(json.dumps(location))} ({_relation_value(number)})",
+            )
+        exact = Fraction(str(number))
+        if chosen is None or before(exact, chosen):
+            chosen, selected_index = exact, index
+    location = _encode_pointer((*array_path, str(selected_index), *item_path))
+    return chosen, f"{operand.extreme} {_preview(str(chosen))} at {_preview(json.dumps(location))}"
+
+
 def _numeric_operand(value: JsonValue, operand: NumericOperand) -> tuple[Fraction | None, str]:
     if isinstance(operand, str):
         item = _follow_pointer(value, operand)
         return (Fraction(str(item)) if _is_finite_number(item) else None, _relation_value(item))
     if isinstance(operand, NumericArrayCount):
         return _numeric_array_count(value, operand)
+    if isinstance(operand, NumericArrayExtreme):
+        return _numeric_array_extreme(value, operand)
     if isinstance(operand, NumericSum):
         items = ((path, _follow_pointer(value, path)) for path in operand.sum)
     else:

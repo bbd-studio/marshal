@@ -1439,3 +1439,82 @@ def test_relative_tolerance_zero_reference_and_policy_drift_in_independent_runs(
     assert compare_checks(merge_value_runs("patch", base, run("head", 1e-4, 0.0)).checks)[
         "incomparable"
     ] == ["r"]
+
+
+def test_numeric_array_extremes_check_exact_limits_and_locate_the_first_extreme():
+    from marshal_core.review_values import NumericRelationCheck
+
+    large = 2**70
+    base = {"samples/list": [{"bytes": large - 1}, {"bytes": large}], "budget": large}
+
+    def check(name, rows, extreme="max", operator="<="):
+        return NumericRelationCheck.model_validate(
+            {
+                "id": name,
+                "title": name,
+                "relation": {
+                    "left": {"extreme": extreme, "array": "/samples~1list", "item": "/bytes"},
+                    "operator": operator,
+                    "right": "/budget",
+                },
+                "base": {"status": "observed", "value": base},
+                "head": {"status": "observed", "value": {"samples/list": rows, "budget": large}},
+            }
+        )
+
+    result = compare_checks(
+        evidence(
+            [
+                check("peak", [{"bytes": large}, {"bytes": large + 1}, {"bytes": large + 1}]),
+                check("empty", []),
+                check("missing", [{"bytes": large}, {}]),
+                check("boolean", [{"bytes": True}]),
+                check("minimum", [{"bytes": large + 2}, {"bytes": large - 3}], "min"),
+            ]
+        ).checks
+    )
+    assert result["regressions"] == ["peak", "empty", "missing", "boolean"]
+    assert (
+        f'max {large + 1} at "/samples~1list/1/bytes"'
+        in result["comparisons"][0]["head"]["evidence"]
+    )
+    assert "nonempty array" in result["comparisons"][1]["head"]["evidence"]
+    assert (
+        'non-numeric member at "/samples~1list/1/bytes"'
+        in result["comparisons"][2]["head"]["evidence"]
+    )
+    assert (
+        f'min {large - 3} at "/samples~1list/1/bytes"'
+        in result["comparisons"][4]["head"]["evidence"]
+    )
+
+
+def test_array_extremes_preserve_definition_identity_and_compose_with_local_rules():
+    from marshal_core.review_values import NumericRelation, NumericRelationRunCheck
+
+    def run(revision, mode, values):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                NumericRelationRunCheck(
+                    id="range",
+                    title="range",
+                    definition_sha256="c" * 64,
+                    relation=NumericRelation(
+                        left={"extreme": mode, "array": "/values"},
+                        operator=">=",
+                        right="/limit",
+                        for_each="/samples",
+                    ),
+                    observation=ObservedValue(value={"samples": [{"values": values, "limit": 0}]}),
+                )
+            ],
+        )
+
+    base = run("base", "min", [0, 1])
+    regression = merge_value_runs("patch", base, run("head", "min", [1, -1]))
+    assert compare_checks(regression.checks)["regressions"] == ["range"]
+    assert '"/samples/0"' in regression.checks[0].head.evidence
+    assert 'min -1 at "/values/1"' in regression.checks[0].head.evidence
+    drift = merge_value_runs("patch", base, run("head", "max", [1, -1]))
+    assert compare_checks(drift.checks)["incomparable"] == ["range"]

@@ -315,8 +315,13 @@ element must have the selected field. Empty arrays count as zero. Compare the le
 against the distinct count to require uniqueness. Distinct counts identify the first
 repeated pair by JSON pointer.
 
+Use `{"extreme":"max","array":"/samples","item":"/bytes"}` to check a peak against a limit.
+Use `"min"` for the lowest value, and omit `item` when the array contains numbers directly.
+Every selected member must be a finite number, and the array must be nonempty. The evidence
+includes the JSON pointer of the first member that has the selected extreme.
+
 Add `"for_each":"/pools"` inside a relation to check every element of an array. Operand pointers
-then start at each element, including the pointers inside sums and counts. A failure reports the first
+then start at each element, including the pointers inside aggregate operands. A failure reports the first
 failing element's JSON pointer. A missing collection or a value of another type fails the check.
 An empty array satisfies the per-element relation.
 
