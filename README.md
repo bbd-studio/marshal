@@ -173,6 +173,11 @@ Use a base status of `not_applicable` when a check covers a capability that is u
 base. Record the reason in its `evidence`. A matching check that fails on head appears under
 `checks.newly_applicable_failures`.
 
+Comparable checks that fail on both revisions appear under `checks.persistent_failures`.
+The list describes the check outcome across the patch. Use each side's evidence to determine
+whether the failure has the same cause. Use `checks-repeat` or `checks-value-trials` first when
+you want to require repeat observations.
+
 For CI systems that already produce JUnit XML, `checks-junit` prepares the evidence file.
 Supply a digest for the shared test definition, inputs, environment and configuration.
 

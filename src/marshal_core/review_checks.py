@@ -47,6 +47,7 @@ def compare_checks(comparisons: list[CheckComparison]) -> dict:
     if len({check.id for check in comparisons}) != len(comparisons):
         raise ValueError("check comparison IDs must be distinct")
     results = []
+    persistent_failures = []
     for check in comparisons:
         base, head = check.base, check.head
         status = "unchanged"
@@ -61,12 +62,15 @@ def compare_checks(comparisons: list[CheckComparison]) -> dict:
             status = "regression"
         elif base.status == "fail" and head.status == "pass":
             status = "fixed"
+        elif base.status == "fail" and head.status == "fail":
+            persistent_failures.append(check.id)
         results.append({**check.model_dump(), "status": status})
     return {
         "comparisons": results,
         "regressions": [result["id"] for result in results if result["status"] == "regression"],
         "newly_applicable_failures": [result["id"] for result in results
                                       if result["status"] == "newly_applicable_failure"],
+        "persistent_failures": persistent_failures,
         "incomparable": [result["id"] for result in results if result["status"] == "incomparable"],
     }
 

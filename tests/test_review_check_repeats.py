@@ -91,6 +91,23 @@ def test_repeats_support_fixes_and_new_capabilities():
     assert compare_checks(mixed.checks)["incomparable"] == ["new"]
 
 
+def test_repeated_persistent_failures_need_matching_comparable_outcomes():
+    one = report(
+        check("persistent", "fail", "fail"),
+        check("intermittent", "fail", "fail"),
+        check("single", "fail", "fail"),
+    )
+    two = report(
+        check("persistent", "fail", "fail"),
+        check("intermittent", "pass", "fail"),
+        check("single", "fail", "error"),
+    )
+    result = compare_checks(merge_check_repetitions(PATCH, [one, two]).checks)
+    assert result["persistent_failures"] == ["persistent"]
+    assert result["regressions"] == []
+    assert result["incomparable"] == ["intermittent", "single"]
+
+
 def test_repeats_validate_provenance_and_count():
     a = check("x", "pass", "pass")
     with pytest.raises(ValueError, match="report count"):
