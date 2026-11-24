@@ -1518,3 +1518,88 @@ def test_array_extremes_preserve_definition_identity_and_compose_with_local_rule
     assert 'min -1 at "/values/1"' in regression.checks[0].head.evidence
     drift = merge_value_runs("patch", base, run("head", "max", [1, -1]))
     assert compare_checks(drift.checks)["incomparable"] == ["range"]
+
+
+def test_filtered_numeric_relations_skip_other_records_and_fail_missing_selected_fields():
+    from marshal_core.review_values import NumericRelation, NumericRelationCheck
+
+    relation = NumericRelation(
+        for_each="/events",
+        where={"path": "/meta/kind", "equals": "usage"},
+        left="/cached",
+        operator="<=",
+        right="/total",
+    )
+    mixed = [
+        {"meta": {"kind": "text"}},
+        {"meta": {"kind": "usage"}, "cached": 2, "total": 2},
+    ]
+
+    def check(id_, rows):
+        return NumericRelationCheck(
+            id=id_,
+            title=id_,
+            relation=relation,
+            base=ObservedValue(value={"events": mixed}),
+            head=ObservedValue(value={"events": rows}),
+        )
+
+    result = compare_checks(
+        evidence(
+            [
+                check("sparse", mixed[:1]),
+                check("bad-usage", [mixed[0], {**mixed[1], "cached": 3}]),
+                check("missing-operand", [mixed[0], {"meta": {"kind": "usage"}, "total": 2}]),
+                check("missing-classification", [mixed[0], {"meta": {}}]),
+            ]
+        ).checks
+    )
+    assert result["regressions"] == ["bad-usage", "missing-operand", "missing-classification"]
+    assert "0 matching array elements of 1" in result["comparisons"][0]["head"]["evidence"]
+    assert 'Relation failed at "/events/1"' in result["comparisons"][2]["head"]["evidence"]
+    assert (
+        'Missing selector field at "/events/1/meta/kind"'
+        in result["comparisons"][3]["head"]["evidence"]
+    )
+    with pytest.raises(ValueError, match="requires for_each"):
+        NumericRelation(
+            left="", operator="==", right="", where={"path": "/kind", "equals": "usage"}
+        )
+
+
+def test_filtered_numeric_relations_match_scalar_types_and_bind_null_selectors():
+    from marshal_core.review_values import NumericRelation, NumericRelationRunCheck
+
+    def run(revision, selector):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                NumericRelationRunCheck(
+                    id="selected",
+                    title="selected",
+                    definition_sha256="e" * 64,
+                    relation=NumericRelation(
+                        for_each="",
+                        where={"path": "/kind", "equals": selector},
+                        left="/a",
+                        operator="==",
+                        right="/b",
+                    ),
+                    observation=ObservedValue(
+                        value=[
+                            {"kind": 1, "a": 2, "b": 3},
+                            {"kind": True, "a": 4, "b": 4},
+                            {"kind": None, "a": 5, "b": 5},
+                        ]
+                    ),
+                )
+            ],
+        )
+
+    at_null = run("base", None)
+    result = merge_value_runs("patch", at_null, run("head", None))
+    assert result.checks[0].head.status == "pass"
+    for selector in (True, 1):
+        changed = merge_value_runs("patch", at_null, run("head", selector))
+        assert compare_checks(changed.checks)["incomparable"] == ["selected"]
+        assert changed.checks[0].head.status == ("pass" if selector is True else "fail")

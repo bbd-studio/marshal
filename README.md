@@ -325,6 +325,12 @@ then start at each element, including the pointers inside aggregate operands. A 
 failing element's JSON pointer. A missing collection or a value of another type fails the check.
 An empty array satisfies the per-element relation.
 
+Add `"where":{"path":"/kind","equals":"usage"}` to apply the per-element relation only to
+matching records. The selector pointer is relative to each element and uses exact scalar
+equality. Every element must have the selector field. Matching elements must satisfy the
+numeric relation, including having both numeric operands present. A result with no matching
+elements passes and reports zero matches.
+
 When the tested operation raises, record
 `{"status":"raised","exception_type":"ValueError","message":"optional text"}`.
 For a check that expects an exception, provide `expected_exception` in place of `expected`.

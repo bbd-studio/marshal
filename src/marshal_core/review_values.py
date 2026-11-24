@@ -293,6 +293,27 @@ class NumericArrayExtreme(BaseModel):
 NumericOperand = str | NumericSum | NumericArraySum | NumericArrayCount | NumericArrayExtreme
 
 
+class NumericRelationSelector(BaseModel):
+    """Select elements by exact equality to a scalar JSON field."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: str
+    equals: str | int | float | bool | None
+
+    @field_validator("path")
+    @classmethod
+    def validate_pointer(cls, pointer: str) -> str:
+        return _validate_relation_pointer(pointer)
+
+    @field_validator("equals")
+    @classmethod
+    def validate_scalar(cls, value):
+        if isinstance(value, float) and not isfinite(value):
+            raise ValueError("selector value must be finite")
+        return value
+
+
 class NumericRelation(BaseModel):
     """Compare numeric fields and aggregates within one observed output."""
 
@@ -302,11 +323,18 @@ class NumericRelation(BaseModel):
     operator: Literal["<", "<=", "==", "!=", ">=", ">"]
     right: NumericOperand
     for_each: str | None = None
+    where: NumericRelationSelector | None = None
 
     @field_validator("for_each")
     @classmethod
     def validate_collection(cls, pointer: str | None) -> str | None:
         return _validate_relation_pointer(pointer) if pointer is not None else None
+
+    @model_validator(mode="after")
+    def validate_selector_scope(self):
+        if self.where is not None and self.for_each is None:
+            raise ValueError("numeric relation where requires for_each")
+        return self
 
     @field_validator("left", "right")
     @classmethod
@@ -966,11 +994,33 @@ def _evaluate_collection(
             "fail",
             f"Expected an array at {_preview(json.dumps(pointer))}. Observed {_relation_value(collection)}.",
         )
+    collection_path = _decode_pointer(pointer)
+    selector = relation.where
+    matched = 0
     for index, item in enumerate(collection):
+        if selector is not None:
+            tag = _follow_pointer(item, selector.path)
+            if tag is _MISSING:
+                location = _encode_pointer(
+                    (*collection_path, str(index), *_decode_pointer(selector.path))
+                )
+                return "fail", f"Missing selector field at {_preview(json.dumps(location))}."
+            if (
+                type(tag) is not type(selector.equals)
+                or tag != selector.equals
+                or (isinstance(tag, float) and repr(tag) != repr(selector.equals))
+            ):
+                continue
+        matched += 1
         status, evidence = _evaluate_relation(item, relation)
         if status == "fail":
-            location = _encode_pointer((*_decode_pointer(pointer), str(index)))
+            location = _encode_pointer((*collection_path, str(index)))
             return "fail", f"Relation failed at {_preview(json.dumps(location))}. {evidence}"
+    if selector is not None:
+        return (
+            "pass",
+            f"Relation held for {matched} matching array elements of {len(collection)} at {_preview(json.dumps(pointer))}.",
+        )
     return (
         "pass",
         f"Relation held for {len(collection)} array elements at {_preview(json.dumps(pointer))}.",
@@ -1000,11 +1050,14 @@ def _observe_relation(
 
 def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity) -> str:
     if isinstance(check, _NumericRelationIdentity):
+        policy = check.relation.model_dump(exclude_none=True)
+        if check.relation.where is not None:
+            policy["where"] = check.relation.where.model_dump()
         identity = [
             "json-numeric-relation-v1",
             seed,
             check.id,
-            check.relation.model_dump(exclude_none=True),
+            policy,
         ]
         return sha256(_canonical(identity).encode()).hexdigest()
     if isinstance(check, (ValueCheck, ValueRunCheck)):
