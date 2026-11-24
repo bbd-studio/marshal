@@ -151,3 +151,81 @@ def test_lookup_bindings_require_literal_keys_and_a_simple_receiver():
     for binding in ("data.get(key)", "data.pop('x', other())", "call().get('x')"):
         with pytest.raises(ValueError, match="literal-key"):
             python_numeric_boundaries(source, "f", {"values": binding})
+
+
+def test_null_hints_cover_defaults_class_fields_and_top_level_unions(tmp_path, capsys):
+    from marshal_core.review_python_boundaries import python_null_inputs
+
+    source = """
+class Config:
+    count: int | None = 16
+    optional: 'typing.Optional[float]'
+    nested: list[int | None]
+    meta: dict[str, typing.Optional[int]]
+    from_field: str = dataclasses.field(default=None)
+    strict: int = 4
+
+def process(required, nullable: int | None, /, retry=None, *, timeout, positional: typing.Union[int, None]):
+    if required is not None:
+        pass
+    def inner():
+        return timeout is None
+    return nullable
+
+class Other:
+    def apply(self):
+        return self.options.get("mode") is None
+"""
+    assert python_null_inputs(
+        source,
+        "Config",
+        {
+            "tokens": "count",
+            "decimal": "optional",
+            "inside-list": "nested",
+            "mapping": "meta",
+            "default": "from_field",
+            "strict": "strict",
+        },
+    ) == {"decimal": [None], "default": [None], "tokens": [None]}
+    assert python_null_inputs(
+        source,
+        "process",
+        {
+            "r": "required",
+            "n": "nullable",
+            "fallback": "retry",
+            "noise": "timeout",
+            "p": "positional",
+        },
+    ) == {"fallback": [None], "n": [None], "p": [None], "r": [None]}
+    assert python_null_inputs(source, "Other.apply", {"mode": 'self.options.get("mode")'}) == {
+        "mode": [None]
+    }
+
+    path, bindings = tmp_path / "source.py", tmp_path / "fields.json"
+    path.write_text(source)
+    bindings.write_text('{"tokens":"count","strict":"strict"}')
+    assert main(["python-boundaries", str(path), "Config", str(bindings), "--null-inputs"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"tokens": [None]}
+
+
+def test_null_hints_run_no_imports_and_work_with_declared_plan_values():
+    from marshal_core.review_python_boundaries import python_null_inputs
+
+    source = """
+raise RuntimeError("source must not run")
+def choose(value='default', *, num=None, expected: typing.Literal[42] = 42):
+    return value, num, expected
+"""
+    hints = python_null_inputs(source, "choose", {"num": "num", "other": "expected"})
+    assert hints == {"num": [None]}
+    domain = {"metadata": [True, None], "num": [2, 4, None]}
+    assert plan_test_inputs(domain, limit=2, isolate_values=hints)["cases"] == [
+        {"metadata": True, "num": 2},
+        {"metadata": True, "num": None},
+    ]
+    assert plan_test_inputs(domain, limit=2, isolate_nulls=True)["cases"][-1] == {
+        "metadata": None,
+        "num": 2,
+    }

@@ -23,19 +23,23 @@ def _parse(source, *, expression=False):
         raise ValueError(f"invalid Python syntax at line {error.lineno}: {error.msg}") from error
 
 
-def _find_function(tree: ast.Module, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
+def _find_definition(tree: ast.Module, name: str, final_kinds):
     path = name.split(".")
     if any(not segment.isidentifier() for segment in path):
         raise ValueError("function name must be a dotted Python identifier")
     body = tree.body
     for index, segment in enumerate(path):
-        kind = _FUNCTIONS if index == len(path) - 1 else (ast.ClassDef,)
+        kind = final_kinds if index == len(path) - 1 else (ast.ClassDef,)
         matches = [node for node in body if isinstance(node, kind) and node.name == segment]
         if len(matches) != 1:
             raise ValueError(f"expected exactly one definition for {name!r}")
         target = matches[0]
         body = target.body
     return target
+
+
+def _find_function(tree: ast.Module, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
+    return _find_definition(tree, name, _FUNCTIONS)
 
 
 def _number(node):
@@ -197,3 +201,88 @@ def python_numeric_comparison_pairs(
                 for candidate in expressions.get(b, ()):
                     pairs.add(tuple(sorted((reference, candidate))))
     return [list(pair) for pair in sorted(pairs)]
+
+
+def _literal_none(node):
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _nullable_annotation(node):
+    if _literal_none(node):
+        return True
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            expression = _parse(node.value, expression=True).body
+        except ValueError:
+            return False
+        return _nullable_annotation(expression)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _nullable_annotation(node.left) or _nullable_annotation(node.right)
+    if isinstance(node, ast.Subscript):
+        constructor = ast.unparse(node.value)
+        if constructor in {"Optional", "typing.Optional"}:
+            return True
+        if constructor in {"Union", "typing.Union"} and isinstance(node.slice, ast.Tuple):
+            return any(_nullable_annotation(part) for part in node.slice.elts)
+    return False
+
+
+def _nullable_default(node):
+    if _literal_none(node):
+        return True
+    if not isinstance(node, ast.Call):
+        return False
+    constructor = ast.unparse(node.func)
+    if constructor in {"Field", "pydantic.Field"} and node.args and _literal_none(node.args[0]):
+        return True
+    return constructor in {"Field", "pydantic.Field", "field", "dataclasses.field"} and any(
+        item.arg == "default" and _literal_none(item.value) for item in node.keywords
+    )
+
+
+def _declared_null_inputs(target):
+    if isinstance(target, ast.ClassDef):
+        for node in target.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if _nullable_annotation(node.annotation) or _nullable_default(node.value):
+                    yield node.target.id
+            elif isinstance(node, ast.Assign) and _nullable_default(node.value):
+                yield from (left.id for left in node.targets if isinstance(left, ast.Name))
+        return
+
+    args = target.args
+    positional = (*args.posonlyargs, *args.args)
+    defaults = {
+        arg.arg
+        for arg, value in zip(reversed(positional), reversed(args.defaults))
+        if _nullable_default(value)
+    }
+    defaults.update(
+        arg.arg for arg, value in zip(args.kwonlyargs, args.kw_defaults) if _nullable_default(value)
+    )
+    for arg in (*positional, *args.kwonlyargs):
+        if arg.arg in defaults or _nullable_annotation(arg.annotation):
+            yield arg.arg
+
+
+def python_null_inputs(source: str, symbol: str, fields: dict[str, str]) -> dict[str, list[None]]:
+    """Find explicit null comparisons and nullable parameter or class declarations."""
+    expressions, _, _ = _field_bindings(fields)
+    target = _find_definition(_parse(source), symbol, (*_FUNCTIONS, ast.ClassDef))
+    found = set(_declared_null_inputs(target))
+    if isinstance(target, _FUNCTIONS):
+        for node in _nodes(target.body):
+            if isinstance(node, ast.Compare):
+                for left, op, right in zip(
+                    [node.left, *node.comparators], node.ops, node.comparators
+                ):
+                    if not isinstance(op, (ast.Is, ast.IsNot)):
+                        continue
+                    if _literal_none(left):
+                        found.add(ast.unparse(right))
+                    if _literal_none(right):
+                        found.add(ast.unparse(left))
+    return {
+        field: [None]
+        for field in sorted({name for expr in found for name in expressions.get(expr, ())})
+    }

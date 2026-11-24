@@ -425,6 +425,12 @@ the bound syntax directly, and skips operands rooted in formal parameters that w
 or deleted in the function. Bind a derived local expression only when your harness can supply it
 or account for how it is derived. Python callers can use `python_numeric_comparison_pairs`.
 
+Use `python-boundaries --null-inputs` to read explicit `is None` checks, nullable annotations and
+literal null defaults from a function or class. Supply the resulting field-to-`[null]` map to
+`plan-test-inputs --isolate-values`. Include null in the input domain only for fields you intend
+to test with it. The extractor reads declarations in the selected symbol and does not resolve
+inherited annotations. Python callers can use `python_null_inputs`.
+
 Use `plan-test-pairs` when two inputs should differ only in one field. The variants file is a JSON
 object such as `{"field":"encoding","reference":"plain","candidate":"alias"}`. Both values must
 be in the field's domain. Each pair uses the same values for every other field, and the planner
