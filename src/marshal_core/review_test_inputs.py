@@ -295,29 +295,71 @@ def plan_test_input_pairs(
     exclude: Sequence[dict[str, object]] = (),
 ) -> TestInputPairPlan:
     """Select common contexts for two declared variants of one field."""
+    if not isinstance(field, str):
+        raise ValueError(f"variant references unknown field {field!r}")
+    return plan_test_input_variants(
+        domain,
+        reference={field: reference},
+        candidate={field: candidate},
+        limit=limit,
+        max_combinations=max_combinations,
+        exclude=exclude,
+    )
+
+
+def plan_test_input_variants(
+    domain: dict[str, list[object]],
+    *,
+    reference: dict[str, object],
+    candidate: dict[str, object],
+    limit: int = 3,
+    max_combinations: int = 4096,
+    exclude: Sequence[dict[str, object]] = (),
+) -> TestInputPairPlan:
+    """Select shared contexts for two coordinated sets of field values."""
     _validate_bounds(domain, limit, max_combinations)
     values_by_field, value_indices = _index_domain(domain)
-    if not isinstance(field, str) or field not in value_indices:
-        raise ValueError(f"variant references unknown field {field!r}")
-    try:
-        left, right = (value_indices[field][_value_key(value)] for value in (reference, candidate))
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"variant values are outside the domain for field {field!r}") from exc
+    if (
+        not isinstance(reference, dict)
+        or not isinstance(candidate, dict)
+        or not reference
+        or reference.keys() != candidate.keys()
+    ):
+        raise ValueError("reference and candidate must define the same non-empty set of fields")
+
+    fields = list(domain)
+    indices = {field: position for position, field in enumerate(fields)}
+    variants = []
+    for values in (reference, candidate):
+        fixed = {}
+        for field, value in values.items():
+            if field not in value_indices:
+                raise ValueError(f"variant references unknown field {field!r}")
+            try:
+                fixed[indices[field]] = value_indices[field][_value_key(value)]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"variant values are outside the domain for field {field!r}"
+                ) from exc
+        variants.append(fixed)
+    left, right = variants
     if left == right:
         raise ValueError("reference and candidate variants must be distinct")
 
-    fields = list(domain)
-    axis = fields.index(field)
-    rules = _exclusion_rules(exclude, value_indices, {name: i for i, name in enumerate(fields)})
-    contexts = {name: values for name, values in values_by_field.items() if name != field}
+    rules = _exclusion_rules(exclude, value_indices, indices)
+    contexts = {name: values for name, values in values_by_field.items() if name not in reference}
     context_exclusions = []
     for rule in rules:
-        if any(position == axis and index not in (left, right) for position, index in rule):
+        fixed_conditions = [(position, index) for position, index in rule if position in left]
+        if not any(
+            all(variant[position] == index for position, index in fixed_conditions)
+            for variant in variants
+        ):
             continue
         projected = {
             fields[position]: values_by_field[fields[position]][index]
             for position, index in rule
-            if position != axis
+            if position not in left
         }
         if not projected:
             raise ValueError("exclusions leave no shared context for the two variants")
@@ -332,10 +374,12 @@ def plan_test_input_pairs(
     else:
         selected, candidate_contexts = [{}], 1
 
-    def with_variant(context, index):
+    def with_variant(context, fixed):
         return {
-            name: deepcopy(values_by_field[field][index] if name == field else context[name])
-            for name in fields
+            name: deepcopy(
+                values_by_field[name][fixed[position]] if position in fixed else context[name]
+            )
+            for position, name in enumerate(fields)
         }
 
     pairs = [

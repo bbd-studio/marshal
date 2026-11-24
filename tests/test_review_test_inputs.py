@@ -3,7 +3,11 @@ import json
 import pytest
 
 from marshal_core.cli import main
-from marshal_core.review_test_inputs import plan_test_input_pairs, plan_test_inputs
+from marshal_core.review_test_inputs import (
+    plan_test_input_pairs,
+    plan_test_input_variants,
+    plan_test_inputs,
+)
 
 
 def test_covers_individual_values_before_pairs_within_budget():
@@ -286,3 +290,42 @@ def test_plan_test_pairs_cli(tmp_path, capsys):
 
     assert main(["plan-test-pairs", str(source), str(pair_file), "--limit", "1"]) == 0
     assert json.loads(capsys.readouterr().out) == plan_test_input_pairs(domain, **variants, limit=1)
+
+
+def test_coordinated_variants_apply_exclusions_to_each_side():
+    domain = {"old": [False, True], "new": [False, True], "context": [1, 2, 3]}
+    left, right = {"old": True, "new": False}, {"old": False, "new": True}
+    excluded = [
+        {"old": True, "new": True},
+        {"old": True, "new": False, "context": 1},
+        {"old": False, "new": True, "context": 2},
+    ]
+    result = plan_test_input_variants(domain, reference=left, candidate=right, exclude=excluded)
+    assert result == {
+        "pairs": [{"reference": {**left, "context": 3}, "candidate": {**right, "context": 3}}],
+        "candidate_contexts": 1,
+        "input_executions": 2,
+    }
+
+
+def test_coordinated_variants_require_matching_fields_and_distinct_values():
+    domain = {"old": [False, True], "new": [False, True]}
+    with pytest.raises(ValueError, match="same non-empty set"):
+        plan_test_input_variants(domain, reference={"old": True}, candidate={"new": True})
+    with pytest.raises(ValueError, match="outside the domain"):
+        plan_test_input_variants(domain, reference={"old": 1}, candidate={"old": False})
+    with pytest.raises(ValueError, match="must be distinct"):
+        plan_test_input_variants(domain, reference={"old": True}, candidate={"old": True})
+
+
+def test_plan_test_pairs_cli_with_coordinated_variants(tmp_path, capsys):
+    domain = {"old_flag": [False, True], "new_flag": [False, True], "size": [1, 2]}
+    variants = {
+        "reference": {"old_flag": True, "new_flag": False},
+        "candidate": {"old_flag": False, "new_flag": True},
+    }
+    inputs, alternatives = tmp_path / "domain.json", tmp_path / "alternatives.json"
+    inputs.write_text(json.dumps(domain), encoding="utf-8")
+    alternatives.write_text(json.dumps(variants), encoding="utf-8")
+    assert main(["plan-test-pairs", str(inputs), str(alternatives)]) == 0
+    assert json.loads(capsys.readouterr().out) == plan_test_input_variants(domain, **variants)

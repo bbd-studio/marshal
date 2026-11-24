@@ -296,6 +296,12 @@ python -m marshal_core.cli plan-test-pairs inputs.json variants.json --limit 3 >
 Python callers can use `marshal_core.review_test_inputs.plan_test_input_pairs`. Run both members
 of each pair and send comparable outputs to `checks-values` as path-equivalence observations.
 
+For a coordinated migration, provide `reference` and `candidate` as objects with the same field
+names and omit `field`. For example, use
+`{"reference":{"old_flag":true,"new_flag":false},"candidate":{"old_flag":false,"new_flag":true}}`.
+Each object fixes those fields together. The planner varies the remaining fields and applies
+exclusions to each complete input. Python callers can use `plan_test_input_variants`.
+
 The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
 the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates
 for triage. A quorum indicates agreement between perspectives. Use behavioral evidence or team

@@ -323,14 +323,20 @@ def cmd_plan_test_inputs(a) -> int:
 
 
 def cmd_plan_test_pairs(a) -> int:
-    from marshal_core.review_test_inputs import plan_test_input_pairs
+    from marshal_core.review_test_inputs import plan_test_input_pairs, plan_test_input_variants
 
     source = sys.stdin.read() if a.domain == "-" else Path(a.domain).read_text(encoding="utf-8")
     variants = json.loads(Path(a.variants).read_text(encoding="utf-8"))
-    if not isinstance(variants, dict) or variants.keys() != {"field", "reference", "candidate"}:
-        raise ValueError("variants must have field, reference and candidate keys")
+    if not isinstance(variants, dict):
+        raise ValueError("variants must be a JSON object")
+    if variants.keys() == {"field", "reference", "candidate"}:
+        plan = plan_test_input_pairs
+    elif variants.keys() == {"reference", "candidate"}:
+        plan = plan_test_input_variants
+    else:
+        raise ValueError("variants must have reference and candidate keys and an optional field key")
     exclusions = json.loads(Path(a.exclude).read_text(encoding="utf-8")) if a.exclude else ()
-    return _emit(plan_test_input_pairs(
+    return _emit(plan(
         json.loads(source), **variants, limit=a.limit, max_combinations=a.max_combinations,
         exclude=exclusions,
     ))
