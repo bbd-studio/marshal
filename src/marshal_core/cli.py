@@ -308,6 +308,20 @@ def cmd_checks_junit(a) -> int:
     return _emit(evidence.model_dump())
 
 
+def cmd_checks_value_trials(a) -> int:
+    from pydantic import TypeAdapter
+
+    from marshal_core.review_value_trials import TrialValueRun, merge_value_trial_runs
+
+    diff = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
+    adapter = TypeAdapter(list[TrialValueRun])
+    base = adapter.validate_json(Path(a.base_reports).read_bytes())
+    head = adapter.validate_json(Path(a.head_reports).read_bytes())
+    return _emit(merge_value_trial_runs(
+        diff, base, head, min_confirmations=a.min_confirmations
+    ).model_dump())
+
+
 def cmd_checks_repeat(a) -> int:
     from marshal_core.review_check_repeats import RecordedConditions, merge_check_repetitions
     from marshal_core.review_checks import CheckEvidence
@@ -1110,6 +1124,13 @@ def build_parser() -> argparse.ArgumentParser:
     value_runs.add_argument("--base-report", required=True)
     value_runs.add_argument("--head-report", required=True)
     value_runs.set_defaults(func=cmd_checks_value_runs)
+
+    value_trials = sub.add_parser("checks-value-trials", help="join independent value trials by ID")
+    value_trials.add_argument("diff", help="unified diff path or - for stdin")
+    value_trials.add_argument("--base-reports", required=True, help="JSON array of base trial reports")
+    value_trials.add_argument("--head-reports", required=True, help="JSON array of head trial reports")
+    value_trials.add_argument("--min-confirmations", type=int, default=2)
+    value_trials.set_defaults(func=cmd_checks_value_trials)
 
     repeats = sub.add_parser("checks-repeat", help="combine independent paired check reports")
     repeats.add_argument("diff", help="unified diff path or - for stdin")

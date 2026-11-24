@@ -270,6 +270,21 @@ Marshal marks changed check definitions and missing observations as incomparable
 `not_applicable` explicitly when the capability is absent. Python callers can use `ValueRun`
 and `merge_value_runs` from `marshal_core.review_values`.
 
+Use `checks-value-trials` when base and head jobs collect several repetitions independently.
+Each input file is an array of value reports. Each report has a `trial_id` from the shared test
+manifest in addition to its `revision` and `checks`. Files can arrive in any order. Marshal joins
+reports by trial ID, joins checks within each trial, then applies the same repetition confirmation
+policy as `checks-repeat`. Missing counterparts are shown in the evidence and do not count as
+confirmations. Reusing a trial ID on one side is an input error.
+
+```bash
+python -m marshal_core.cli checks-value-trials change.diff \
+  --base-reports base-trials.json --head-reports head-trials.json > evidence.json
+```
+
+The output can be supplied to `review-api --checks`. Python callers can use
+`marshal_core.review_value_trials.merge_value_trial_runs`.
+
 Use `checks-repeat` to combine independent paired check reports for the same patch and base
 and head revisions. Each check needs at least two matching outcomes by default. Missing checks,
 setup errors and skipped outcomes do not count toward confirmation. A different check definition

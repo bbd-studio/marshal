@@ -314,8 +314,7 @@ def _run_observations(report: ValueRun) -> dict[str, tuple[str, CheckObservation
     return entries
 
 
-def merge_value_runs(diff: str, base: ValueRun, head: ValueRun) -> CheckEvidence:
-    """Join separately recorded value checks by ID, preserving each side's definition."""
+def _compare_value_runs(base: ValueRun, head: ValueRun) -> list[CheckComparison]:
     before, after = _run_observations(base), _run_observations(head)
     comparisons = []
     for identifier in sorted(before.keys() | after.keys()):
@@ -343,4 +342,11 @@ def merge_value_runs(diff: str, base: ValueRun, head: ValueRun) -> CheckEvidence
                 ),
             )
         )
-    return CheckEvidence(patch_sha256=sha256(diff.encode()).hexdigest(), checks=comparisons)
+    return comparisons
+
+
+def merge_value_runs(diff: str, base: ValueRun, head: ValueRun) -> CheckEvidence:
+    """Join separately recorded value checks by ID, preserving each side's definition."""
+    return CheckEvidence(
+        patch_sha256=sha256(diff.encode()).hexdigest(), checks=_compare_value_runs(base, head)
+    )
