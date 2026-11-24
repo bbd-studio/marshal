@@ -167,6 +167,40 @@ def serve(blocked, active, option):
     assert json.loads(capsys.readouterr().out) == pair
 
 
+def test_assignment_inputs_find_numeric_changes_and_skip_invalid_rows():
+    from marshal_core.review_python_guards import python_assignment_inputs
+
+    base = """
+def stage(prefix, cached, computed):
+    count = (prefix + cached) // 4
+    return count
+"""
+    head = base.replace("(prefix + cached)", "max(prefix + cached, computed)")
+    fields = {name: name for name in ("prefix", "cached", "computed")}
+    assert python_assignment_inputs(base, head, "stage", fields, {
+        "prefix": [8, False], "cached": [4], "computed": [4, 20],
+    }) == [{"prefix": 8, "cached": 4, "computed": 20}]
+    before = "def count(n, unit):\n    total = max(1, n // unit)\n"
+    after = before.replace("max(1, n // unit)", "n // unit")
+    assert python_assignment_inputs(before, after, "count", {"n": "n", "unit": "unit"}, {
+        "n": [3, 0], "unit": [0, 4],
+    }) == [{"n": 3, "unit": 4}]
+
+
+def test_assignment_inputs_support_conditional_extrema_and_ignore_shadowed_calls():
+    from marshal_core.review_python_guards import python_assignment_inputs
+
+    base = "def limit(n, labels, enabled):\n    count = min(n, labels)\n"
+    head = base.replace("min(n, labels)", "min(n, labels) if enabled else n")
+    fields = {name: name for name in ("n", "labels", "enabled")}
+    domain = {"n": [2, 30], "labels": [26], "enabled": [True, False]}
+    assert python_assignment_inputs(base, head, "limit", fields, domain) == [
+        {"n": 30, "labels": 26, "enabled": False},
+    ]
+    assert python_assignment_inputs("from other import min\n" + base, head,
+                                    "limit", fields, domain) == []
+
+
 def test_guard_inputs_cover_both_directions_and_guard_against_ambiguous_bodies():
     base = 'def choose(mode, tag):\n    if tag is not None and mode == "legacy": return 1\n'
     head = 'def choose(mode, tag):\n    if tag is not None and mode == "new": return 1\n'

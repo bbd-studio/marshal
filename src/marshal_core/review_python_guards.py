@@ -3,10 +3,11 @@
 import ast
 from collections import defaultdict
 from itertools import product
-from math import prod
+from math import isfinite, prod
 import operator
 
 from marshal_core.review_python_boundaries import (
+    _defined_names,
     _field_bindings,
     _find_function,
     _nodes,
@@ -23,6 +24,11 @@ _COMPARISONS = {
 }
 _IDENTITY = {ast.Is: operator.is_, ast.IsNot: operator.is_not}
 _TYPES = {"str": str, "bool": bool, "int": int, "float": float, "dict": dict, "list": list}
+_ARITHMETIC = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
+}
+_EXTREMA = {"min": min, "max": max}
 
 
 def _guard_bodies(source, function):
@@ -146,6 +152,67 @@ def _short_circuit(row, operands, stop_on_truthy):
     return operands[-1](row)
 
 
+def _finite_numeric(value):
+    if type(value) not in (int, float) or (type(value) is float and not isfinite(value)):
+        raise TypeError("numeric planning requires a finite integer or decimal")
+    return value
+
+
+def _arithmetic_operation(node, shadowed):
+    if isinstance(node, ast.BinOp) and type(node.op) in _ARITHMETIC:
+        return _ARITHMETIC[type(node.op)], (node.left, node.right)
+    if (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id in _EXTREMA and node.func.id not in shadowed
+        and len(node.args) >= 2 and not node.keywords
+    ):
+        return _EXTREMA[node.func.id], node.args
+    return None
+
+
+def _numeric_expression(node, expressions, shadowed):
+    if isinstance(node, ast.IfExp):
+        condition = _expression(node.test, expressions)
+        left = _numeric_expression(node.body, expressions, shadowed)
+        right = _numeric_expression(node.orelse, expressions, shadowed)
+        if condition is None or left is None or right is None:
+            return None
+        return (
+            condition[0] | left[0] | right[0],
+            lambda row: left[1](row) if condition[1](row) else right[1](row),
+        )
+    operation = _arithmetic_operation(node, shadowed)
+    if operation is None:
+        operand = _operand(node, expressions)
+        if operand is None:
+            return None
+        return operand[0], lambda row: _finite_numeric(operand[1](row))
+    apply, children = operation
+    terms = [_numeric_expression(child, expressions, shadowed) for child in children]
+    if any(term is None for term in terms):
+        return None
+    fields = set().union(*(term[0] for term in terms))
+    return fields, lambda row: _finite_numeric(apply(*(term[1](row) for term in terms)))
+
+
+def _assignment_expression(node, expressions, shadowed):
+    if _arithmetic_operation(node, shadowed) is not None:
+        return _numeric_expression(node, expressions, shadowed)
+    expression = _expression(node, expressions)
+    if expression is None and isinstance(node, ast.IfExp):
+        return _numeric_expression(node, expressions, shadowed)
+    return expression
+
+
+def _assignment_shadowed(source, function):
+    module = _parse(source)
+    target = _find_function(module, function)
+    arguments = target.args
+    parameters = {arg.arg for arg in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)}
+    parameters.update(arg.arg for arg in (arguments.vararg, arguments.kwarg) if arg is not None)
+    return parameters | _defined_names(module.body) | _defined_names(target.body)
+
+
 def _expression(node, expressions):
     if isinstance(node, ast.JoinedStr):
         terms = []
@@ -236,6 +303,9 @@ def _changed_inputs(
 
     base = collect(base_source, function)
     head = collect(head_source, function)
+    if not guard:
+        base_shadowed = _assignment_shadowed(base_source, function)
+        head_shadowed = _assignment_shadowed(head_source, function)
     targets = {}
     for identity, after_nodes in head.items():
         before_nodes = base.get(identity, ())
@@ -244,7 +314,11 @@ def _changed_inputs(
         before, after = before_nodes[0], after_nodes[0]
         if ast.dump(before) == ast.dump(after):
             continue
-        a, b = _expression(before, expressions), _expression(after, expressions)
+        if guard:
+            a, b = _expression(before, expressions), _expression(after, expressions)
+        else:
+            a = _assignment_expression(before, expressions, base_shadowed)
+            b = _assignment_expression(after, expressions, head_shadowed)
         if a is None or b is None:
             continue
         used = a[0] | b[0]
@@ -255,7 +329,7 @@ def _changed_inputs(
         for distance, row in _candidate_rows(values, selected):
             try:
                 left, right = a[1](row), b[1](row)
-            except (TypeError, ValueError, AttributeError):
+            except (TypeError, ValueError, AttributeError, ArithmeticError):
                 continue
             if guard:
                 outcome = bool(left), bool(right)

@@ -722,7 +722,8 @@ Python callers can use `python_new_guard_pairs`.
 
 Use `--assignment-inputs base.py` with the same domain to compare assigned values. This matches
 unique named assignments directly in the selected function body. It handles nested conditional
-expressions and preserves the operand values returned by `and` and `or`. Bind any external
+expressions, finite arithmetic, and unshadowed `min` and `max`. It preserves the operand
+values returned by `and` and `or`. Bind any external
 symbolic values used by the expression to known domain values, for example an enum constant
 to a one-element domain. Python callers can use `python_assignment_inputs`.
 
