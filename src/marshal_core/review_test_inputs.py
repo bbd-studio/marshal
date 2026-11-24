@@ -1,5 +1,6 @@
 """Select deterministic inputs for existing functional tests."""
 
+from collections.abc import Sequence
 from copy import deepcopy
 from itertools import combinations, product
 import json
@@ -14,16 +15,47 @@ class TestInputPlan(TypedDict):
     candidate_combinations: int
 
 
+def _value_key(value: object) -> str:
+    return json.dumps(value, sort_keys=True, allow_nan=False)
+
+
+def _exclusion_rules(exclude, value_indices, varying_fields):
+    rules = []
+    for fields in exclude:
+        if not isinstance(fields, dict) or not fields:
+            raise ValueError("each exclusion must be a non-empty field-to-value object")
+        rule = []
+        for field, value in fields.items():
+            if field not in value_indices:
+                raise ValueError(f"exclusion references unknown field {field!r}")
+            try:
+                index = value_indices[field][_value_key(value)]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"exclusion value is outside the domain for field {field!r}"
+                ) from exc
+            if field in varying_fields:
+                rule.append((varying_fields[field], index))
+        rules.append(rule)
+    return rules
+
+
+def _excluded(row, rules) -> bool:
+    return any(all(row[field] == index for field, index in rule) for rule in rules)
+
+
 def plan_test_inputs(
     domain: dict[str, list[object]],
     *,
     limit: int = 6,
     max_combinations: int = 4096,
     isolate_nulls: bool = False,
+    exclude: Sequence[dict[str, object]] = (),
 ) -> TestInputPlan:
     """Cover unseen field values, then unseen pairs, from an ordered finite JSON domain.
 
-    When isolate_nulls is set, try each declared null alongside the first values of the other fields.
+    When isolate_nulls is set, try each declared null in the first eligible combination.
+    Each exclusion removes combinations matching all of its field values.
     The field and value order breaks ties. The function only selects data for the caller's tests.
     """
     if not isinstance(domain, dict) or not domain:
@@ -33,27 +65,42 @@ def plan_test_inputs(
     if type(max_combinations) is not int or max_combinations < 1:
         raise ValueError("max_combinations must be a positive integer")
 
-    values_by_field = []
+    values_by_field = {}
+    value_indices = {}
     for field, values in domain.items():
         if not isinstance(field, str) or not field or not isinstance(values, list) or not values:
             raise ValueError("each test input field must have a non-empty name and value list")
         unique = {}
         for value in values:
             try:
-                key = json.dumps(value, sort_keys=True, allow_nan=False)
+                key = _value_key(value)
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"invalid JSON test value for field {field!r}") from exc
             unique.setdefault(key, value)
-        values_by_field.append(list(unique.values()))
+        values_by_field[field] = list(unique.values())
+        value_indices[field] = {key: index for index, key in enumerate(unique)}
 
-    combinations_count = prod(map(len, values_by_field))
+    combinations_count = prod(map(len, values_by_field.values()))
     if combinations_count > max_combinations:
         raise ValueError(f"test input domain exceeds max_combinations ({max_combinations})")
 
-    varying = [values for values in values_by_field if len(values) > 1]
+    varying_fields = [field for field, values in values_by_field.items() if len(values) > 1]
+    varying = [values_by_field[field] for field in varying_fields]
     constant_count = len(domain) - len(varying)
     field_pairs = list(combinations(range(len(varying)), 2))
-    remaining = list(product(*(range(len(values)) for values in varying)))
+    if not isinstance(exclude, Sequence) or isinstance(exclude, (str, bytes, bytearray)):
+        raise ValueError("exclusions must be an array of field-to-value objects")
+    rules = _exclusion_rules(
+        exclude, value_indices, {field: index for index, field in enumerate(varying_fields)}
+    )
+    remaining = [
+        row
+        for row in product(*(range(len(values)) for values in varying))
+        if not _excluded(row, rules)
+    ]
+    combinations_count = len(remaining)
+    if not remaining:
+        raise ValueError("exclusions leave no test input combinations")
     seen_values = set()
     seen_pairs = set()
     selected = []
@@ -82,6 +129,7 @@ def plan_test_inputs(
             for index, value in enumerate(values)
             if value is None and index != nominal[field]
         ]
+        null_variants = [row for row in null_variants if not _excluded(row, rules)]
         selected = list(dict.fromkeys([nominal, *null_variants, *selected]))[:limit]
         seen_values = {point for row in selected for point in enumerate(row)}
         seen_pairs = {pair for row in selected for pair in points(row)}
@@ -92,7 +140,7 @@ def plan_test_inputs(
         cases.append(
             {
                 field: deepcopy(values[next(varying_values) if len(values) > 1 else 0])
-                for field, values in zip(domain, values_by_field, strict=True)
+                for field, values in values_by_field.items()
             }
         )
 

@@ -263,6 +263,13 @@ Use `--isolate-nulls` or `isolate_nulls=True` to try each field's declared `null
 other fields at their first values. These cases come after the first case and share the same case
 limit. Put a representative value first for each field when using this option.
 
+Use `--exclude exclusions.json` to remove unsupported combinations before choosing cases. The
+file contains an array of field-to-value objects. Each object matches only when all its fields
+match. For example, `[{"mode":"stream","status":400}]` excludes that pairing while other modes
+can still exercise status `400`. Use `exclude=` for Python callers. The first eligible case supplies
+the peer values for null isolation, and null variants also honor the exclusions. The grid size
+limit applies before exclusions; `candidate_combinations` counts the eligible combinations.
+
 The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
 the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates
 for triage. A quorum indicates agreement between perspectives. Use behavioral evidence or team

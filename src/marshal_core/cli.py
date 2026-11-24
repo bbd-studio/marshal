@@ -312,9 +312,10 @@ def cmd_plan_test_inputs(a) -> int:
     from marshal_core.review_test_inputs import plan_test_inputs
 
     source = sys.stdin.read() if a.domain == "-" else Path(a.domain).read_text(encoding="utf-8")
+    exclusions = json.loads(Path(a.exclude).read_text(encoding="utf-8")) if a.exclude else ()
     return _emit(plan_test_inputs(
         json.loads(source), limit=a.limit, max_combinations=a.max_combinations,
-        isolate_nulls=a.isolate_nulls,
+        isolate_nulls=a.isolate_nulls, exclude=exclusions,
     ))
 
 
@@ -1056,7 +1057,8 @@ def build_parser() -> argparse.ArgumentParser:
     inputs.add_argument("--limit", type=int, default=6)
     inputs.add_argument("--max-combinations", type=int, default=4096)
     inputs.add_argument("--isolate-nulls", action="store_true",
-                        help="test each declared null with other fields at their first values")
+                        help="test each declared null with peers from the first eligible case")
+    inputs.add_argument("--exclude", help="JSON array of field combinations to exclude")
     inputs.set_defaults(func=cmd_plan_test_inputs)
 
     rv = sub.add_parser("review-verify")

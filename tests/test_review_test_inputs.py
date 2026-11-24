@@ -85,3 +85,60 @@ def test_cli_plans_inputs_without_provider_configuration(tmp_path, capsys, monke
         {"partition": False, "rows": 1},
         {"partition": None, "rows": 1},
     ]
+
+
+def test_exclusions_match_all_fields_and_preserve_json_value_types():
+    domain = {"mode": ["stream", "http"], "status": [True, 1, 2], "kind": ["request"]}
+    result = plan_test_inputs(
+        domain, exclude=[{"mode": "stream", "status": True, "kind": "request"}]
+    )
+
+    assert result["candidate_combinations"] == 5
+    assert any(case["mode"] == "http" and case["status"] is True for case in result["cases"])
+    assert any(
+        case["mode"] == "stream" and type(case["status"]) is int and case["status"] == 1
+        for case in result["cases"]
+    )
+    assert all(case["mode"] != "stream" or case["status"] is not True for case in result["cases"])
+
+
+def test_null_isolation_uses_eligible_anchor_and_skips_excluded_variants():
+    domain = {"mode": ["a", "b"], "value": [False, None], "label": [None, "tag"]}
+    excluded = [{"mode": "a", "label": None}, {"mode": "a", "value": None}]
+    result = plan_test_inputs(domain, limit=3, isolate_nulls=True, exclude=excluded)
+
+    assert result["cases"][0] == {"mode": "a", "value": False, "label": "tag"}
+    assert all(
+        case["mode"] != "a" or (case["value"] is False and case["label"] == "tag")
+        for case in result["cases"]
+    )
+    assert result["candidate_combinations"] == 5
+
+
+def test_invalid_exclusions_fail_explicitly():
+    domain = {"mode": ["a", "b"], "tag": ["one"]}
+    for rules, message in (
+        ([{}], "non-empty"),
+        ([{"unknown": 1}], "unknown field"),
+        ([{"mode": "c"}], "outside the domain"),
+        ([{"tag": "one"}], "leave no test input"),
+        ({"mode": "a"}, "must be an array"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            plan_test_inputs(domain, exclude=rules)
+
+
+def test_cli_loads_exclusions_from_a_json_file(tmp_path, capsys):
+    domain = tmp_path / "domain.json"
+    domain.write_text('{"mode":["stream","http"],"status":[200,400]}', encoding="utf-8")
+    rules = tmp_path / "exclusions.json"
+    rules.write_text('[{"mode":"stream","status":400}]', encoding="utf-8")
+
+    assert main(["plan-test-inputs", str(domain), "--exclude", str(rules)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["candidate_combinations"] == 3
+    assert {tuple(case.values()) for case in result["cases"]} == {
+        ("stream", 200),
+        ("http", 200),
+        ("http", 400),
+    }
