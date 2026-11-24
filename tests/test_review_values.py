@@ -1228,3 +1228,69 @@ def test_item_field_fingerprint_ignores_unselected_data_only():
     assert compare_checks(merge_value_runs("patch", before, changed).checks)["incomparable"] == [
         "fields"
     ]
+
+
+def test_candidate_subset_accepts_partial_batches_but_requires_membership_and_multiplicity():
+    allowed = [{"id": 1}, {"id": 1}, {"id": 2}]
+
+    def check(name, items):
+        return ValueCheck(
+            id=name,
+            title=name,
+            candidate_subset=True,
+            item_fields=["/id"],
+            expected=allowed,
+            base=ObservedValue(value=[{"id": 2}, {"id": 1, "debug": "different"}]),
+            head=ObservedValue(value=items),
+        )
+
+    result = evidence(
+        [
+            check("absent", []),
+            check("duplicate-allowed", [{"id": 1}, {"id": 1}]),
+            check("unknown", [{"id": 1}, {"id": 3}]),
+            check("duplicate-excess", [{"id": 2}, {"id": 2}]),
+            check("wrong-shape", {"id": 1}),
+        ]
+    )
+    assert compare_checks(result.checks)["regressions"] == [
+        "unknown",
+        "duplicate-excess",
+        "wrong-shape",
+    ]
+    assert 'item at "/1" exceeds the count allowed' in result.checks[2].head.evidence
+    assert 'Item {"/id":3}' in result.checks[2].head.evidence
+
+
+def test_candidate_subset_normalizes_reference_order_but_hashes_policy_and_counts():
+    def run(revision, inventory, subset=True):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                ValueRunCheck(
+                    id="partial",
+                    title="partial",
+                    definition_sha256="d" * 64,
+                    candidate_subset=subset,
+                    expected=inventory,
+                    observation=ObservedValue(value=[True]),
+                )
+            ],
+        )
+
+    base = run("base", [True, 1])
+    same = merge_value_runs("patch", base, run("head", [1, True]))
+    assert same.checks[0].base.status == same.checks[0].head.status == "pass"
+    for changed in (run("head", [True, 1, 1]), run("head", [True, 1], subset=False)):
+        assert compare_checks(merge_value_runs("patch", base, changed).checks)["incomparable"] == [
+            "partial"
+        ]
+    type_mismatch = ValueCheck(
+        id="strict",
+        title="strict",
+        candidate_subset=True,
+        expected=[True],
+        base=ObservedValue(value=[True]),
+        head=ObservedValue(value=[1]),
+    )
+    assert compare_checks(evidence([type_mismatch]).checks)["regressions"] == ["strict"]

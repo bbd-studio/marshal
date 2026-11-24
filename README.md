@@ -313,6 +313,11 @@ sides. By default order matters, and the first difference reports its path in th
 With `"unordered":true`, each item's selected fields are compared together by count, so repeated
 items and associations between fields still matter.
 
+Use `"candidate_subset":true` when an observed result can contain only some of the expected or
+reference items. It allows any order and permits an empty result. Each observed item consumes one
+matching reference occurrence, so unexpected items and excess duplicates fail. You can combine
+this option with `item_fields` to check IDs or other selected fields in partial results.
+
 If separate jobs record base and head observations, use `checks-value-runs` to join them by check
 ID. Each report is a JSON object with `revision` and `checks`. Each check has `id`, `title` and a
 `definition_sha256` for the probe, inputs and environment from that run. It also has `expected`

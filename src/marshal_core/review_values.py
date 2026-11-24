@@ -88,6 +88,7 @@ class _ValueCheckIdentity(_CheckIdentity):
     allow_extra_fields_at: list[str] = Field(default_factory=list)
     null_equals_missing_at: list[str] = Field(default_factory=list)
     item_fields: list[str] = Field(default_factory=list)
+    candidate_subset: bool = False
 
     @field_validator("item_fields")
     @classmethod
@@ -131,6 +132,15 @@ class _ValueCheckIdentity(_CheckIdentity):
 
     @model_validator(mode="after")
     def validate_order_mode(self):
+        if self.candidate_subset and self.unordered:
+            raise ValueError("candidate_subset already compares items without regard to order")
+        if self.candidate_subset and (
+            self.unordered_paths
+            or self.allow_extra_fields_at
+            or self.null_equals_missing_at
+            or self.absolute_tolerance is not None
+        ):
+            raise ValueError("candidate_subset can only combine with item_fields")
         if self.item_fields and (
             self.unordered_paths
             or self.allow_extra_fields_at
@@ -176,6 +186,7 @@ class _ExpectedExceptionCheck(_ValueCheckIdentity):
             or self.allow_extra_fields_at
             or self.null_equals_missing_at
             or self.item_fields
+            or self.candidate_subset
         ):
             raise ValueError("value comparison options do not apply to expected exceptions")
         return self
@@ -493,8 +504,8 @@ def _compare(
     left_label: str,
     right_label: str,
 ) -> tuple[str, str]:
-    if check.item_fields:
-        return _compare_array_fields(reference, candidate, check, left_label, right_label)
+    if check.item_fields or check.candidate_subset:
+        return _compare_arrays(reference, candidate, check, left_label, right_label)
     if check.unordered and isinstance(reference, list) and isinstance(candidate, list):
         return _compare_unordered(reference, candidate, right_label)
 
@@ -568,7 +579,7 @@ def _compare_outcomes(
         return _compare(expected, observed.value, check, left_label, right_label)
     observed_outcome = observed if isinstance(observed, RaisedValue) else observed.value
     matches = (
-        not check.item_fields
+        not (check.item_fields or check.candidate_subset)
         and isinstance(expected, ExceptionSpec)
         and isinstance(observed, RaisedValue)
         and expected.exception_type == observed.exception_type
@@ -662,12 +673,12 @@ def _follow_pointer(value, pointer):
     return value
 
 
-def _project_array_fields(
-    value: JsonValue, pointers: list[str], label: str
-) -> list[dict[str, JsonValue]]:
+def _project_array_fields(value: JsonValue, pointers: list[str], label: str) -> list[JsonValue]:
     if not isinstance(value, list):
-        raise ValueError(f"{label} must be an array to compare selected item fields.")
-    projected = []
+        raise ValueError(f"{label} must be an array for item comparison.")
+    if not pointers:
+        return value
+    projected: list[JsonValue] = []
     for index, item in enumerate(value):
         fields = {}
         for pointer in pointers:
@@ -682,7 +693,23 @@ def _project_array_fields(
     return projected
 
 
-def _compare_array_fields(
+def _compare_array_subset(
+    reference: list[JsonValue], candidate: list[JsonValue], left_label: str, right_label: str
+) -> tuple[str, str]:
+    remaining = _multiset(reference)
+    for index, member in enumerate(candidate):
+        key = _canonical(member)
+        if remaining[key] <= 0:
+            return (
+                "fail",
+                f'{right_label} item at "/{index}" exceeds the count allowed by {left_label}. '
+                f"Item {_preview(key)}.",
+            )
+        remaining[key] -= 1
+    return "pass", f"All {len(candidate)} {right_label} array items are allowed by {left_label}."
+
+
+def _compare_arrays(
     reference: JsonValue,
     candidate: JsonValue,
     check: _ValueCheckIdentity,
@@ -694,6 +721,8 @@ def _compare_array_fields(
         right = _project_array_fields(candidate, check.item_fields, right_label)
     except ValueError as exc:
         return "fail", str(exc)
+    if check.candidate_subset:
+        return _compare_array_subset(left, right, left_label, right_label)
     if check.unordered:
         return _compare_unordered(left, right, f"{right_label} projected")
     difference = _first_difference(left, right)
@@ -855,9 +884,9 @@ def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity
         return sha256(_canonical(identity).encode()).hexdigest()
     if isinstance(check, (ValueCheck, ValueRunCheck)):
         value = check.expected
-        if check.item_fields:
+        if check.item_fields or check.candidate_subset:
             value = _project_array_fields(value, check.item_fields, "Expected")
-        if check.unordered and isinstance(value, list):
+        if (check.unordered or check.candidate_subset) and isinstance(value, list):
             value = sorted(value, key=_canonical)
         if check.unordered_paths or check.allow_extra_fields_at or check.null_equals_missing_at:
             value = _normalize_reference(
@@ -884,6 +913,8 @@ def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity
         key.append({"null_equals_missing_at": check.null_equals_missing_at})
     if check.item_fields:
         key.append({"item_fields": check.item_fields})
+    if check.candidate_subset:
+        key.append({"candidate_subset": True})
     return sha256(_canonical(key).encode()).hexdigest()
 
 
