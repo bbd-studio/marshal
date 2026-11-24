@@ -444,6 +444,7 @@ def plan_test_input_variants(
     *,
     reference: dict[str, object],
     candidate: dict[str, object],
+    allow_omission: bool = False,
     limit: int = 3,
     max_combinations: int = 4096,
     isolate_values: dict[str, list[object]] | None = None,
@@ -452,25 +453,26 @@ def plan_test_input_variants(
     integer_boundary_ranges: dict[str, list[int]] | None = None,
     exclude: Sequence[dict[str, object]] = (),
 ) -> TestInputPairPlan:
-    """Select shared contexts for two coordinated sets of field values."""
+    """Select contexts for two variants, optionally omitting asymmetric fields."""
     _validate_bounds(domain, limit, max_combinations)
     values_by_field, value_indices = _index_domain(domain)
-    if (
-        not isinstance(reference, dict)
-        or not isinstance(candidate, dict)
-        or not reference
-        or reference.keys() != candidate.keys()
-    ):
+    if type(allow_omission) is not bool:
+        raise ValueError("allow_omission must be a boolean")
+    if not isinstance(reference, dict) or not isinstance(candidate, dict):
+        raise ValueError("reference and candidate must be field-to-value objects")
+    varied_fields = reference.keys() | candidate.keys()
+    if not varied_fields or (not allow_omission and reference.keys() != candidate.keys()):
         raise ValueError("reference and candidate must define the same non-empty set of fields")
 
     fields = list(domain)
     indices = {field: position for position, field in enumerate(fields)}
+    for field in varied_fields:
+        if field not in indices:
+            raise ValueError(f"variant references unknown field {field!r}")
     variants = []
     for values in (reference, candidate):
-        fixed = {}
+        fixed = dict.fromkeys(indices[field] for field in varied_fields)
         for field, value in values.items():
-            if field not in value_indices:
-                raise ValueError(f"variant references unknown field {field!r}")
             try:
                 fixed[indices[field]] = value_indices[field][_value_key(value)]
             except (KeyError, TypeError, ValueError) as exc:
@@ -482,7 +484,9 @@ def plan_test_input_variants(
     if left == right:
         raise ValueError("reference and candidate variants must be distinct")
 
-    contexts = {name: values for name, values in values_by_field.items() if name not in reference}
+    contexts = {
+        name: values for name, values in values_by_field.items() if name not in varied_fields
+    }
     cutoffs = _numeric_boundaries(numeric_boundaries, contexts)
     comparisons = _field_groups(comparison_pairs, contexts.keys(), exactly_two=True)
     _extend_integer_boundaries(
@@ -523,12 +527,17 @@ def plan_test_input_variants(
         selected, candidate_contexts = [{}], 1
 
     def with_variant(context, fixed):
-        return {
-            name: deepcopy(
-                values_by_field[name][fixed[position]] if position in fixed else context[name]
-            )
-            for position, name in enumerate(fields)
-        }
+        result = {}
+        for position, name in enumerate(fields):
+            if position in fixed:
+                index = fixed[position]
+                if index is None:
+                    continue
+                value = values_by_field[name][index]
+            else:
+                value = context[name]
+            result[name] = deepcopy(value)
+        return result
 
     pairs = [
         TestInputPair(reference=with_variant(context, left), candidate=with_variant(context, right))

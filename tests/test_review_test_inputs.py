@@ -642,3 +642,70 @@ def test_paired_generated_peer_contexts_honor_exclusions_from_either_side():
     assert result["candidate_contexts"] == 2
     assert [pair["reference"]["size"] for pair in result["pairs"]] == [2, 6]
     assert all(pair["reference"]["size"] == pair["candidate"]["size"] for pair in result["pairs"])
+
+
+def test_pair_omission_is_distinct_from_null_in_the_cli_and_exclusions(tmp_path, capsys):
+    domain = {"limit": [None, 8], "source": ["direct", "batch"]}
+    variants = {"reference": {}, "candidate": {"limit": None}}
+    config = tmp_path / "domain.json"
+    variant = tmp_path / "variants.json"
+    exclude = tmp_path / "exclusions.json"
+    config.write_text(json.dumps(domain))
+    variant.write_text(json.dumps(variants))
+    exclude.write_text(json.dumps([{"source": "direct", "limit": None}]))
+    assert (
+        main(
+            [
+                "plan-test-pairs",
+                str(config),
+                str(variant),
+                "--allow-omission",
+                "--exclude",
+                str(exclude),
+            ]
+        )
+        == 0
+    )
+    output = json.loads(capsys.readouterr().out)
+    assert output["candidate_contexts"] == 1
+    assert output["pairs"] == [
+        {"reference": {"source": "batch"}, "candidate": {"limit": None, "source": "batch"}}
+    ]
+    with pytest.raises(ValueError, match="same non-empty set"):
+        plan_test_input_variants(domain, **variants)
+
+    different = plan_test_input_variants(
+        domain,
+        reference={},
+        candidate={"limit": 8},
+        allow_omission=True,
+        exclude=[{"source": "direct", "limit": None}],
+    )
+    assert different["candidate_contexts"] == 2
+    assert all("limit" not in pair["reference"] for pair in different["pairs"])
+
+
+def test_coordinated_omission_pairs_bind_the_union_of_variant_fields():
+    result = plan_test_input_variants(
+        {"old": [None], "new": ["explicit"]},
+        reference={"old": None},
+        candidate={"new": "explicit"},
+        allow_omission=True,
+    )
+    assert result["pairs"] == [{"reference": {"old": None}, "candidate": {"new": "explicit"}}]
+    no_context = plan_test_input_variants(
+        {"old": [None]},
+        reference={},
+        candidate={"old": None},
+        allow_omission=True,
+    )
+    assert no_context["input_executions"] == 2
+    assert no_context["pairs"] == [{"reference": {}, "candidate": {"old": None}}]
+    with pytest.raises(ValueError, match="unknown fields"):
+        plan_test_input_variants(
+            {"old": [None], "shared": [0, 1]},
+            reference={},
+            candidate={"old": None},
+            allow_omission=True,
+            comparison_pairs=[["shared", "old"]],
+        )

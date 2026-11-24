@@ -381,9 +381,12 @@ def cmd_plan_test_pairs(a) -> int:
     if not isinstance(variants, dict):
         raise ValueError("variants must be a JSON object")
     if variants.keys() == {"field", "reference", "candidate"}:
+        if a.allow_omission:
+            raise ValueError("--allow-omission requires reference and candidate objects")
         plan = plan_test_input_pairs
     elif variants.keys() == {"reference", "candidate"}:
         plan = plan_test_input_variants
+        variants["allow_omission"] = a.allow_omission
     else:
         raise ValueError("variants must have reference and candidate keys and an optional field key")
     isolation = json.loads(Path(a.isolate_values).read_text(encoding="utf-8")) if a.isolate_values else None
@@ -1197,6 +1200,8 @@ def build_parser() -> argparse.ArgumentParser:
     pair_inputs.add_argument("--numeric-boundaries", help="JSON map of numeric shared-context cutoffs")
     pair_inputs.add_argument("--comparison-pairs", help="JSON array of numeric shared-context field pairs")
     pair_inputs.add_argument("--integer-boundary-ranges", help="JSON map of inclusive integer shared-context ranges")
+    pair_inputs.add_argument("--allow-omission", action="store_true",
+                             help="keep fields absent on the variant that does not specify them")
     pair_inputs.set_defaults(func=cmd_plan_test_pairs)
 
     rv = sub.add_parser("review-verify")

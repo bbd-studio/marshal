@@ -455,6 +455,13 @@ prioritize shared numeric values just below, at, and above equality. Declare bot
 from the shared context. Exclusions from either variant are applied before choosing the closest
 values. Python callers can use the same pairs as `comparison_pairs=`.
 
+To compare an omitted field with an explicit value, use object variants and pass
+`--allow-omission`. With `{"reference":{},"candidate":{"limit":null}}`, the reference omits
+`limit`, while the candidate includes it as null. Include each explicit value in the domain.
+Both field sets together define the variant fields. An exclusion for a concrete value matches
+only a variant that actually supplies that value. Python callers can pass `allow_omission=True`
+to `plan_test_input_variants`.
+
 The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
 the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates
 for triage. A quorum indicates agreement between perspectives. Use behavioral evidence or team
