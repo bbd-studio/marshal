@@ -44,6 +44,40 @@ def _excluded(row, rules) -> bool:
     return any(all(row[field] == index for field, index in rule) for rule in rules)
 
 
+def _priority_axes(groups, known_fields, varying_fields):
+    if not isinstance(groups, Sequence) or isinstance(groups, (str, bytes, bytearray)):
+        raise ValueError("priority groups must be an array of field arrays")
+    seen = set()
+    axes = []
+    for group in groups:
+        if (
+            not isinstance(group, Sequence)
+            or isinstance(group, (str, bytes, bytearray))
+            or len(group) < 2
+            or not all(isinstance(field, str) for field in group)
+            or len(set(group)) != len(group)
+        ):
+            raise ValueError("each priority group must contain at least two distinct field names")
+        unknown = set(group) - known_fields
+        if unknown:
+            raise ValueError(f"priority group references unknown fields {sorted(unknown)!r}")
+        identity = frozenset(group)
+        if identity in seen:
+            raise ValueError("priority groups must be distinct")
+        seen.add(identity)
+        axes.append(tuple(varying_fields[field] for field in group if field in varying_fields))
+    return axes
+
+
+def _numeric_endpoints(varying):
+    endpoints = {}
+    for axis, values in enumerate(varying):
+        if all(type(value) in (int, float) for value in values):
+            low, high = min(values), max(values)
+            endpoints[axis] = {i for i, value in enumerate(values) if value in (low, high)}
+    return endpoints
+
+
 def plan_test_inputs(
     domain: dict[str, list[object]],
     *,
@@ -51,11 +85,13 @@ def plan_test_inputs(
     max_combinations: int = 4096,
     isolate_nulls: bool = False,
     exclude: Sequence[dict[str, object]] = (),
+    priority_groups: Sequence[Sequence[str]] = (),
 ) -> TestInputPlan:
     """Cover unseen field values, then unseen pairs, from an ordered finite JSON domain.
 
     When isolate_nulls is set, try each declared null in the first eligible combination.
     Each exclusion removes combinations matching all of its field values.
+    Priority groups give extra weight to numeric endpoints and then to untested group combinations.
     The field and value order breaks ties. The function only selects data for the caller's tests.
     """
     if not isinstance(domain, dict) or not domain:
@@ -90,9 +126,10 @@ def plan_test_inputs(
     field_pairs = list(combinations(range(len(varying)), 2))
     if not isinstance(exclude, Sequence) or isinstance(exclude, (str, bytes, bytearray)):
         raise ValueError("exclusions must be an array of field-to-value objects")
-    rules = _exclusion_rules(
-        exclude, value_indices, {field: index for index, field in enumerate(varying_fields)}
-    )
+    field_indices = {field: index for index, field in enumerate(varying_fields)}
+    rules = _exclusion_rules(exclude, value_indices, field_indices)
+    priority_axes = _priority_axes(priority_groups, domain.keys(), field_indices)
+    endpoints = _numeric_endpoints(varying) if priority_axes else {}
     remaining = [
         row
         for row in product(*(range(len(values)) for values in varying))
@@ -103,14 +140,30 @@ def plan_test_inputs(
         raise ValueError("exclusions leave no test input combinations")
     seen_values = set()
     seen_pairs = set()
+    seen_priorities = set()
     selected = []
 
     def points(row):
         return ((left, row[left], right, row[right]) for left, right in field_pairs)
 
+    def priorities(row):
+        return (
+            (index, tuple(row[axis] for axis in group)) for index, group in enumerate(priority_axes)
+        )
+
+    boundary_axes = [tuple(axis for axis in group if axis in endpoints) for group in priority_axes]
+
     def score(row):
+        new_priority = [item for item in priorities(row) if item not in seen_priorities]
+        boundaries = sum(
+            bool(boundary_axes[index])
+            and all(row[axis] in endpoints[axis] for axis in boundary_axes[index])
+            for index, _ in new_priority
+        )
         return (
             sum(point not in seen_values for point in enumerate(row)),
+            boundaries,
+            len(new_priority),
             sum(pair not in seen_pairs for pair in points(row)),
         )
 
@@ -119,6 +172,7 @@ def plan_test_inputs(
         row = remaining.pop(index)
         seen_values.update(enumerate(row))
         seen_pairs.update(points(row))
+        seen_priorities.update(priorities(row))
         selected.append(row)
 
     if isolate_nulls:

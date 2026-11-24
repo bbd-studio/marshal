@@ -142,3 +142,44 @@ def test_cli_loads_exclusions_from_a_json_file(tmp_path, capsys):
         ("http", 200),
         ("http", 400),
     }
+
+
+def test_priority_groups_reach_joint_numeric_endpoints_within_the_same_budget():
+    domain = {
+        "target": [1.0, 0.25, 0.0],
+        "draw": [0.5, 0.0, 0.125],
+        "earlier_rejected": [False, True],
+        "draft": [0.5, 1.0],
+    }
+    priorities = [["target", "draw", "earlier_rejected"]]
+    ordinary = plan_test_inputs(domain, limit=6)["cases"]
+    selected = plan_test_inputs(domain, limit=6, priority_groups=priorities)["cases"]
+
+    def exercises_zero_boundary(case):
+        return case["target"] == case["draw"] == 0 and not case["earlier_rejected"]
+
+    assert len(ordinary) == len(selected) == 6
+    assert not any(map(exercises_zero_boundary, ordinary))
+    assert any(map(exercises_zero_boundary, selected))
+
+    blocked = {"target": 0.0, "draw": 0.0, "earlier_rejected": False}
+    result = plan_test_inputs(domain, priority_groups=priorities, exclude=[blocked])
+    assert not any(map(exercises_zero_boundary, result["cases"]))
+
+
+def test_priority_group_validation_and_cli_file(tmp_path, capsys):
+    domain = {"format": ["text", "json"], "size": [0, 9], "constant": [True]}
+    with pytest.raises(ValueError, match="unknown fields"):
+        plan_test_inputs(domain, priority_groups=[["size", "unknown"]])
+    with pytest.raises(ValueError, match="two distinct"):
+        plan_test_inputs(domain, priority_groups=[["size", "size"]])
+    with pytest.raises(ValueError, match="groups must be distinct"):
+        plan_test_inputs(domain, priority_groups=[["size", "format"], ["format", "size"]])
+    path, groups_file = tmp_path / "domain.json", tmp_path / "groups.json"
+    path.write_text(json.dumps(domain), encoding="utf-8")
+    groups_file.write_text('[ ["format", "size", "constant"] ]', encoding="utf-8")
+    assert main(["plan-test-inputs", str(path), "--priority-groups", str(groups_file)]) == 0
+    assert json.loads(capsys.readouterr().out) == plan_test_inputs(
+        domain,
+        priority_groups=[["format", "size", "constant"]],
+    )

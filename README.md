@@ -270,6 +270,12 @@ can still exercise status `400`. Use `exclude=` for Python callers. The first el
 the peer values for null isolation, and null variants also honor the exclusions. The grid size
 limit applies before exclusions; `candidate_combinations` counts the eligible combinations.
 
+Use `--priority-groups groups.json` to focus on interactions whose fields are known to matter.
+The file contains arrays of field names, such as `[["target_probability","draw","prior_rejection"]]`.
+The planner first looks for untested individual values. It then favors new group combinations at
+the minimum or maximum of every numeric field in the group, followed by other group combinations
+and general pairs. Use `priority_groups=` in Python. Exclusions and the case limit still apply.
+
 The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
 the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates
 for triage. A quorum indicates agreement between perspectives. Use behavioral evidence or team
