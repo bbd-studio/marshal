@@ -529,6 +529,12 @@ Both field sets together define the variant fields. An exclusion for a concrete 
 only a variant that actually supplies that value. Python callers can pass `allow_omission=True`
 to `plan_test_input_variants`.
 
+Run `python-default-variants base.py head.py Class.method` to find changed scalar defaults
+for parameters accepted by keyword in both revisions. Each entry includes a `variants` object
+that compares omission with the explicit base default. Pass that object to
+`plan-test-pairs --allow-omission` with the base value in the input domain. The extractor reads
+literal defaults without importing the source. Execute both calls to check the effect on behavior.
+
 The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
 the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates
 for triage. A quorum indicates agreement between perspectives. Use behavioral evidence or team

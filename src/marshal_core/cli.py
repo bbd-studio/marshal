@@ -389,6 +389,14 @@ def cmd_plan_test_inputs(a) -> int:
     ))
 
 
+def cmd_python_default_variants(a) -> int:
+    from marshal_core.review_python_boundaries import python_default_variants
+
+    base = Path(a.base).read_text(encoding="utf-8")
+    head = Path(a.head).read_text(encoding="utf-8")
+    return _emit(python_default_variants(base, head, a.function))
+
+
 def cmd_plan_test_pairs(a) -> int:
     from marshal_core.review_test_inputs import plan_test_input_pairs, plan_test_input_variants
 
@@ -1202,6 +1210,12 @@ def build_parser() -> argparse.ArgumentParser:
     python_boundaries.add_argument("--input-domain", "--guard-domain",
                                    help="finite input-domain JSON for base and head comparisons")
     python_boundaries.set_defaults(func=cmd_python_boundaries)
+
+    defaults = sub.add_parser("python-default-variants", help="plan omitted versus explicit Python defaults")
+    defaults.add_argument("base", help="base Python source path")
+    defaults.add_argument("head", help="head Python source path")
+    defaults.add_argument("function", help="function or qualified method")
+    defaults.set_defaults(func=cmd_python_default_variants)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")
     inputs.add_argument("domain", help="JSON field-to-values map path or - for stdin")

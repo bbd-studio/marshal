@@ -1,6 +1,7 @@
 """Find test-input hints in Python source without evaluating the code."""
 
 import ast
+import json
 from math import isfinite
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -283,6 +284,45 @@ def _nullable_default(node):
     )
 
 
+def _parameter_defaults(args):
+    positional = (*args.posonlyargs, *args.args)
+    return (
+        *zip(positional[len(positional) - len(args.defaults) :], args.defaults),
+        *zip(args.kwonlyargs, args.kw_defaults),
+    )
+
+
+def _keyword_scalar_defaults(function):
+    positional_only = {arg.arg for arg in function.args.posonlyargs}
+    defaults = {}
+    for arg, value in _parameter_defaults(function.args):
+        if arg.arg in positional_only:
+            continue
+        if isinstance(value, ast.Constant) and (
+            value.value is None or type(value.value) in (str, bool)
+        ):
+            defaults[arg.arg] = value.value
+        elif (number := _number(value)) is not None:
+            defaults[arg.arg] = number
+    return defaults
+
+
+def python_default_variants(base_source: str, head_source: str, function: str) -> list[dict]:
+    """Propose omission versus the explicit base default for changed keyword defaults."""
+    base = _keyword_scalar_defaults(_find_function(_parse(base_source), function))
+    head = _keyword_scalar_defaults(_find_function(_parse(head_source), function))
+    return [
+        {
+            "parameter": name,
+            "base_default": base[name],
+            "head_default": value,
+            "variants": {"reference": {}, "candidate": {name: base[name]}},
+        }
+        for name, value in head.items()
+        if name in base and json.dumps(base[name]) != json.dumps(value)
+    ]
+
+
 def _declared_null_inputs(target):
     if isinstance(target, ast.ClassDef):
         for node in target.body:
@@ -295,14 +335,7 @@ def _declared_null_inputs(target):
 
     args = target.args
     positional = (*args.posonlyargs, *args.args)
-    defaults = {
-        arg.arg
-        for arg, value in zip(reversed(positional), reversed(args.defaults))
-        if _nullable_default(value)
-    }
-    defaults.update(
-        arg.arg for arg, value in zip(args.kwonlyargs, args.kw_defaults) if _nullable_default(value)
-    )
+    defaults = {arg.arg for arg, value in _parameter_defaults(args) if _nullable_default(value)}
     for arg in (*positional, *args.kwonlyargs):
         if arg.arg in defaults or _nullable_annotation(arg.annotation):
             yield arg.arg

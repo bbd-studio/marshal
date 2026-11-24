@@ -261,3 +261,58 @@ def choose(value='default', *, num=None, expected: typing.Literal[42] = 42):
         "metadata": None,
         "num": 2,
     }
+
+
+def test_default_variants_preserve_null_and_falsy_literals_and_skip_unsupported_defaults(
+    tmp_path, capsys
+):
+    from marshal_core.review_python_boundaries import python_default_variants
+    from marshal_core.review_test_inputs import plan_test_input_variants
+
+    base = """
+class Engine:
+    async def setup(self, positional=1, /, mode="old", limit=-1, *, enabled=False, custom=load()):
+        pass
+"""
+    head = base.replace(
+        'positional=1, /, mode="old", limit=-1, *, enabled=False, custom=load()',
+        'positional=2, /, mode="new", limit=None, *, enabled=0, custom=None, added=4',
+    )
+    changes = python_default_variants(base, head, "Engine.setup")
+    assert [entry["parameter"] for entry in changes] == ["mode", "limit", "enabled"]
+    assert changes[1] == {
+        "parameter": "limit",
+        "base_default": -1,
+        "head_default": None,
+        "variants": {"reference": {}, "candidate": {"limit": -1}},
+    }
+    assert changes[2]["base_default"] is False
+    assert type(changes[2]["head_default"]) is int
+    reverse = python_default_variants(head, base, "Engine.setup")
+    result = plan_test_input_variants(
+        {"limit": [None, -1], "peer": ["ok"]}, **reverse[1]["variants"], allow_omission=True
+    )
+    assert result["pairs"] == [
+        {"reference": {"peer": "ok"}, "candidate": {"limit": None, "peer": "ok"}}
+    ]
+
+    first, second = tmp_path / "base.py", tmp_path / "head.py"
+    first.write_text(base)
+    second.write_text(head)
+    assert main(["python-default-variants", str(first), str(second), "Engine.setup"]) == 0
+    assert json.loads(capsys.readouterr().out) == changes
+
+
+def test_default_variants_skip_required_and_runtime_default_values():
+    from marshal_core.review_python_boundaries import python_default_variants
+
+    base = 'def f(*, introduced, removed=1, flag="x", number=-0.0): ...'
+    head = "def f(*, introduced=2, removed, flag=DEFAULT, number=0.0): ..."
+    assert python_default_variants(base, head, "f") == [
+        {
+            "parameter": "number",
+            "base_default": -0.0,
+            "head_default": 0.0,
+            "variants": {"reference": {}, "candidate": {"number": -0.0}},
+        }
+    ]
