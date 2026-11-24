@@ -1013,3 +1013,67 @@ def test_sum_operand_canonicalizes_term_order_and_keeps_repeated_terms():
     assert compare_checks(merge_value_runs("patch", base, changed).checks)["incomparable"] == ["r"]
     with pytest.raises(ValueError, match="must be JSON pointers"):
         NumericSum(sum=["invalid"])
+
+
+def test_collection_relations_report_the_first_failing_item_and_keep_empty_arrays_valid():
+    from marshal_core.review_values import NumericRelation, NumericRelationCheck
+
+    rule = NumericRelation(
+        for_each="/pools~1active",
+        left="/free",
+        operator="<=",
+        right={"sum": ["/used", "/free_capacity"]},
+    )
+    normal = {"pools/active": [{"free": 3, "used": 1, "free_capacity": 2}]}
+    wrong = {
+        "pools/active": [
+            {"free": 1, "used": 2, "free_capacity": 7},
+            {"free": 8, "used": 2, "free_capacity": 1},
+            {"free": 9, "used": 1, "free_capacity": 2},
+        ]
+    }
+
+    def check(name, head):
+        return NumericRelationCheck(
+            id=name,
+            title=name,
+            relation=rule,
+            base=ObservedValue(value=normal),
+            head=ObservedValue(value=head),
+        )
+
+    result = evidence(
+        [check("wrong", wrong), check("empty", {"pools/active": []}), check("missing", {})]
+    )
+    assert compare_checks(result.checks)["regressions"] == ["wrong", "missing"]
+    assert 'Relation failed at "/pools~1active/1".' in result.checks[0].head.evidence
+    assert "Relation held for 0 array elements" in result.checks[1].head.evidence
+    assert "<missing>" in result.checks[2].head.evidence
+
+
+def test_collection_relation_binds_scoping_without_changing_legacy_definitions():
+    from marshal_core.review_values import NumericRelation, NumericRelationRunCheck
+
+    def run(revision, pointer, data):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                NumericRelationRunCheck(
+                    id="r",
+                    title="r",
+                    definition_sha256="a" * 64,
+                    relation=NumericRelation(
+                        for_each=pointer, left="/actual", operator="==", right="/expected"
+                    ),
+                    observation=ObservedValue(value=data),
+                )
+            ],
+        )
+
+    one = {"actual": 7, "expected": 7}
+    a = run("base", "", [one])
+    b = run("head", "", [one, {"actual": 8, "expected": 9}])
+    assert compare_checks(merge_value_runs("patch", a, b).checks)["regressions"] == ["r"]
+    assert compare_checks(merge_value_runs("patch", a, run("head", None, one)).checks)[
+        "incomparable"
+    ] == ["r"]

@@ -259,6 +259,11 @@ Either operand may be a sum. Give `{"sum":["/cached","/uncached"]}` to add named
 the array contains numbers directly. An empty array sums to zero. Every stated term must
 resolve to a finite number, and repeating a named path adds that value again.
 
+Add `"for_each":"/pools"` inside a relation to check every element of an array. Operand pointers
+then start at each element, including the pointers inside sums. A failure reports the first
+failing element's JSON pointer. A missing collection or a value of another type fails the check.
+An empty array satisfies the per-element relation.
+
 When the tested operation raises, record
 `{"status":"raised","exception_type":"ValueError","message":"optional text"}`.
 For a check that expects an exception, provide `expected_exception` in place of `expected`.

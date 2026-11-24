@@ -214,6 +214,12 @@ class NumericRelation(BaseModel):
     left: NumericOperand
     operator: Literal["<", "<=", "==", "!=", ">=", ">"]
     right: NumericOperand
+    for_each: str | None = None
+
+    @field_validator("for_each")
+    @classmethod
+    def validate_collection(cls, pointer: str | None) -> str | None:
+        return _validate_relation_pointer(pointer) if pointer is not None else None
 
     @field_validator("left", "right")
     @classmethod
@@ -662,6 +668,40 @@ def _numeric_operand(value: JsonValue, operand: NumericOperand) -> tuple[Fractio
     return aggregate, f"sum {_preview(str(aggregate))} from {count} members"
 
 
+def _evaluate_relation(value: JsonValue, relation: NumericRelation) -> tuple[str, str]:
+    left, left_evidence = _numeric_operand(value, relation.left)
+    right, right_evidence = _numeric_operand(value, relation.right)
+    evidence = (
+        f"Numeric relation {_operand_label(relation.left)} "
+        f"{relation.operator} {_operand_label(relation.right)}. "
+        f"Observed left {left_evidence} and right {right_evidence}."
+    )
+    if left is None or right is None:
+        return "fail", evidence + " Both operands must resolve to finite numbers."
+    matches = _COMPARISONS[relation.operator](left, right)
+    return ("pass" if matches else "fail"), evidence
+
+
+def _evaluate_collection(
+    value: JsonValue, relation: NumericRelation, pointer: str
+) -> tuple[str, str]:
+    collection = _follow_pointer(value, pointer)
+    if not isinstance(collection, list):
+        return (
+            "fail",
+            f"Expected an array at {_preview(json.dumps(pointer))}. Observed {_relation_value(collection)}.",
+        )
+    for index, item in enumerate(collection):
+        status, evidence = _evaluate_relation(item, relation)
+        if status == "fail":
+            location = _encode_pointer((*_decode_pointer(pointer), str(index)))
+            return "fail", f"Relation failed at {_preview(json.dumps(location))}. {evidence}"
+    return (
+        "pass",
+        f"Relation held for {len(collection)} array elements at {_preview(json.dumps(pointer))}.",
+    )
+
+
 def _observe_relation(
     observed: ValueObservation, revision: str, definition: str, relation: NumericRelation
 ) -> CheckObservation:
@@ -670,20 +710,10 @@ def _observe_relation(
     elif isinstance(observed, RaisedValue):
         status = "fail"
         evidence = f"Expected a result with numeric fields. Observed {_describe_outcome(observed)}."
+    elif relation.for_each is None:
+        status, evidence = _evaluate_relation(observed.value, relation)
     else:
-        left, left_evidence = _numeric_operand(observed.value, relation.left)
-        right, right_evidence = _numeric_operand(observed.value, relation.right)
-        evidence = (
-            f"Numeric relation {_operand_label(relation.left)} "
-            f"{relation.operator} {_operand_label(relation.right)}. "
-            f"Observed left {left_evidence} and right {right_evidence}."
-        )
-        if left is not None and right is not None:
-            matches = _COMPARISONS[relation.operator](left, right)
-            status = "pass" if matches else "fail"
-        else:
-            status = "fail"
-            evidence += " Both operands must resolve to finite numbers."
+        status, evidence = _evaluate_collection(observed.value, relation, relation.for_each)
     return CheckObservation(
         revision=revision, definition_sha256=definition, status=status, evidence=evidence
     )
@@ -691,7 +721,12 @@ def _observe_relation(
 
 def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity) -> str:
     if isinstance(check, _NumericRelationIdentity):
-        identity = ["json-numeric-relation-v1", seed, check.id, check.relation.model_dump()]
+        identity = [
+            "json-numeric-relation-v1",
+            seed,
+            check.id,
+            check.relation.model_dump(exclude_none=True),
+        ]
         return sha256(_canonical(identity).encode()).hexdigest()
     if isinstance(check, (ValueCheck, ValueRunCheck)):
         value = check.expected
