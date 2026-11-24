@@ -909,3 +909,107 @@ def test_numeric_relations_bind_policy_in_independent_reports():
     for bad in ("x", "/x~z"):
         with pytest.raises(ValueError, match="must be JSON pointers"):
             NumericRelation(left=bad, operator="<=", right="/highest")
+
+
+def test_numeric_relations_sum_fields_and_variable_length_arrays(tmp_path, capsys):
+    patch, observations = (tmp_path / name for name in ("change.diff", "values.json"))
+    patch.write_text("patch")
+
+    def row(name, operand, old, new):
+        return {
+            "id": name,
+            "title": name,
+            "relation": {"left": "/total", "operator": "==", "right": operand},
+            "base": {"status": "observed", "value": old},
+            "head": {"status": "observed", "value": new},
+        }
+
+    rows = [
+        row(
+            "precise-decimals",
+            {"sum": ["/cached", "/new"]},
+            {"total": 0.3, "cached": 0.1, "new": 0.2},
+            {"total": 0.3, "cached": 0.05, "new": 0.25},
+        ),
+        row(
+            "arrays",
+            {"sum_array": "/runs", "item": "/count"},
+            {"total": 2, "runs": [{"count": 2}]},
+            {"total": 6, "runs": [{"count": 2}, {"count": 4}]},
+        ),
+        row(
+            "empty",
+            {"sum_array": "/values"},
+            {"total": 0, "values": []},
+            {"total": 1, "values": [1]},
+        ),
+        row(
+            "missing-count",
+            {"sum_array": "/runs", "item": "/count"},
+            {"total": 2, "runs": [{"count": 2}]},
+            {"total": 2, "runs": [{}]},
+        ),
+        row(
+            "boolean",
+            {"sum": ["/cached", "/new"]},
+            {"total": 3, "cached": 1, "new": 2},
+            {"total": 3, "cached": True, "new": 2},
+        ),
+        row(
+            "not-array",
+            {"sum_array": "/values"},
+            {"total": 0, "values": []},
+            {"total": 0, "values": None},
+        ),
+    ]
+    observations.write_text(json.dumps(rows))
+    assert (
+        main(
+            [
+                "checks-values",
+                str(patch),
+                str(observations),
+                "--base-revision",
+                "base",
+                "--head-revision",
+                "head",
+                "--definition-sha256",
+                "a" * 64,
+            ]
+        )
+        == 0
+    )
+    report = CheckEvidence.model_validate_json(capsys.readouterr().out)
+    assert compare_checks(report.checks)["regressions"] == ["missing-count", "boolean", "not-array"]
+    assert "item 0 at '/count' (<missing>)" in report.checks[3].head.evidence
+    assert "sum 0 from 0 members" in report.checks[2].base.evidence
+
+
+def test_sum_operand_canonicalizes_term_order_and_keeps_repeated_terms():
+    from marshal_core.review_values import NumericRelation, NumericRelationRunCheck, NumericSum
+
+    def run(revision, terms):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                NumericRelationRunCheck(
+                    id="r",
+                    title="r",
+                    definition_sha256="a" * 64,
+                    relation=NumericRelation(
+                        left="/total", operator="==", right=NumericSum(sum=terms)
+                    ),
+                    observation=ObservedValue(value={"total": 5, "x": 2, "y": 1}),
+                )
+            ],
+        )
+
+    base = run("base", ["/y", "/x", "/x"])
+    head = run("head", ["/x", "/y", "/x"])
+    result = merge_value_runs("patch", base, head)
+    assert result.checks[0].base.status == result.checks[0].head.status == "pass"
+    assert result.checks[0].base.definition_sha256 == result.checks[0].head.definition_sha256
+    changed = run("head", ["/x", "/y"])
+    assert compare_checks(merge_value_runs("patch", base, changed).checks)["incomparable"] == ["r"]
+    with pytest.raises(ValueError, match="must be JSON pointers"):
+        NumericSum(sum=["invalid"])

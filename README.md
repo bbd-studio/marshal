@@ -254,6 +254,11 @@ must resolve to finite numbers. Missing fields, booleans, strings and raised exc
 contract. Setup failures remain unavailable. The rule works in independent value reports and
 supports `<`, `<=`, `==`, `!=`, `>=` and `>`. Python callers can use `NumericRelationCheck`.
 
+Either operand may be a sum. Give `{"sum":["/cached","/uncached"]}` to add named fields, or
+`{"sum_array":"/items","item":"/count"}` to add a field in each array element. Omit `item` when
+the array contains numbers directly. An empty array sums to zero. Every stated term must
+resolve to a finite number, and repeating a named path adds that value again.
+
 When the tested operation raises, record
 `{"status":"raised","exception_type":"ValueError","message":"optional text"}`.
 For a check that expects an exception, provide `expected_exception` in place of `expected`.

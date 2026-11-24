@@ -170,21 +170,55 @@ class ExceptionCheck(_ExpectedExceptionCheck):
     head: ValueObservation
 
 
-class NumericRelation(BaseModel):
-    """Compare two finite numbers selected by JSON pointers."""
+def _validate_relation_pointer(pointer: str) -> str:
+    if not _is_pointer(pointer, root_allowed=True):
+        raise ValueError("numeric relation operands must be JSON pointers")
+    return pointer
+
+
+class NumericSum(BaseModel):
+    """An exact sum of explicitly named numeric fields."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    left: str
+    sum: Annotated[list[str], Field(min_length=1)]
+
+    @field_validator("sum")
+    @classmethod
+    def validate_fields(cls, paths: list[str]) -> list[str]:
+        return sorted(map(_validate_relation_pointer, paths))
+
+
+class NumericArraySum(BaseModel):
+    """Sum array items or the same field within each item."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    sum_array: str
+    item: str = ""
+
+    @field_validator("sum_array", "item")
+    @classmethod
+    def validate_pointer(cls, pointer: str) -> str:
+        return _validate_relation_pointer(pointer)
+
+
+NumericOperand = str | NumericSum | NumericArraySum
+
+
+class NumericRelation(BaseModel):
+    """Compare numeric fields or exact sums of numeric fields."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    left: NumericOperand
     operator: Literal["<", "<=", "==", "!=", ">=", ">"]
-    right: str
+    right: NumericOperand
 
     @field_validator("left", "right")
     @classmethod
-    def validate_pointer(cls, pointer: str) -> str:
-        if not _is_pointer(pointer, root_allowed=True):
-            raise ValueError("numeric relation operands must be JSON pointers")
-        return pointer
+    def validate_pointer(cls, operand: NumericOperand) -> NumericOperand:
+        return _validate_relation_pointer(operand) if isinstance(operand, str) else operand
 
 
 class _NumericRelationIdentity(_CheckIdentity):
@@ -598,6 +632,36 @@ def _relation_value(value):
     return f"<{type(value).__name__} value>"
 
 
+def _operand_label(operand: NumericOperand) -> str:
+    if isinstance(operand, str):
+        return _preview(json.dumps(operand))
+    return _preview(_canonical(operand.model_dump()))
+
+
+def _numeric_operand(value: JsonValue, operand: NumericOperand) -> tuple[Fraction | None, str]:
+    if isinstance(operand, str):
+        item = _follow_pointer(value, operand)
+        return (Fraction(str(item)) if _is_finite_number(item) else None, _relation_value(item))
+    if isinstance(operand, NumericSum):
+        items = ((path, _follow_pointer(value, path)) for path in operand.sum)
+    else:
+        array = _follow_pointer(value, operand.sum_array)
+        if not isinstance(array, list):
+            return None, f"expected an array at {operand.sum_array!r}, got {_relation_value(array)}"
+        items = (
+            (f"item {index} at {operand.item!r}", _follow_pointer(item, operand.item))
+            for index, item in enumerate(array)
+        )
+    aggregate = Fraction(0)
+    count = 0
+    for label, item in items:
+        if not _is_finite_number(item):
+            return None, f"non-numeric member {label} ({_relation_value(item)})"
+        aggregate += Fraction(str(item))
+        count += 1
+    return aggregate, f"sum {_preview(str(aggregate))} from {count} members"
+
+
 def _observe_relation(
     observed: ValueObservation, revision: str, definition: str, relation: NumericRelation
 ) -> CheckObservation:
@@ -607,15 +671,15 @@ def _observe_relation(
         status = "fail"
         evidence = f"Expected a result with numeric fields. Observed {_describe_outcome(observed)}."
     else:
-        left = _follow_pointer(observed.value, relation.left)
-        right = _follow_pointer(observed.value, relation.right)
+        left, left_evidence = _numeric_operand(observed.value, relation.left)
+        right, right_evidence = _numeric_operand(observed.value, relation.right)
         evidence = (
-            f"Numeric relation {_preview(json.dumps(relation.left))} "
-            f"{relation.operator} {_preview(json.dumps(relation.right))}. "
-            f"Observed left {_relation_value(left)} and right {_relation_value(right)}."
+            f"Numeric relation {_operand_label(relation.left)} "
+            f"{relation.operator} {_operand_label(relation.right)}. "
+            f"Observed left {left_evidence} and right {right_evidence}."
         )
-        if _is_finite_number(left) and _is_finite_number(right):
-            matches = _COMPARISONS[relation.operator](Fraction(str(left)), Fraction(str(right)))
+        if left is not None and right is not None:
+            matches = _COMPARISONS[relation.operator](left, right)
             status = "pass" if matches else "fail"
         else:
             status = "fail"
