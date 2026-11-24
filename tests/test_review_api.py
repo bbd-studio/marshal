@@ -446,3 +446,60 @@ def test_invalid_combined_evidence_is_rejected_before_model_calls(fault, reason)
 
     with pytest.raises(ValueError, match=reason):
         review_patch(PATCH, UnexpectedModel(), checks=[evidence, invalid])
+
+
+@pytest.mark.parametrize("envelope", ['{"findings": [', "["])
+def test_length_limited_reviews_keep_complete_findings_and_the_partial_status(envelope):
+    complete = {**FINDING, "effect": "A literal ] or } inside a finding is data"}
+    blocked_path = {**FINDING, "file": "../outside.py"}
+    raw = envelope + json.dumps(complete) + "," + json.dumps(blocked_path) + ',{"title":"unfinished'
+
+    def handle(_request):
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "length", "message": {"content": raw}}],
+            "usage": {"prompt_tokens": 80, "completion_tokens": 300},
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        reviewed = review_patch(PATCH, model, lenses=("edge-cases",), trace_edge_cases=True)
+    call, = reviewed["calls"]
+    assert call["status"] == reviewed["status"] == "degraded"
+    assert call["partial_response"] and "(length)" in call["error"]
+    assert call["usage"]["completion_tokens"] == 300
+    assert call["rejected_findings"] == 1
+    assert call["behavior_trace"] == {"status": "unavailable", "entries": []}
+    assert [f["effect"] for f in reviewed["findings"]] == [complete["effect"]]
+
+
+@pytest.mark.parametrize("reason", ["stop", "content_filter", "tool_calls"])
+def test_other_finish_reasons_do_not_salvage_invalid_json(reason):
+    raw = '{"findings":[' + json.dumps(FINDING) + ',{"title":"unfinished'
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={
+        "choices": [{"finish_reason": reason, "message": {"content": raw}}],
+    }))) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        reviewed = review_patch(PATCH, model, lenses=("correctness",))
+    assert reviewed["status"] == "degraded"
+    assert reviewed["findings"] == []
+    assert "partial_response" not in reviewed["calls"][0]
+
+
+@pytest.mark.parametrize(
+    "body, expected_count",
+    [
+        ('{"findings":[' + json.dumps(FINDING), 1),
+        ('{"findings":[' + json.dumps(FINDING) + ' bad-token', 0),
+        ('{"findings":[{"title":"unfinished', 0),
+        (json.dumps({"findings": [FINDING]}), 1),
+    ],
+)
+def test_length_limited_review_checks_json_item_boundaries(body, expected_count):
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={
+        "choices": [{"finish_reason": "length", "message": {"content": body}}],
+    }))) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        reviewed = review_patch(PATCH, model, lenses=("correctness",))
+    assert reviewed["status"] == "degraded"
+    assert reviewed["calls"][0]["partial_response"]
+    assert len(reviewed["findings"]) == expected_count

@@ -52,6 +52,14 @@ class ReviewError(Exception):
         self.usage = usage
 
 
+class TruncatedReviewError(ReviewError):
+    """A length-limited completion that may contain finished findings."""
+
+    def __init__(self, body: str, *, usage: dict):
+        super().__init__("provider did not complete generation (length)", usage=usage)
+        self.body = body
+
+
 class ReviewModel(Protocol):
     @property
     def name(self) -> str: ...
@@ -120,6 +128,13 @@ class ChatCompletionsModel:
             usage = _usage_metrics(data.get("usage"))
             reason = choice.get("finish_reason")
             if reason != "stop":
+                message = choice.get("message")
+                if (
+                    reason == "length"
+                    and isinstance(message, dict)
+                    and isinstance(message.get("content"), str)
+                ):
+                    raise TruncatedReviewError(message["content"], usage=usage)
                 detail = reason if reason in ("length", "content_filter", "tool_calls") else "unknown"
                 raise ReviewError(f"provider did not complete generation ({detail})", usage=usage)
             body = choice["message"]["content"]
@@ -170,8 +185,12 @@ def _read_trace(data) -> dict:
 def _read_findings(body: str, lens: str, trace: bool) -> dict:
     try:
         data = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ReviewError("reviewer returned invalid JSON") from None
+    return _validate_findings(data, lens, trace)
+
+
+def _validate_findings(data, lens: str, trace: bool) -> dict:
     if isinstance(data, list):
         items, response_shape = data, "array"
     elif isinstance(data, dict) and isinstance(data.get("findings"), list):
@@ -201,6 +220,59 @@ def _read_findings(body: str, lens: str, trace: bool) -> dict:
     }
 
 
+def _truncated_findings_prefix(body: str) -> dict | list | None:
+    """Read complete items in a leading JSON findings array, without repairing syntax."""
+    decoder = json.JSONDecoder()
+    body = body.lstrip(" \t\r\n")
+
+    def after_space(index):
+        while index < len(body) and body[index] in " \t\r\n":
+            index += 1
+        return index
+
+    object_envelope = body.startswith("{")
+    start = 0
+    if object_envelope:
+        try:
+            key, end = decoder.raw_decode(body, after_space(1))
+        except (ValueError, RecursionError):
+            return None
+        colon = after_space(end)
+        if key != "findings" or body[colon : colon + 1] != ":":
+            return None
+        start = after_space(colon + 1)
+    if body[start : start + 1] != "[":
+        return None
+
+    items = []
+    cursor = after_space(start + 1)
+    while cursor < len(body) and body[cursor] != "]":
+        try:
+            item, end = decoder.raw_decode(body, cursor)
+        except (ValueError, RecursionError):
+            break
+        boundary = after_space(end)
+        separator = body[boundary : boundary + 1]
+        if separator not in {",", "]", ""}:
+            break
+        if separator or isinstance(item, dict):
+            items.append(item)
+        if separator != ",":
+            break
+        cursor = after_space(boundary + 1)
+    return {"findings": items} if object_envelope else items
+
+
+def _read_truncated_findings(body: str, lens: str, trace: bool) -> dict:
+    try:
+        return _read_findings(body, lens, trace)
+    except ReviewError:
+        data = _truncated_findings_prefix(body)
+    if data is None:
+        return {}
+    return _validate_findings(data, lens, trace=False)
+
+
 def _run_lens(model: ReviewModel, lens: str, user: str, max_tokens: int, trace: bool) -> dict:
     started = perf_counter()
     result = {"lens": lens, "status": "degraded", "findings": [], "usage": {}}
@@ -210,6 +282,11 @@ def _run_lens(model: ReviewModel, lens: str, user: str, max_tokens: int, trace: 
             system = f"{system}\n{TRACE_PROMPT}"
         body, result["usage"] = model.complete(system, user, max_tokens)
         result.update(_read_findings(body, lens, trace))
+    except TruncatedReviewError as error:
+        result.update(_read_truncated_findings(error.body, lens, trace))
+        result.update(status="degraded", partial_response=True, error=str(error), usage=error.usage)
+        if trace:
+            result.setdefault("behavior_trace", {"status": "unavailable", "entries": []})
     except ReviewError as error:
         result["error"] = str(error)
         if error.usage is not None:
