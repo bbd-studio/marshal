@@ -242,18 +242,21 @@ def verify_findings(items: list[dict]) -> dict:
 
     每条 item: {key, severity, votes:[{refuted: bool, reason?}]}. skeptic 默认 refute,
     只有确凿证明发现为真才 uphold。**仅当严格多数 uphold 才存活**(平票/多数 refute →
-    杀,把似是而非的误报砍掉);无投票 → unverified(degraded,保留待人看)。
+    杀,把似是而非的误报砍掉);无投票或有无效投票 → unverified。
     verdict: 有存活的高危 → escalate;否则 pass。
     """
     survived, killed, unverified = [], [], []
     for it in items:
         votes = it.get("votes", []) or []
         total = len(votes)
-        refutes = sum(1 for v in votes if v.get("refuted"))
-        upholds = total - refutes
+        refutes = sum(1 for v in votes if isinstance(v, dict) and v.get("refuted") is True)
+        upholds = sum(1 for v in votes if isinstance(v, dict) and v.get("refuted") is False)
+        invalid = total - refutes - upholds
         row = {"key": it.get("key"), "severity": it.get("severity", "low"),
                "upholds": upholds, "refutes": refutes, "total": total}
-        if total == 0:
+        if invalid:
+            row["invalid"] = invalid
+        if total == 0 or invalid:
             unverified.append(row)
         elif upholds * 2 > total:          # 严格多数 uphold 才存活
             survived.append(row)

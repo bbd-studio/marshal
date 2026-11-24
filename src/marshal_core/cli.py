@@ -4,7 +4,6 @@ db 路径解析为绝对 $MARSHAL_HOME/marshal.db,与 cwd 无关。
 """
 import argparse
 from contextlib import contextmanager
-import difflib
 import json
 import os
 import re
@@ -267,6 +266,25 @@ def cmd_review_quorum(a) -> int:
     # ③ 把多视角 review 发现聚合成 quorum 结论 (去重/计票/高危升 escalate)。
     return _emit(aggregate_review(json.loads(a.findings_json), quorum=a.quorum,
                                   proximity=a.proximity))
+
+
+def cmd_review_api(a) -> int:
+    from marshal_core.review_api import LENSES, ChatCompletionsModel, review_patch
+
+    name = a.model or os.environ.get("MARSHAL_MODEL")
+    base_url = a.base_url or os.environ.get("MARSHAL_API_BASE_URL")
+    key = os.environ.get("MARSHAL_API_KEY")
+    if not (name and base_url and key):
+        return _fail("set MARSHAL_API_KEY and supply a model and API base URL")
+    patch = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
+    context = Path(a.context).read_text(encoding="utf-8") if a.context else ""
+    result = review_patch(
+        patch, ChatCompletionsModel(name, base_url, key, disable_thinking=a.disable_thinking),
+        context=context, lenses=tuple(a.lens or LENSES), max_input_chars=a.max_input_chars,
+        max_output_tokens=a.max_output_tokens, scope=a.scope, max_calls=a.max_calls,
+    )
+    _emit(result)
+    return 0 if result["status"] == "complete" else 2
 
 
 def cmd_review_verify(a) -> int:
@@ -716,22 +734,14 @@ def _git_output(repo_root: Path, *args: str) -> str:
 
 
 def _untracked_patch(repo_root: Path, rel_path: str) -> str:
-    path = repo_root / rel_path
-    if path.is_symlink():
-        data = os.readlink(path).encode()
-    else:
-        data = path.read_bytes()
-    if b"\0" in data:
-        return f"diff --git a/{rel_path} b/{rel_path}\nBinary file b/{rel_path} added\n"
-    lines = data.decode("utf-8", errors="replace").splitlines(keepends=True)
-    return "".join(
-        difflib.unified_diff(
-            [],
-            lines,
-            fromfile="/dev/null",
-            tofile=f"b/{rel_path}",
-        )
+    proc = subprocess.run(
+        ["git", "-c", "core.autocrlf=false", "diff", "--no-index", "--binary",
+         "--no-ext-diff", "--no-textconv", "--no-color", "--", "/dev/null", rel_path],
+        cwd=repo_root, capture_output=True, text=True,
     )
+    if proc.returncode not in (0, 1) or (proc.stderr and not proc.stdout):
+        raise ValueError(f"git diff failed for {rel_path}: {proc.stderr.strip()}")
+    return proc.stdout
 
 
 def _default_worktree_base(repo_root: Path) -> tuple[str, str]:
@@ -953,6 +963,23 @@ def build_parser() -> argparse.ArgumentParser:
     rq.add_argument("--proximity", type=int, default=10,
                     help="merge same-file findings within N lines (0 = exact-line only)")
     rq.set_defaults(func=cmd_review_quorum)
+
+    from marshal_core.review_api import LENSES
+
+    api = sub.add_parser("review-api", help="review a supplied patch with an API-key model")
+    api.add_argument("diff", help="unified diff path or - for stdin")
+    api.add_argument("--context", help="optional source excerpts")
+    api.add_argument("--model", help="model ID (defaults to MARSHAL_MODEL)")
+    api.add_argument("--base-url", help="Chat Completions base URL (defaults to MARSHAL_API_BASE_URL)")
+    api.add_argument("--lens", action="append", choices=tuple(LENSES),
+                     help="repeat to select perspectives; default runs all")
+    api.add_argument("--max-input-chars", type=int, default=95_000)
+    api.add_argument("--max-output-tokens", type=int, default=4700)
+    api.add_argument("--scope", choices=("patch", "file"), default="patch")
+    api.add_argument("--max-calls", type=int, default=12)
+    api.add_argument("--disable-thinking", action="store_true",
+                     help="send enable_thinking=false to providers that support it")
+    api.set_defaults(func=cmd_review_api)
 
     rv = sub.add_parser("review-verify")
     rv.add_argument("--votes-json", dest="votes_json", required=True)

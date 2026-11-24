@@ -514,6 +514,35 @@ def test_worktree_diff_requires_explicit_base_when_none_is_discoverable(tmp_path
     assert "cannot determine review base" in out["error"]
 
 
+def test_worktree_diff_preserves_empty_and_no_newline_additions(tmp_path):
+    def git(*args, **kwargs):
+        return subprocess.run(["git", *args], cwd=tmp_path, text=True,
+                              capture_output=True, check=True, **kwargs)
+
+    git("init")
+    git("-c", "user.email=marshal@example.test", "-c", "user.name=Marshal Test",
+        "commit", "--allow-empty", "-m", "base")
+    files = {"a.txt": b"no newline", "b with spaces.txt": b"next\n", "empty.txt": b"",
+             "logo.bin": b"\x00\x01", "sub/nested.txt": b"nested\n"}
+    (tmp_path / "sub").mkdir()
+    for name, content in files.items():
+        (tmp_path / name).write_bytes(content)
+    link = tmp_path / "link"
+    if os.name != "nt":
+        link.symlink_to("missing-target")
+    proc = _run(["worktree-diff", "--repo-root", str(tmp_path), "--base", "HEAD"])
+    assert proc.returncode == 0, proc.stdout
+    patch = json.loads(proc.stdout)["diff_text"]
+    for name in files:
+        (tmp_path / name).unlink()
+    if link.is_symlink():
+        link.unlink()
+    git("apply", "-", input=patch)
+    assert {name: (tmp_path / name).read_bytes() for name in files} == files
+    if os.name != "nt":
+        assert os.readlink(link) == "missing-target"
+
+
 def test_review_lenses_empty_ratchet_history_is_not_degraded(tmp_path):
     proc = _run(
         [

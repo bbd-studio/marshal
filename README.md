@@ -16,6 +16,7 @@ skill, and the plan-gate MCP server).
 - [Prerequisites](#prerequisites)
 - [Install](#install)
 - [Command-line usage](#command-line-usage)
+- [Standalone functional review](#standalone-functional-review)
 - [Concept registry & plan gate](#concept-registry--plan-gate)
 - [Deployment](#deployment)
   - [1. The brain service](#1-the-brain-service)
@@ -89,6 +90,7 @@ python -m marshal_core.cli <command> [options]
 | `ci-scan --paths .github/workflows/ci.yml` | Audit GitHub Actions workflows with `zizmor`; degrades to an `escalate` signal when the tool is missing |
 | `invariants --repo node --paths ...` | List the invariants that apply to this change, with their runnable commands |
 | `review-quorum --findings-json ...` | Aggregate multi-perspective review findings — low-confidence noise is dropped, high-severity conclusions are escalated |
+| `review-api <patch-file>` | Review functional changes through an API-key model and return candidate findings and per-lens outcomes |
 | `review-verify --votes-json ...` | Adjudicate each finding with a skeptic vote; with `--run-id` (+ optional `--findings-json`), also record each finding's adjudication chain into the review trace |
 | `review-run-open --change-ref ... --host ... --model ...` | Open a review-trace run: record who (host/model/skill git rev) reviewed what; returns the `run_id` to pass to `review-verify` |
 | `review-run-close --run-id ... --status complete\|degraded --evidence-json ...` | Close a trace with a reproducible evidence manifest; `complete` is rejected while a lens, command, or external scan is unresolved |
@@ -127,6 +129,35 @@ python -m marshal_core.cli ratchet-open \
   --desc "encoding roundtrip missed malformed CBOR" \
   --root-cause determinism-gap
 ```
+
+## Standalone functional review
+
+The Python API and the `review-api` command accept a unified diff and optional related source excerpts.
+Point them at a Chat Completions provider that supports JSON object responses. The key comes from
+`MARSHAL_API_KEY`. For example, review the tracked changes since `HEAD` with DashScope.
+
+```bash
+export MARSHAL_API_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+export MARSHAL_MODEL=glm-5.2
+read -rsp 'Marshal API key: ' MARSHAL_API_KEY
+export MARSHAL_API_KEY
+git diff --no-ext-diff HEAD -- | python -m marshal_core.cli review-api - --disable-thinking
+unset MARSHAL_API_KEY
+```
+
+Use `--context path/to/excerpts.txt` to supply caller or contract code. Each lens receives the
+selected diff and excerpts. The caller chooses what source to send to the provider. Libraries can
+import `marshal_core.review_api.review_patch` and supply a model adapter implementing
+`ReviewModel`. A model adapter must support concurrent calls when multiple lenses are selected.
+Use `--scope file` to give each Git file diff its own review and `--max-calls` to cap the total
+number of model calls. The default reviews the whole patch together, so a lens can trace changes
+across files.
+
+The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
+the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates
+for triage. A quorum indicates agreement between perspectives. Use behavioral evidence or team
+review to verify the claim. The command exits with status 2 when it returns partial results and
+status 1 when the input or configuration is invalid. Oversize input is reported before a model call.
 
 ## Concept registry & plan gate
 

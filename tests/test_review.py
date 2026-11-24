@@ -7,6 +7,16 @@ from marshal_core.review import (
 )
 
 
+def test_invalid_votes_do_not_uphold_a_finding():
+    report = verify_findings([{"key": "example", "votes": [{}, {"refuted": None},
+                                                         {"refuted": False}]}])
+    assert report["survived"] == []
+    assert report["unverified"] == [{
+        "key": "example", "severity": "low", "upholds": 1, "refutes": 0,
+        "total": 3, "invalid": 2,
+    }]
+
+
 def _f(file, line, dim, sev, source, title="x"):
     return {"file": file, "line": line, "dimension": dim, "severity": sev,
             "source": source, "title": title}
