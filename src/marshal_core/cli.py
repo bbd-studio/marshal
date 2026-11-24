@@ -354,7 +354,7 @@ def cmd_checks_repeat(a) -> int:
 
 def cmd_python_boundaries(a) -> int:
     from marshal_core.review_python_boundaries import (
-        python_mapping_null_inputs, python_null_inputs, python_numeric_boundaries, python_numeric_comparison_pairs,
+        python_falsy_inputs, python_mapping_null_inputs, python_null_inputs, python_numeric_boundaries, python_numeric_comparison_pairs,
         python_string_inputs,
     )
 
@@ -369,8 +369,13 @@ def cmd_python_boundaries(a) -> int:
         domain = json.loads(Path(a.input_domain).read_text(encoding="utf-8"))
         discover = python_guard_inputs if a.guard_inputs else python_assignment_inputs
         return _emit(discover(base, source, a.function, fields, domain))
+    if a.falsy_inputs:
+        if not a.input_domain:
+            raise ValueError("--falsy-inputs requires --input-domain")
+        domain = json.loads(Path(a.input_domain).read_text(encoding="utf-8"))
+        return _emit(python_falsy_inputs(source, a.function, fields, domain))
     if a.input_domain:
-        raise ValueError("--input-domain requires --guard-inputs or --assignment-inputs")
+        raise ValueError("--input-domain requires --guard-inputs, --assignment-inputs, or --falsy-inputs")
     discover = python_numeric_boundaries
     if a.comparison_pairs:
         discover = python_numeric_comparison_pairs
@@ -1258,6 +1263,8 @@ def build_parser() -> argparse.ArgumentParser:
                                   help="emit null targets from a function or class declaration")
     source_hint_mode.add_argument("--mapping-null-inputs", action="store_true",
                                   help="emit explicit null for bound mapping presence checks and defaults")
+    source_hint_mode.add_argument("--falsy-inputs", action="store_true",
+                                  help="emit declared falsy values for bound truthiness checks")
     source_hint_mode.add_argument("--string-inputs", action="store_true",
                                   help="emit strings from comparisons and literal membership tests")
     source_hint_mode.add_argument("--guard-inputs", metavar="BASE_SOURCE",

@@ -633,6 +633,12 @@ prioritize a declared null in `plan-test-inputs --isolate-values`. Run the calla
 to see whether it accepts or rejects null. Python callers can use
 `python_mapping_null_inputs`.
 
+Use `python-boundaries --falsy-inputs --input-domain domain.json` to select
+declared falsy values for bound operands tested by a condition or an `or`
+fallback. The hints preserve the input's JSON type, including `false`, zero,
+empty text, empty containers and null. The field-to-values output fits
+`plan-test-inputs --isolate-values`. Python callers can use `python_falsy_inputs`.
+
 Use `python-boundaries --string-inputs` to discover string values from equality, inequality and
 membership tests on literal lists, tuples and sets. Values are emitted in first-seen source
 order. Keep targets present in the declared test domain and pass the map to

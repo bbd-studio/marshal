@@ -71,6 +71,15 @@ def _truthiness_terms(node):
         yield node
 
 
+def _truthiness_sites(node):
+    if isinstance(node, (ast.If, ast.While, ast.IfExp, ast.Assert)):
+        yield from _truthiness_terms(node.test)
+    elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        # The last fallback is returned directly.
+        for operand in node.values[:-1]:
+            yield from _truthiness_terms(operand)
+
+
 def _field_root(target):
     if (
         isinstance(target, ast.Call)
@@ -166,21 +175,41 @@ def python_numeric_boundaries(
             for left, op, right in zip([node.left, *node.comparators], node.ops, node.comparators):
                 boundary(left, op, right)
                 boundary(right, op, left)
-        elif isinstance(node, (ast.If, ast.While, ast.IfExp, ast.Assert)):
-            for condition in _truthiness_terms(node.test):
-                add(expressions, condition, 0)
-                add(lengths, condition, 0)
-        elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
-            # Only operands before the last one are tested for truthiness by or.
-            for operand in node.values[:-1]:
-                for condition in _truthiness_terms(operand):
-                    add(expressions, condition, 0)
-                    add(lengths, condition, 0)
         elif isinstance(node, ast.Subscript):
             index = _number(node.slice)
             if type(index) is int:
                 add(lengths, node.value, index if index >= 0 else -index - 1)
+        else:
+            for condition in _truthiness_sites(node):
+                add(expressions, condition, 0)
+                add(lengths, condition, 0)
     return {field: sorted(found[field]) for field in sorted(found)}
+
+
+def python_falsy_inputs(
+    source: str, function: str, fields: dict[str, str], domain: dict[str, list[object]],
+) -> dict[str, list[object]]:
+    """Select declared falsy JSON inputs where Python tests a bound value's truthiness."""
+    from marshal_core.review_test_inputs import _index_domain
+
+    if not isinstance(domain, dict) or not domain:
+        raise ValueError("test input domain must be a non-empty JSON object")
+    values, _ = _index_domain(domain)
+    expressions, lengths, _ = _field_bindings(fields)
+    if unknown := fields.keys() - values.keys():
+        raise ValueError(f"input bindings reference unknown fields {sorted(unknown)!r}")
+    target = _find_function(_parse(source), function)
+    selected = set()
+    for node in _nodes(target.body):
+        for term in _truthiness_sites(node):
+            key = ast.unparse(term)
+            selected.update(expressions.get(key, ()))
+            selected.update(lengths.get(key, ()))
+    result = {}
+    for field, options in values.items():
+        if field in selected and (hints := [value for value in options if not value]):
+            result[field] = hints
+    return result
 
 
 def python_numeric_comparison_pairs(

@@ -294,6 +294,36 @@ class Parser:
     assert json.loads(capsys.readouterr().out) == result
 
 
+def test_falsy_hints_keep_declared_json_types_and_stay_on_bound_truthiness(tmp_path, capsys):
+    from marshal_core.review_python_boundaries import python_falsy_inputs
+
+    source = """
+raise RuntimeError("never execute")
+def run(user, items, limit, suffix):
+    if items and not user.get("enabled", True):
+        return limit or user["prefix"] or suffix
+    return limit == 1
+"""
+    fields = {
+        "count": "len(items)", "enabled": 'user.get("enabled", True)', "limit": "limit",
+        "prefix": 'user["prefix"]', "suffix": "suffix",
+    }
+    domain = {
+        "count": [2, 0], "enabled": [True, False],
+        "limit": [3, 0, False, None], "prefix": [["x"], [], {}, ""], "suffix": ["fallback", ""],
+    }
+    expected = {"count": [0], "enabled": [False], "limit": [0, False, None],
+                "prefix": [[], {}, ""]}
+    assert json.dumps(python_falsy_inputs(source, "run", fields, domain)) == json.dumps(expected)
+    body, bindings, data = (tmp_path / path for path in ("source.py", "fields.json", "domain.json"))
+    body.write_text(source)
+    bindings.write_text(json.dumps(fields))
+    data.write_text(json.dumps(domain))
+    assert main(["python-boundaries", str(body), "run", str(bindings),
+                 "--falsy-inputs", "--input-domain", str(data)]) == 0
+    assert json.dumps(json.loads(capsys.readouterr().out)) == json.dumps(expected)
+
+
 def test_default_variants_preserve_null_and_falsy_literals_and_skip_unsupported_defaults(
     tmp_path, capsys
 ):
