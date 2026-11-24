@@ -354,7 +354,7 @@ def cmd_checks_repeat(a) -> int:
 
 def cmd_python_boundaries(a) -> int:
     from marshal_core.review_python_boundaries import (
-        python_null_inputs, python_numeric_boundaries, python_numeric_comparison_pairs,
+        python_mapping_null_inputs, python_null_inputs, python_numeric_boundaries, python_numeric_comparison_pairs,
         python_string_inputs,
     )
 
@@ -376,6 +376,8 @@ def cmd_python_boundaries(a) -> int:
         discover = python_numeric_comparison_pairs
     elif a.null_inputs:
         discover = python_null_inputs
+    elif a.mapping_null_inputs:
+        discover = python_mapping_null_inputs
     elif a.string_inputs:
         discover = python_string_inputs
     return _emit(discover(source, a.function, fields))
@@ -1254,6 +1256,8 @@ def build_parser() -> argparse.ArgumentParser:
                                   help="emit compared field pairs in place of literal cutoffs")
     source_hint_mode.add_argument("--null-inputs", action="store_true",
                                   help="emit null targets from a function or class declaration")
+    source_hint_mode.add_argument("--mapping-null-inputs", action="store_true",
+                                  help="emit explicit null for bound mapping presence checks and defaults")
     source_hint_mode.add_argument("--string-inputs", action="store_true",
                                   help="emit strings from comparisons and literal membership tests")
     source_hint_mode.add_argument("--guard-inputs", metavar="BASE_SOURCE",

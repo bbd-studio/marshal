@@ -625,6 +625,14 @@ literal null defaults from a function or class. Supply the resulting field-to-`[
 to test with it. The extractor reads declarations in the selected symbol and does not resolve
 inherited annotations. Python callers can use `python_null_inputs`.
 
+Use `python-boundaries --mapping-null-inputs` to propose explicit null for a bound
+literal key checked with `key in mapping`, `key not in mapping`, or
+`mapping.get(key, default)` with a non-null scalar or container default.
+Bind a key with `mapping["key"]` or `mapping.get("key")`. The output can
+prioritize a declared null in `plan-test-inputs --isolate-values`. Run the callable
+to see whether it accepts or rejects null. Python callers can use
+`python_mapping_null_inputs`.
+
 Use `python-boundaries --string-inputs` to discover string values from equality, inequality and
 membership tests on literal lists, tuples and sets. Values are emitted in first-seen source
 order. Keep targets present in the declared test domain and pass the map to

@@ -263,6 +263,37 @@ def choose(value='default', *, num=None, expected: typing.Literal[42] = 42):
     }
 
 
+def test_mapping_null_hints_are_bound_to_the_selected_function(tmp_path, capsys):
+    from marshal_core.review_python_boundaries import python_mapping_null_inputs
+
+    source = """
+raise RuntimeError("source must not run")
+class Parser:
+    def read(self, options, key):
+        opts = options.get("stream", {}).get("enabled")
+        if "tools" in options and "cache" not in options:
+            return options.get("limit", -1)
+        def nested():
+            return options.get("hidden", {})
+        return options.get(key, 0), options.get("absent", None), options.get("dynamic", default())
+"""
+    fields = {
+        "stream": 'options["stream"]', "tools": 'options.get("tools")',
+        "limit": 'options["limit"]',
+        "cached": 'options["cache"]', "hidden": 'options["hidden"]',
+        "absent": 'options["absent"]', "dynamic": 'options["dynamic"]',
+        "other": 'different["stream"]',
+    }
+    result = {"cached": [None], "limit": [None], "stream": [None], "tools": [None]}
+    assert python_mapping_null_inputs(source, "Parser.read", fields) == result
+    path, binding = tmp_path / "source.py", tmp_path / "bindings.json"
+    path.write_text(source)
+    binding.write_text(json.dumps(fields))
+    assert main(["python-boundaries", str(path), "Parser.read", str(binding),
+                 "--mapping-null-inputs"]) == 0
+    assert json.loads(capsys.readouterr().out) == result
+
+
 def test_default_variants_preserve_null_and_falsy_literals_and_skip_unsupported_defaults(
     tmp_path, capsys
 ):

@@ -362,3 +362,41 @@ def python_null_inputs(source: str, symbol: str, fields: dict[str, str]) -> dict
         field: [None]
         for field in sorted({name for expr in found for name in expressions.get(expr, ())})
     }
+
+
+def _mapping_null_lookups(node):
+    if isinstance(node, ast.Compare):
+        for key, op, owner in zip([node.left, *node.comparators], node.ops, node.comparators):
+            if isinstance(op, (ast.In, ast.NotIn)):
+                yield owner, key, None
+    elif (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "get" and len(node.args) == 2 and not node.keywords
+    ):
+        key, default = node.args
+        if (
+            isinstance(default, (ast.Dict, ast.List, ast.Tuple, ast.Set))
+            or (isinstance(default, ast.Constant) and type(default.value) in (str, bool))
+            or _number(default) is not None
+        ):
+            yield node.func.value, key, node
+
+
+def python_mapping_null_inputs(
+    source: str, function: str, fields: dict[str, str],
+) -> dict[str, list[None]]:
+    """Propose null for bound keys checked for presence or read with a non-null default."""
+    expressions, _, _ = _field_bindings(fields)
+    target = _find_function(_parse(source), function)
+    found = set()
+    for node in _nodes(target.body):
+        for owner, key, lookup in _mapping_null_lookups(node):
+            if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                continue
+            bound_key = ast.Subscript(value=owner, slice=key, ctx=ast.Load())
+            getter = ast.Call(func=ast.Attribute(value=owner, attr="get", ctx=ast.Load()),
+                              args=[key], keywords=[])
+            for expression in (bound_key, getter, lookup):
+                if expression is not None:
+                    found.update(expressions.get(ast.unparse(expression), ()))
+    return {name: [None] for name in sorted(found)}
