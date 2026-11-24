@@ -269,7 +269,7 @@ def cmd_review_quorum(a) -> int:
 
 
 def cmd_review_api(a) -> int:
-    from marshal_core.review_api import LENSES, ChatCompletionsModel, review_patch
+    from marshal_core.review_api import LENSES, ChatCompletionsModel, ReviewObservations, review_patch
     from marshal_core.review_checks import CheckEvidence
 
     name = a.model or os.environ.get("MARSHAL_MODEL")
@@ -281,11 +281,15 @@ def cmd_review_api(a) -> int:
     context = Path(a.context).read_text(encoding="utf-8") if a.context else ""
     reports = [CheckEvidence.model_validate_json(Path(path).read_bytes()) for path in a.checks or ()]
     checks = reports[0] if len(reports) == 1 else reports or None
+    observations = (
+        ReviewObservations.model_validate_json(Path(a.observations).read_bytes())
+        if a.observations else None
+    )
     result = review_patch(
         patch, ChatCompletionsModel(name, base_url, key, disable_thinking=a.disable_thinking),
         context=context, lenses=tuple(a.lens or LENSES), max_input_chars=a.max_input_chars,
         max_output_tokens=a.max_output_tokens, scope=a.scope, max_calls=a.max_calls, checks=checks,
-        trace_edge_cases=a.trace_edge_cases,
+        trace_edge_cases=a.trace_edge_cases, observations=observations,
     )
     _emit(result)
     return 0 if result["status"] == "complete" else 2
@@ -1174,6 +1178,7 @@ def build_parser() -> argparse.ArgumentParser:
     api = sub.add_parser("review-api", help="review a supplied patch with an API-key model")
     api.add_argument("diff", help="unified diff path or - for stdin")
     api.add_argument("--context", help="optional source excerpts")
+    api.add_argument("--observations", help="patch-bound JSON base/head observations to send to the model")
     api.add_argument("--checks", action="append", help="JSON base/head check comparisons; may be repeated")
     api.add_argument("--model", help="model ID (defaults to MARSHAL_MODEL)")
     api.add_argument("--base-url", help="Chat Completions base URL (defaults to MARSHAL_API_BASE_URL)")

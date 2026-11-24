@@ -6,7 +6,9 @@ import httpx
 import pytest
 
 from marshal_core import cli
-from marshal_core.review_api import ChatCompletionsModel, review_patch
+from marshal_core.review_api import (
+    OBSERVATION_CONTEXT, ChatCompletionsModel, ReviewObservations, review_patch,
+)
 from marshal_core.review_checks import (
     CheckEvidence, JUnitBaseNotApplicable, compare_checks, junit_check_evidence,
 )
@@ -73,6 +75,72 @@ def test_limits_fail_before_calling_provider():
         model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
         with pytest.raises(ValueError, match="character limit"):
             review_patch(PATCH, model, max_input_chars=20)
+
+
+def test_review_cli_sends_patch_bound_observations_and_records_provenance(
+    tmp_path, monkeypatch, capsys,
+):
+    monkeypatch.setenv("MARSHAL_API_KEY", "test-key")
+    monkeypatch.setenv("MARSHAL_MODEL", "test-model")
+    monkeypatch.setenv("MARSHAL_API_BASE_URL", "https://review.example/v1")
+    diff = tmp_path / "change.diff"
+    diff.write_text(PATCH)
+    source = tmp_path / "source.txt"
+    source.write_text("Related source")
+    records = tmp_path / "observations.json"
+    payload = {
+        "patch_sha256": sha256(PATCH.encode()).hexdigest(),
+        "base_revision": "old",
+        "head_revision": "new",
+        "observations": [{"input": {"flags": []}, "base": None, "head": 2}],
+    }
+    records.write_text(json.dumps(payload))
+
+    def post(url, **request):
+        assert url == "https://review.example/v1/chat/completions"
+        data = json.loads(request["json"]["messages"][1]["content"])
+        context = "Related source\n\n" + OBSERVATION_CONTEXT + json.dumps(payload["observations"])
+        assert data == {"patch": PATCH, "related_source": context}
+        response = reply([FINDING])
+        response.request = httpx.Request("POST", url)
+        return response
+
+    monkeypatch.setattr(httpx, "post", post)
+    assert cli.main(
+        ["review-api", str(diff), "--context", str(source),
+         "--observations", str(records), "--lens", "correctness"]
+    ) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert len(report["calls"]) == 1
+    assert report["observations"] == {
+        "sha256": sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest(),
+        "base_revision": "old",
+        "head_revision": "new",
+        "count": 1,
+    }
+
+
+def test_review_observation_conflicts_fail_before_calling_provider():
+    class NoCalls:
+        def complete(self, *args):
+            pytest.fail("provider must not be called")
+
+    observations = ReviewObservations(
+        patch_sha256=sha256(PATCH.encode()).hexdigest(),
+        base_revision="before", head_revision="after",
+        observations=[{"input": {}, "base": 1, "head": 2}],
+    )
+    junit = "<testsuite><testcase classname='Test' name='example'/></testsuite>".encode()
+    checks = junit_check_evidence(
+        PATCH, junit, junit, base_revision="before", head_revision="different",
+        definition_sha256="a" * 64,
+    )
+    with pytest.raises(ValueError, match="different patch"):
+        review_patch(PATCH + "\n", NoCalls(), observations=observations)
+    with pytest.raises(ValueError, match="same base and head revisions"):
+        review_patch(PATCH, NoCalls(), observations=observations, checks=checks)
+    with pytest.raises(ValueError, match="character limit"):
+        review_patch(PATCH, NoCalls(), observations=observations, max_input_chars=150)
 
 
 def test_output_limit_keeps_token_usage():

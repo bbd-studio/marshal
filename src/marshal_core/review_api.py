@@ -9,7 +9,7 @@ from time import perf_counter
 from typing import Protocol
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
 
 from marshal_core.review import aggregate_review
 from marshal_core.review_checks import CheckEvidence, combine_check_evidence, compare_checks
@@ -42,6 +42,38 @@ TRACE_PROMPT = (
     "fallback inputs when relevant. Record 'unknown' when source cannot establish a result. "
     "Keep each entry brief. Use the trace to find concrete regressions, not stylistic changes."
 )
+OBSERVATION_CONTEXT = (
+    "Recorded local test observations on the original base and head. "
+    "These are raw observations from specific fixtures. Use the patch to "
+    "explain the behavior and report supported regressions.\n"
+)
+
+
+class ReviewObservation(BaseModel):
+    """The same local fixture input and its outcomes on two revisions."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    input: JsonValue
+    base: JsonValue
+    head: JsonValue
+
+
+class ReviewObservations(BaseModel):
+    """Patch-bound observations supplied by the caller for model review."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    patch_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    base_revision: str = Field(min_length=1, pattern=r"^\S+$")
+    head_revision: str = Field(min_length=1, pattern=r"^\S+$")
+    observations: list[ReviewObservation] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def distinct_revisions(self):
+        if self.base_revision == self.head_revision:
+            raise ValueError("observations require distinct base and head revisions")
+        return self
 
 
 class ReviewError(Exception):
@@ -301,7 +333,7 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
                  lenses: tuple[str, ...] = tuple(LENSES), max_input_chars: int = 95_000,
                  max_output_tokens: int = 4_700, scope: str = "patch", max_calls: int = 12,
                  checks: CheckEvidence | Sequence[CheckEvidence] | None = None,
-                 trace_edge_cases: bool = False) -> dict:
+                 trace_edge_cases: bool = False, observations: ReviewObservations | None = None) -> dict:
     """Run independent perspectives on a caller-supplied patch and optional source excerpts."""
     if not lenses or len(set(lenses)) != len(lenses) or any(lens not in LENSES for lens in lenses):
         raise ValueError("provide distinct supported review lenses")
@@ -317,6 +349,26 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     if checks is not None and checks.patch_sha256 != patch_sha256:
         raise ValueError("the check evidence refers to a different patch")
     check_results = compare_checks(checks.checks) if checks is not None else None
+    observation_metadata = None
+    if observations is not None:
+        if observations.patch_sha256 != patch_sha256:
+            raise ValueError("the review observations refer to a different patch")
+        revisions = observations.base_revision, observations.head_revision
+        if checks is not None and any(
+            (check.base.revision, check.head.revision) != revisions for check in checks.checks
+        ):
+            raise ValueError("review observations and checks must use the same base and head revisions")
+        data = observations.model_dump()
+        payload = json.dumps(data, sort_keys=True, allow_nan=False)
+        evidence_text = OBSERVATION_CONTEXT + json.dumps(
+            data["observations"], allow_nan=False
+        )
+        context = f"{context}\n\n{evidence_text}" if context else evidence_text
+        observation_metadata = {
+            "sha256": sha256(payload.encode()).hexdigest(),
+            "base_revision": revisions[0], "head_revision": revisions[1],
+            "count": len(observations.observations),
+        }
     if scope == "patch":
         patches = [diff]
     elif scope == "file":
@@ -357,4 +409,5 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         "aggregation": aggregate_review(findings),
         **({"checks": check_results} if check_results is not None else {}),
         **({"trace_edge_cases": True} if trace_edge_cases else {}),
+        **({"observations": observation_metadata} if observation_metadata is not None else {}),
     }
