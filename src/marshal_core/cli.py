@@ -344,6 +344,7 @@ def cmd_checks_repeat(a) -> int:
 def cmd_python_boundaries(a) -> int:
     from marshal_core.review_python_boundaries import (
         python_null_inputs, python_numeric_boundaries, python_numeric_comparison_pairs,
+        python_string_inputs,
     )
 
     source = sys.stdin.read() if a.source == "-" else Path(a.source).read_text(encoding="utf-8")
@@ -353,6 +354,8 @@ def cmd_python_boundaries(a) -> int:
         discover = python_numeric_comparison_pairs
     elif a.null_inputs:
         discover = python_null_inputs
+    elif a.string_inputs:
+        discover = python_string_inputs
     return _emit(discover(source, a.function, fields))
 
 
@@ -1167,7 +1170,7 @@ def build_parser() -> argparse.ArgumentParser:
     condition_args.add_argument("--recorded-conditions", help="JSON per-check base/head condition observations")
     repeats.set_defaults(func=cmd_checks_repeat)
 
-    python_boundaries = sub.add_parser("python-boundaries", help="find numeric cutoff hints in Python source")
+    python_boundaries = sub.add_parser("python-boundaries", help="find test input hints in Python source")
     python_boundaries.add_argument("source", help="Python source path or - for stdin")
     python_boundaries.add_argument("function", help="function, qualified method, or class in null mode")
     python_boundaries.add_argument("fields", help="JSON map of test input names to Python expressions")
@@ -1176,6 +1179,8 @@ def build_parser() -> argparse.ArgumentParser:
                                   help="emit compared field pairs in place of literal cutoffs")
     source_hint_mode.add_argument("--null-inputs", action="store_true",
                                   help="emit null targets from a function or class declaration")
+    source_hint_mode.add_argument("--string-inputs", action="store_true",
+                                  help="emit strings from comparisons and literal membership tests")
     python_boundaries.set_defaults(func=cmd_python_boundaries)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")

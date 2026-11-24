@@ -449,7 +449,7 @@ limit to the expanded grid. This works for both individual and paired test plans
 
 Use `python-boundaries source.py PackageClass.method fields.json` to generate threshold hints from
 a supplied Python function or method. The fields file maps plan field names to names, attribute
-paths, literal-key `get()` or `pop()` calls, or their lengths, such as
+paths, literal string-key subscripts, literal-key `get()` or `pop()` calls, or their lengths, such as
 `{"count":"n","batch_size":"len(items)","tokens":"usage.get('completion_tokens')"}`. This command
 parses source without executing it. It recognizes literal comparisons, truthiness guards,
 nonfinal operands in `or` fallbacks, length-related presence checks and constant indexing.
@@ -469,6 +469,12 @@ literal null defaults from a function or class. Supply the resulting field-to-`[
 `plan-test-inputs --isolate-values`. Include null in the input domain only for fields you intend
 to test with it. The extractor reads declarations in the selected symbol and does not resolve
 inherited annotations. Python callers can use `python_null_inputs`.
+
+Use `python-boundaries --string-inputs` to discover string values from equality, inequality and
+membership tests on literal lists, tuples and sets. Values are emitted in first-seen source
+order. Keep targets present in the declared test domain and pass the map to
+`plan-test-inputs --isolate-values` to test them with otherwise ordinary inputs. Python callers
+can use `python_string_inputs`.
 
 Use `plan-test-pairs` when two inputs should differ only in one field. The variants file is a JSON
 object such as `{"field":"encoding","reference":"plain","candidate":"alias"}`. Both values must

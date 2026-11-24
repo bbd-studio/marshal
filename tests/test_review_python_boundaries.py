@@ -153,6 +153,38 @@ def test_lookup_bindings_require_literal_keys_and_a_simple_receiver():
             python_numeric_boundaries(source, "f", {"values": binding})
 
 
+def test_string_input_hints_preserve_order_and_accept_literal_key_bindings(tmp_path, capsys):
+    from marshal_core.review_python_boundaries import python_string_inputs
+
+    source = """
+class Renderer:
+    def render(self, options, entry):
+        if entry["type"] in ("video", "image", "video", 7):
+            return "output"
+        if "value" == options.get("kind"):
+            return "output"
+        if entry["type"] not in {"text", "file"} or entry["type"] != "audio":
+            return "output"
+        if entry["type"] in "substring" or entry["type"] < "order":
+            return "output"
+        def unrelated():
+            return entry["type"] == "nested"
+"""
+    fields = {"block": 'entry["type"]', "kind": "options.get('kind')"}
+    expected = {"block": ["video", "image", "text", "file", "audio"], "kind": ["value"]}
+    assert python_string_inputs(source, "Renderer.render", fields) == expected
+
+    path = tmp_path / "source.py"
+    path.write_text(source)
+    bindings = tmp_path / "fields.json"
+    bindings.write_text(json.dumps(fields))
+    assert (
+        main(["python-boundaries", str(path), "Renderer.render", str(bindings), "--string-inputs"])
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == expected
+
+
 def test_null_hints_cover_defaults_class_fields_and_top_level_unions(tmp_path, capsys):
     from marshal_core.review_python_boundaries import python_null_inputs
 

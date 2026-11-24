@@ -1,4 +1,4 @@
-"""Find numeric test-input hints in Python source without evaluating the code."""
+"""Find test-input hints in Python source without evaluating the code."""
 
 import ast
 from math import isfinite
@@ -81,7 +81,11 @@ def _field_root(target):
         and isinstance(target.args[0].value, str)
     ):
         target = target.func.value
-    while isinstance(target, ast.Attribute):
+    while isinstance(target, (ast.Attribute, ast.Subscript)):
+        if isinstance(target, ast.Subscript) and (
+            not isinstance(target.slice, ast.Constant) or not isinstance(target.slice.value, str)
+        ):
+            return None
         target = target.value
     return target if isinstance(target, ast.Name) else None
 
@@ -106,7 +110,7 @@ def _field_bindings(fields):
             target = node.args[0]
         if (root := _field_root(target)) is None:
             raise ValueError(
-                "field expressions must be names, attributes, literal-key get()/pop() lookups, "
+                "field expressions must be names, attributes, literal-key lookups or subscripts, "
                 "or len() of those"
             )
         expression_key = ast.unparse(node)
@@ -201,6 +205,34 @@ def python_numeric_comparison_pairs(
                 for candidate in expressions.get(b, ()):
                     pairs.add(tuple(sorted((reference, candidate))))
     return [list(pair) for pair in sorted(pairs)]
+
+
+def python_string_inputs(
+    source: str, function: str, fields: dict[str, str]
+) -> dict[str, list[str]]:
+    """Find string literals compared to bound expressions, in first-seen order."""
+    expressions, _, _ = _field_bindings(fields)
+    found: dict[str, dict[str, None]] = {}
+
+    def collect(target, candidates):
+        names = expressions.get(ast.unparse(target), ())
+        for candidate in candidates:
+            if isinstance(candidate, ast.Constant) and isinstance(candidate.value, str):
+                for name in names:
+                    found.setdefault(name, {})[candidate.value] = None
+
+    for node in _nodes(_find_function(_parse(source), function).body):
+        if not isinstance(node, ast.Compare):
+            continue
+        for left, op, right in zip([node.left, *node.comparators], node.ops, node.comparators):
+            if isinstance(op, (ast.Eq, ast.NotEq)):
+                collect(left, (right,))
+                collect(right, (left,))
+            elif isinstance(op, (ast.In, ast.NotIn)) and isinstance(
+                right, (ast.List, ast.Tuple, ast.Set)
+            ):
+                collect(left, right.elts)
+    return {field: list(values) for field, values in found.items()}
 
 
 def _literal_none(node):
