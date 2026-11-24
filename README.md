@@ -283,6 +283,19 @@ on each side of equality and an equal pair when available. It then favors other 
 before group and pair coverage. Null and nonnumeric values remain available as ordinary inputs.
 Use `comparison_pairs=` in Python. Exclusions apply before the nearest pairs are calculated.
 
+Use `plan-test-pairs` when two inputs should differ only in one field. The variants file is a JSON
+object such as `{"field":"encoding","reference":"plain","candidate":"alias"}`. Both values must
+be in the field's domain. Each pair uses the same values for every other field, and the planner
+chooses contexts where both variants satisfy the exclusions. A limit of three pairs requires up
+to six input executions per revision. The combination cap applies to the context grid.
+
+```bash
+python -m marshal_core.cli plan-test-pairs inputs.json variants.json --limit 3 > pairs.json
+```
+
+Python callers can use `marshal_core.review_test_inputs.plan_test_input_pairs`. Run both members
+of each pair and send comparable outputs to `checks-values` as path-equivalence observations.
+
 The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
 the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates
 for triage. A quorum indicates agreement between perspectives. Use behavioral evidence or team

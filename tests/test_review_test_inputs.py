@@ -3,7 +3,7 @@ import json
 import pytest
 
 from marshal_core.cli import main
-from marshal_core.review_test_inputs import plan_test_inputs
+from marshal_core.review_test_inputs import plan_test_input_pairs, plan_test_inputs
 
 
 def test_covers_individual_values_before_pairs_within_budget():
@@ -229,3 +229,60 @@ def test_comparison_pair_validation_and_cli(tmp_path, capsys):
         domain,
         comparison_pairs=[["asked", "limit"]],
     )
+
+
+def test_paired_inputs_vary_exactly_one_field_and_copy_values():
+    domain = {"form": [1, True], "context": [{"marker": [0]}, {"marker": [1]}]}
+    plan = plan_test_input_pairs(domain, field="form", reference=1, candidate=True)
+    assert plan["candidate_contexts"] == 2
+    assert plan["input_executions"] == 4
+    for pair in plan["pairs"]:
+        assert type(pair["reference"]["form"]) is int
+        assert pair["candidate"]["form"] is True
+        assert pair["reference"]["context"] == pair["candidate"]["context"]
+    plan["pairs"][0]["reference"]["context"]["marker"].append(2)
+    assert plan["pairs"][0]["candidate"]["context"] == {"marker": [0]}
+    assert domain["context"][0] == {"marker": [0]}
+
+
+def test_paired_inputs_skip_contexts_when_either_variant_is_excluded():
+    domain = {"mode": ["a", "b", "unused"], "size": [1, 2, 3, 4]}
+    options = {"field": "mode", "reference": "a", "candidate": "b"}
+    exclusions = [
+        {"mode": "a", "size": 1},
+        {"mode": "b", "size": 2},
+        {"size": 3},
+        {"mode": "unused"},
+    ]
+    assert plan_test_input_pairs(domain, **options, exclude=exclusions) == {
+        "pairs": [{"reference": {"mode": "a", "size": 4}, "candidate": {"mode": "b", "size": 4}}],
+        "candidate_contexts": 1,
+        "input_executions": 2,
+    }
+    with pytest.raises(ValueError, match="no shared context"):
+        plan_test_input_pairs(domain, **options, exclude=[{"mode": "b"}])
+    with pytest.raises(ValueError, match="outside the domain"):
+        plan_test_input_pairs(domain, **options, exclude=[{"mode": "unknown"}])
+
+
+def test_paired_inputs_support_one_field_and_validate_variants():
+    assert plan_test_input_pairs(
+        {"mode": [None, False]}, field="mode", reference=None, candidate=False
+    )["pairs"] == [
+        {"reference": {"mode": None}, "candidate": {"mode": False}},
+    ]
+    with pytest.raises(ValueError, match="outside the domain"):
+        plan_test_input_pairs({"mode": [False]}, field="mode", reference=False, candidate=0)
+    with pytest.raises(ValueError, match="must be distinct"):
+        plan_test_input_pairs({"mode": [False]}, field="mode", reference=False, candidate=False)
+
+
+def test_plan_test_pairs_cli(tmp_path, capsys):
+    domain = {"encoding": ["old", "new"], "size": [1, 2]}
+    variants = {"field": "encoding", "reference": "old", "candidate": "new"}
+    source, pair_file = tmp_path / "domain.json", tmp_path / "variants.json"
+    source.write_text(json.dumps(domain), encoding="utf-8")
+    pair_file.write_text(json.dumps(variants), encoding="utf-8")
+
+    assert main(["plan-test-pairs", str(source), str(pair_file), "--limit", "1"]) == 0
+    assert json.loads(capsys.readouterr().out) == plan_test_input_pairs(domain, **variants, limit=1)

@@ -322,6 +322,20 @@ def cmd_plan_test_inputs(a) -> int:
     ))
 
 
+def cmd_plan_test_pairs(a) -> int:
+    from marshal_core.review_test_inputs import plan_test_input_pairs
+
+    source = sys.stdin.read() if a.domain == "-" else Path(a.domain).read_text(encoding="utf-8")
+    variants = json.loads(Path(a.variants).read_text(encoding="utf-8"))
+    if not isinstance(variants, dict) or variants.keys() != {"field", "reference", "candidate"}:
+        raise ValueError("variants must have field, reference and candidate keys")
+    exclusions = json.loads(Path(a.exclude).read_text(encoding="utf-8")) if a.exclude else ()
+    return _emit(plan_test_input_pairs(
+        json.loads(source), **variants, limit=a.limit, max_combinations=a.max_combinations,
+        exclude=exclusions,
+    ))
+
+
 def cmd_checks_values(a) -> int:
     from pydantic import TypeAdapter
     from marshal_core.review_values import EquivalenceCheck, ValueCheck, value_check_evidence
@@ -1065,6 +1079,14 @@ def build_parser() -> argparse.ArgumentParser:
     inputs.add_argument("--priority-groups", help="JSON array of field groups to prioritize")
     inputs.add_argument("--comparison-pairs", help="JSON array of numeric field pairs to test near equality")
     inputs.set_defaults(func=cmd_plan_test_inputs)
+
+    pair_inputs = sub.add_parser("plan-test-pairs", help="select matched inputs for two field variants")
+    pair_inputs.add_argument("domain", help="JSON field-to-values map path or - for stdin")
+    pair_inputs.add_argument("variants", help="JSON object with field, reference and candidate")
+    pair_inputs.add_argument("--limit", type=int, default=3, help="maximum number of pairs")
+    pair_inputs.add_argument("--max-combinations", type=int, default=4096)
+    pair_inputs.add_argument("--exclude", help="JSON array of field combinations to exclude")
+    pair_inputs.set_defaults(func=cmd_plan_test_pairs)
 
     rv = sub.add_parser("review-verify")
     rv.add_argument("--votes-json", dest="votes_json", required=True)

@@ -16,11 +16,24 @@ class TestInputPlan(TypedDict):
     candidate_combinations: int
 
 
+class TestInputPair(TypedDict):
+    reference: dict[str, object]
+    candidate: dict[str, object]
+
+
+class TestInputPairPlan(TypedDict):
+    pairs: list[TestInputPair]
+    candidate_contexts: int
+    input_executions: int
+
+
 def _value_key(value: object) -> str:
     return json.dumps(value, sort_keys=True, allow_nan=False)
 
 
 def _exclusion_rules(exclude, value_indices, varying_fields):
+    if not isinstance(exclude, Sequence) or isinstance(exclude, (str, bytes, bytearray)):
+        raise ValueError("exclusions must be an array of field-to-value objects")
     rules = []
     for fields in exclude:
         if not isinstance(fields, dict) or not fields:
@@ -120,6 +133,33 @@ def _comparison_points(rows, pairs, field_indices, values_by_field):
     }
 
 
+def _validate_bounds(domain, limit, max_combinations):
+    if not isinstance(domain, dict) or not domain:
+        raise ValueError("test input domain must be a non-empty JSON object")
+    if type(limit) is not int or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    if type(max_combinations) is not int or max_combinations < 1:
+        raise ValueError("max_combinations must be a positive integer")
+
+
+def _index_domain(domain):
+    values_by_field = {}
+    value_indices = {}
+    for field, values in domain.items():
+        if not isinstance(field, str) or not field or not isinstance(values, list) or not values:
+            raise ValueError("each test input field must have a non-empty name and value list")
+        unique = {}
+        for value in values:
+            try:
+                key = _value_key(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid JSON test value for field {field!r}") from exc
+            unique.setdefault(key, value)
+        values_by_field[field] = list(unique.values())
+        value_indices[field] = {key: index for index, key in enumerate(unique)}
+    return values_by_field, value_indices
+
+
 def plan_test_inputs(
     domain: dict[str, list[object]],
     *,
@@ -138,27 +178,8 @@ def plan_test_inputs(
     Comparison pairs favor the nearest eligible numeric values in each ordering.
     The field and value order breaks ties. The function only selects data for the caller's tests.
     """
-    if not isinstance(domain, dict) or not domain:
-        raise ValueError("test input domain must be a non-empty JSON object")
-    if type(limit) is not int or limit < 1:
-        raise ValueError("limit must be a positive integer")
-    if type(max_combinations) is not int or max_combinations < 1:
-        raise ValueError("max_combinations must be a positive integer")
-
-    values_by_field = {}
-    value_indices = {}
-    for field, values in domain.items():
-        if not isinstance(field, str) or not field or not isinstance(values, list) or not values:
-            raise ValueError("each test input field must have a non-empty name and value list")
-        unique = {}
-        for value in values:
-            try:
-                key = _value_key(value)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"invalid JSON test value for field {field!r}") from exc
-            unique.setdefault(key, value)
-        values_by_field[field] = list(unique.values())
-        value_indices[field] = {key: index for index, key in enumerate(unique)}
+    _validate_bounds(domain, limit, max_combinations)
+    values_by_field, value_indices = _index_domain(domain)
 
     combinations_count = prod(map(len, values_by_field.values()))
     if combinations_count > max_combinations:
@@ -168,8 +189,6 @@ def plan_test_inputs(
     varying = [values_by_field[field] for field in varying_fields]
     constant_count = len(domain) - len(varying)
     field_pairs = list(combinations(range(len(varying)), 2))
-    if not isinstance(exclude, Sequence) or isinstance(exclude, (str, bytes, bytearray)):
-        raise ValueError("exclusions must be an array of field-to-value objects")
     field_indices = {field: index for index, field in enumerate(varying_fields)}
     rules = _exclusion_rules(exclude, value_indices, field_indices)
     priority_axes = [
@@ -262,4 +281,69 @@ def plan_test_inputs(
         "individual_values_covered": len(seen_values) + constant_count,
         "pairs_covered": len(seen_pairs) + constant_pairs,
         "candidate_combinations": combinations_count,
+    }
+
+
+def plan_test_input_pairs(
+    domain: dict[str, list[object]],
+    *,
+    field: str,
+    reference: object,
+    candidate: object,
+    limit: int = 3,
+    max_combinations: int = 4096,
+    exclude: Sequence[dict[str, object]] = (),
+) -> TestInputPairPlan:
+    """Select common contexts for two declared variants of one field."""
+    _validate_bounds(domain, limit, max_combinations)
+    values_by_field, value_indices = _index_domain(domain)
+    if not isinstance(field, str) or field not in value_indices:
+        raise ValueError(f"variant references unknown field {field!r}")
+    try:
+        left, right = (value_indices[field][_value_key(value)] for value in (reference, candidate))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"variant values are outside the domain for field {field!r}") from exc
+    if left == right:
+        raise ValueError("reference and candidate variants must be distinct")
+
+    fields = list(domain)
+    axis = fields.index(field)
+    rules = _exclusion_rules(exclude, value_indices, {name: i for i, name in enumerate(fields)})
+    contexts = {name: values for name, values in values_by_field.items() if name != field}
+    context_exclusions = []
+    for rule in rules:
+        if any(position == axis and index not in (left, right) for position, index in rule):
+            continue
+        projected = {
+            fields[position]: values_by_field[fields[position]][index]
+            for position, index in rule
+            if position != axis
+        }
+        if not projected:
+            raise ValueError("exclusions leave no shared context for the two variants")
+        context_exclusions.append(projected)
+
+    if contexts:
+        plan = plan_test_inputs(
+            contexts, limit=limit, max_combinations=max_combinations, exclude=context_exclusions
+        )
+        selected = plan["cases"]
+        candidate_contexts = plan["candidate_combinations"]
+    else:
+        selected, candidate_contexts = [{}], 1
+
+    def with_variant(context, index):
+        return {
+            name: deepcopy(values_by_field[field][index] if name == field else context[name])
+            for name in fields
+        }
+
+    pairs = [
+        TestInputPair(reference=with_variant(context, left), candidate=with_variant(context, right))
+        for context in selected
+    ]
+    return {
+        "pairs": pairs,
+        "candidate_contexts": candidate_contexts,
+        "input_executions": 2 * len(pairs),
     }
