@@ -195,6 +195,10 @@ to the same test definition on base and head and import their results with `chec
 The domain can contain up to 4096 distinct combinations by default. Adjust this bound with
 `--max-combinations` or `max_combinations`.
 
+Use `--isolate-nulls` or `isolate_nulls=True` to try each field's declared `null` while leaving the
+other fields at their first values. These cases come after the first case and share the same case
+limit. Put a representative value first for each field when using this option.
+
 The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
 the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates
 for triage. A quorum indicates agreement between perspectives. Use behavioral evidence or team

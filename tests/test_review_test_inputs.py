@@ -51,6 +51,21 @@ def test_rejects_large_grid_and_invalid_values():
         plan_test_inputs({"input": [float("nan")]})
 
 
+def test_isolates_each_null_and_reports_only_coverage_of_returned_rows():
+    domain = {"partition": [False, None, True], "payload": ["false", "true", None], "rows": [1, 2]}
+
+    result = plan_test_inputs(domain, limit=3, isolate_nulls=True)
+
+    assert result["cases"] == [
+        {"partition": False, "payload": "false", "rows": 1},
+        {"partition": None, "payload": "false", "rows": 1},
+        {"partition": False, "payload": None, "rows": 1},
+    ]
+    assert result["individual_values_covered"] == 5
+    assert result["pairs_covered"] == 7
+    assert plan_test_inputs(domain, limit=1, isolate_nulls=True)["cases"] == result["cases"][:1]
+
+
 def test_cli_plans_inputs_without_provider_configuration(tmp_path, capsys, monkeypatch):
     monkeypatch.delenv("MARSHAL_API_KEY", raising=False)
     domain = tmp_path / "domain.json"
@@ -63,3 +78,10 @@ def test_cli_plans_inputs_without_provider_configuration(tmp_path, capsys, monke
         "pairs_covered": 0,
         "candidate_combinations": 3,
     }
+
+    domain.write_text('{"partition":[false,null],"rows":[1,2]}', encoding="utf-8")
+    assert main(["plan-test-inputs", str(domain), "--limit", "2", "--isolate-nulls"]) == 0
+    assert json.loads(capsys.readouterr().out)["cases"] == [
+        {"partition": False, "rows": 1},
+        {"partition": None, "rows": 1},
+    ]

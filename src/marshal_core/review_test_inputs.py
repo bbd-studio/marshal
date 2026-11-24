@@ -19,9 +19,11 @@ def plan_test_inputs(
     *,
     limit: int = 6,
     max_combinations: int = 4096,
+    isolate_nulls: bool = False,
 ) -> TestInputPlan:
     """Cover unseen field values, then unseen pairs, from an ordered finite JSON domain.
 
+    When isolate_nulls is set, try each declared null alongside the first values of the other fields.
     The field and value order breaks ties. The function only selects data for the caller's tests.
     """
     if not isinstance(domain, dict) or not domain:
@@ -54,7 +56,7 @@ def plan_test_inputs(
     remaining = list(product(*(range(len(values)) for values in varying)))
     seen_values = set()
     seen_pairs = set()
-    cases = []
+    selected = []
 
     def points(row):
         return ((left, row[left], right, row[right]) for left, right in field_pairs)
@@ -70,6 +72,22 @@ def plan_test_inputs(
         row = remaining.pop(index)
         seen_values.update(enumerate(row))
         seen_pairs.update(points(row))
+        selected.append(row)
+
+    if isolate_nulls:
+        nominal = selected[0]
+        null_variants = [
+            nominal[:field] + (index,) + nominal[field + 1 :]
+            for field, values in enumerate(varying)
+            for index, value in enumerate(values)
+            if value is None and index != nominal[field]
+        ]
+        selected = list(dict.fromkeys([nominal, *null_variants, *selected]))[:limit]
+        seen_values = {point for row in selected for point in enumerate(row)}
+        seen_pairs = {pair for row in selected for pair in points(row)}
+
+    cases = []
+    for row in selected:
         varying_values = iter(row)
         cases.append(
             {

@@ -308,6 +308,7 @@ def cmd_plan_test_inputs(a) -> int:
     source = sys.stdin.read() if a.domain == "-" else Path(a.domain).read_text(encoding="utf-8")
     return _emit(plan_test_inputs(
         json.loads(source), limit=a.limit, max_combinations=a.max_combinations,
+        isolate_nulls=a.isolate_nulls,
     ))
 
 
@@ -1022,6 +1023,8 @@ def build_parser() -> argparse.ArgumentParser:
     inputs.add_argument("domain", help="JSON field-to-values map path or - for stdin")
     inputs.add_argument("--limit", type=int, default=6)
     inputs.add_argument("--max-combinations", type=int, default=4096)
+    inputs.add_argument("--isolate-nulls", action="store_true",
+                        help="test each declared null with other fields at their first values")
     inputs.set_defaults(func=cmd_plan_test_inputs)
 
     rv = sub.add_parser("review-verify")
