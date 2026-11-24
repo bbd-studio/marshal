@@ -292,6 +292,21 @@ threshold and consistency checks apply within each condition. Each output ID is 
 encoded as a string, with the condition first and the original check ID second. The report title
 also includes the condition. Python callers can pass the same labels as `conditions=`.
 
+When checks observe their own execution conditions, use `--recorded-conditions` in place of
+`--conditions`. Supply an `allowed` map from each check ID to its predeclared input or setup conditions,
+plus a `reports` array in report order. Each report maps check IDs to their independently recorded
+`base` and `head` conditions. Use an input, branch selected before the result, or a harness event
+independent of pass/fail. Missing, unknown, and mismatched labels are reported as incomparable with
+a JSON null in the condition slot. They do not count toward confirmation of an aligned condition.
+Python callers can pass a `RecordedConditions` instance as `recorded_conditions=`.
+
+```json
+{"allowed":{"queue-order":["before-submit","after-submit"]},"reports":[
+  {"queue-order":{"base":"after-submit","head":"after-submit"}},
+  {"queue-order":{"base":"after-submit","head":"after-submit"}}
+]}
+```
+
 Use `plan-test-inputs` to select cases from an explicit JSON field-to-values map for an existing
 functional test. It prioritizes uncovered individual values and then uncovered pairs within the
 case limit. Field and value order breaks ties. The command runs locally without an API key.

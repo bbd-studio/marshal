@@ -4,8 +4,32 @@ from collections import Counter, defaultdict
 from collections.abc import Sequence
 from hashlib import sha256
 import json
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from marshal_core.review_checks import CheckComparison, CheckEvidence
+
+
+ConditionLabel = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class RecordedCondition(BaseModel):
+    """Conditions captured independently from the two sides of one check."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    base: ConditionLabel | None = None
+    head: ConditionLabel | None = None
+
+
+class RecordedConditions(BaseModel):
+    """Predeclared condition vocabulary and the recorded conditions in report order."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    allowed: dict[str, Annotated[list[ConditionLabel], Field(min_length=1)]]
+    reports: list[dict[str, RecordedCondition]]
 
 
 def _repeat_check(
@@ -61,7 +85,7 @@ def _repeat_check(
     )
 
 
-def _conditioned_check(comparison: CheckComparison, condition: str) -> CheckComparison:
+def _conditioned_check(comparison: CheckComparison, condition: str | None) -> CheckComparison:
     def bind(observation):
         definition = json.dumps(
             ["marshal-check-condition-v1", condition, observation.definition_sha256]
@@ -72,10 +96,22 @@ def _conditioned_check(comparison: CheckComparison, condition: str) -> CheckComp
 
     return CheckComparison(
         id=json.dumps([condition, comparison.id], ensure_ascii=False, separators=(",", ":")),
-        title=f"{comparison.title} [{condition}]",
+        title=f"{comparison.title} [{condition if condition is not None else 'condition unverified'}]",
         base=bind(comparison.base),
         head=bind(comparison.head),
     )
+
+
+def _align_condition(
+    recorded: RecordedCondition | None, allowed: set[str]
+) -> tuple[str | None, str]:
+    if recorded is None or recorded.base is None or recorded.head is None:
+        return None, "missing base or head condition"
+    if recorded.base not in allowed or recorded.head not in allowed:
+        return None, "condition outside the declared vocabulary"
+    if recorded.base != recorded.head:
+        return None, "different base and head conditions"
+    return recorded.base, ""
 
 
 def merge_check_repetitions(
@@ -84,10 +120,16 @@ def merge_check_repetitions(
     *,
     min_confirmations: int = 2,
     conditions: Sequence[str] | None = None,
+    recorded_conditions: RecordedConditions | None = None,
 ) -> CheckEvidence:
     """Require matching paired outcomes across independent reports within each declared condition."""
     if type(min_confirmations) is not int or not 2 <= min_confirmations <= len(reports):
         raise ValueError("min_confirmations must be at least two and at most the report count")
+    if recorded_conditions is not None:
+        if conditions is not None:
+            raise ValueError("use either declared or recorded conditions")
+        if len(recorded_conditions.reports) != len(reports):
+            raise ValueError("recorded conditions must have one object per check report")
     if conditions is None:
         labels = [None] * len(reports)
     else:
@@ -110,18 +152,49 @@ def merge_check_repetitions(
 
     report_counts = Counter(labels)
     grouped: dict[tuple[str | None, str], list[CheckComparison]] = defaultdict(list)
-    for label, report in zip(labels, reports):
+    unverified: dict[str, Counter[str]] = defaultdict(Counter)
+    allowed = (
+        {key: set(values) for key, values in recorded_conditions.allowed.items()}
+        if recorded_conditions
+        else {}
+    )
+    for index, report in enumerate(reports):
+        actual = recorded_conditions.reports[index] if recorded_conditions else {}
         seen = set()
         for check in report.checks:
             if check.id in seen:
                 raise ValueError(f"duplicate check ID {check.id!r} in one report")
             seen.add(check.id)
+            label = labels[index]
+            if recorded_conditions is not None:
+                label, reason = _align_condition(actual.get(check.id), allowed.get(check.id, set()))
+                if reason:
+                    unverified[check.id][reason] += 1
             grouped[label, check.id].append(check)
+        if missing := actual.keys() - seen:
+            raise ValueError(f"recorded conditions refer to absent checks {sorted(missing)!r}")
 
     comparisons = []
     for label, identifier in sorted(grouped, key=lambda key: (key[0] or "", key[1])):
-        comparison = _repeat_check(
-            grouped[label, identifier], report_counts[label], min_confirmations
+        trials = grouped[label, identifier]
+        if recorded_conditions is not None and label is None:
+            first = trials[0]
+            reasons = ", ".join(
+                f"{reason} ({count})" for reason, count in sorted(unverified[identifier].items())
+            )
+            evidence = f"Condition could not be verified in {len(trials)} reports. {reasons}."
+            comparison = CheckComparison(
+                id=first.id,
+                title=first.title,
+                base=first.base.model_copy(update={"status": "skipped", "evidence": evidence}),
+                head=first.head.model_copy(update={"status": "skipped", "evidence": evidence}),
+            )
+        else:
+            report_count = len(trials) if recorded_conditions is not None else report_counts[label]
+            comparison = _repeat_check(trials, report_count, min_confirmations)
+        comparisons.append(
+            _conditioned_check(comparison, label)
+            if label is not None or recorded_conditions is not None
+            else comparison
         )
-        comparisons.append(comparison if label is None else _conditioned_check(comparison, label))
     return CheckEvidence(patch_sha256=digest, checks=comparisons)

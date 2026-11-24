@@ -309,7 +309,7 @@ def cmd_checks_junit(a) -> int:
 
 
 def cmd_checks_repeat(a) -> int:
-    from marshal_core.review_check_repeats import merge_check_repetitions
+    from marshal_core.review_check_repeats import RecordedConditions, merge_check_repetitions
     from marshal_core.review_checks import CheckEvidence
 
     diff = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
@@ -318,8 +318,12 @@ def cmd_checks_repeat(a) -> int:
         raise ValueError("each check report path must be distinct")
     reports = [CheckEvidence.model_validate_json(path.read_bytes()) for path in paths]
     conditions = json.loads(Path(a.conditions).read_text(encoding="utf-8")) if a.conditions else None
+    recorded = RecordedConditions.model_validate_json(
+        Path(a.recorded_conditions).read_bytes()
+    ) if a.recorded_conditions else None
     return _emit(merge_check_repetitions(
-        diff, reports, min_confirmations=a.min_confirmations, conditions=conditions
+        diff, reports, min_confirmations=a.min_confirmations, conditions=conditions,
+        recorded_conditions=recorded,
     ).model_dump())
 
 
@@ -1111,7 +1115,9 @@ def build_parser() -> argparse.ArgumentParser:
     repeats.add_argument("diff", help="unified diff path or - for stdin")
     repeats.add_argument("reports", nargs="+", help="JSON check evidence files")
     repeats.add_argument("--min-confirmations", type=int, default=2)
-    repeats.add_argument("--conditions", help="JSON array of predeclared labels in report order")
+    condition_args = repeats.add_mutually_exclusive_group()
+    condition_args.add_argument("--conditions", help="JSON array of predeclared labels in report order")
+    condition_args.add_argument("--recorded-conditions", help="JSON per-check base/head condition observations")
     repeats.set_defaults(func=cmd_checks_repeat)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")

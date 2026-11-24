@@ -148,3 +148,73 @@ def test_conditions_preserve_disagreement_and_definition_checks_within_each_grou
     for invalid in (["only one"], ["ok", " ", "ok"], "abc", ["ok", None, "ok"]):
         with pytest.raises(ValueError, match="one non-empty label per check report"):
             merge_check_repetitions(PATCH, reports, conditions=invalid)
+
+
+def test_recorded_conditions_align_each_check_independently(tmp_path, capsys):
+    from marshal_core.review_check_repeats import RecordedConditions
+
+    defect = check("defect", "pass", "fail")
+    control = check("control", "pass", "fail")
+    reports = [report(defect, control), report(defect, control), report(defect, control)]
+    metadata = {
+        "allowed": {"defect": ["late", "early"], "control": ["on", "off"]},
+        "reports": [
+            {"defect": {"base": "late", "head": "late"}, "control": {"base": "on", "head": "off"}},
+            {"defect": {"base": "late", "head": "late"}, "control": {"base": "on", "head": "off"}},
+            {
+                "defect": {"base": "early", "head": "late"},
+                "control": {"base": "on", "head": "invalid"},
+            },
+        ],
+    }
+    patch_file = tmp_path / "change.diff"
+    patch_file.write_text(PATCH)
+    metadata_file = tmp_path / "conditions.json"
+    metadata_file.write_text(json.dumps(metadata))
+    paths = []
+    for index, item in enumerate(reports):
+        path = tmp_path / f"{index}.json"
+        path.write_text(item.model_dump_json())
+        paths.append(str(path))
+    assert (
+        main(
+            ["checks-repeat", str(patch_file), *paths, "--recorded-conditions", str(metadata_file)]
+        )
+        == 0
+    )
+    joined = CheckEvidence.model_validate_json(capsys.readouterr().out)
+    assert joined == merge_check_repetitions(
+        PATCH, reports, recorded_conditions=RecordedConditions.model_validate(metadata)
+    )
+    result = compare_checks(joined.checks)
+    assert [json.loads(identifier) for identifier in result["regressions"]] == [["late", "defect"]]
+    assert [json.loads(identifier) for identifier in result["incomparable"]] == [
+        [None, "control"],
+        [None, "defect"],
+    ]
+    assert "different base and head conditions (2)" in joined.checks[0].head.evidence
+    assert "outside the declared vocabulary (1)" in joined.checks[0].head.evidence
+
+
+def test_recorded_conditions_do_not_count_incomplete_or_mislabeled_reports():
+    from marshal_core.review_check_repeats import RecordedCondition, RecordedConditions
+
+    row = report(check("one", "pass", "fail"))
+    metadata = RecordedConditions(
+        allowed={"one": ["early"]},
+        reports=[{"one": RecordedCondition(base="early", head="early")}, {}],
+    )
+    result = compare_checks(
+        merge_check_repetitions(PATCH, [row, row], recorded_conditions=metadata).checks
+    )
+    assert len(result["incomparable"]) == 2
+    assert not result["regressions"]
+    with pytest.raises(ValueError, match="one object per check report"):
+        merge_check_repetitions(PATCH, [row, row, row], recorded_conditions=metadata)
+    with pytest.raises(ValueError, match="either declared or recorded"):
+        merge_check_repetitions(
+            PATCH, [row, row], conditions=["early", "early"], recorded_conditions=metadata
+        )
+    metadata.reports[1]["unknown"] = RecordedCondition(base="early", head="early")
+    with pytest.raises(ValueError, match="absent checks"):
+        merge_check_repetitions(PATCH, [row, row], recorded_conditions=metadata)
