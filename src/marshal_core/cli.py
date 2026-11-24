@@ -360,6 +360,8 @@ def cmd_python_boundaries(a) -> int:
 
     source = sys.stdin.read() if a.source == "-" else Path(a.source).read_text(encoding="utf-8")
     fields = json.loads(Path(a.fields).read_text(encoding="utf-8"))
+    if a.call_signatures and not a.call_argument_inputs:
+        raise ValueError("--call-signatures requires --call-argument-inputs")
     if (a.guard_inputs or a.guard_path_inputs or a.changed_branch_inputs or a.new_guard_pairs
             or a.assignment_inputs or a.call_argument_inputs):
         from marshal_core.review_python_guards import (
@@ -380,6 +382,10 @@ def cmd_python_boundaries(a) -> int:
             python_new_guard_pairs if a.new_guard_pairs else
             python_call_argument_inputs if a.call_argument_inputs else python_assignment_inputs
         )
+        if a.call_signatures:
+            signatures = json.loads(Path(a.call_signatures).read_text(encoding="utf-8"))
+            return _emit(python_call_argument_inputs(base, source, a.function, fields, domain,
+                                                    signatures=signatures))
         return _emit(discover(base, source, a.function, fields, domain))
     if a.falsy_inputs:
         if not a.input_domain:
@@ -1329,7 +1335,9 @@ def build_parser() -> argparse.ArgumentParser:
     source_hint_mode.add_argument("--assignment-inputs", metavar="BASE_SOURCE",
                                   help="emit test combinations where matching local assignments changed")
     source_hint_mode.add_argument("--call-argument-inputs", metavar="BASE_SOURCE",
-                                  help="emit test combinations where one matched call argument changes value")
+                                  help="emit test combinations where matched call arguments change value")
+    python_boundaries.add_argument("--call-signatures",
+                                   help="map callee names to ordered positional parameter names")
     python_boundaries.add_argument("--input-domain", "--guard-domain",
                                    help="finite input-domain JSON for base and head comparisons")
     python_boundaries.set_defaults(func=cmd_python_boundaries)

@@ -121,8 +121,7 @@ def _assignment_values(source, function):
     return assignments
 
 
-def _call_argument_values(source, function):
-    arguments = defaultdict(list)
+def _call_arguments(source, function, signatures):
     body = _find_function(_parse(source), function).body
     for node in _nodes(body):
         if not isinstance(node, ast.Call):
@@ -131,16 +130,92 @@ def _call_argument_values(source, function):
             item.arg is None for item in node.keywords
         ):
             continue
-        positions = list(enumerate(node.args))
         keywords = sorted(((item.arg, item.value) for item in node.keywords), key=lambda item: item[0])
         if len({key for key, _ in keywords}) != len(keywords):
             continue
-        operands = positions + keywords
-        callee = ast.dump(node.func)
+        callee = ast.unparse(node.func)
+        if callee in signatures:
+            names = signatures[callee]
+            if len(node.args) > len(names):
+                continue
+            supplied = list(zip(names, node.args)) + keywords
+            by_name = dict(supplied)
+            if len(by_name) != len(supplied) or by_name.keys() - set(names):
+                continue
+            operands = [(name, by_name[name]) for name in names if name in by_name]
+        else:
+            operands = list(enumerate(node.args)) + keywords
+        yield callee, operands
+
+
+def _call_argument_values(source, function, signatures):
+    arguments = defaultdict(list)
+    for callee, operands in _call_arguments(source, function, signatures):
         for slot, value in operands:
             neighbors = tuple((key, ast.dump(term)) for key, term in operands if key != slot)
             arguments[(callee, slot, neighbors)].append(value)
     return arguments
+
+
+def _call_vectors(source, function, signatures):
+    calls = defaultdict(list)
+    for callee, operands in _call_arguments(source, function, signatures):
+        calls[(callee, tuple(slot for slot, _ in operands))].append([term for _, term in operands])
+    return calls
+
+
+def _call_signatures(signatures):
+    if signatures is None:
+        return {}
+    if not isinstance(signatures, dict):
+        raise ValueError("call signatures must map callees to positional parameter names")
+    for name, parameters in signatures.items():
+        if (
+            not isinstance(name, str) or not all(part.isidentifier() for part in name.split("."))
+            or not isinstance(parameters, list)
+            or not all(isinstance(param, str) and param.isidentifier() for param in parameters)
+            or len(parameters) != len(set(parameters))
+        ):
+            raise ValueError("each signature requires a dotted callee and distinct parameter names")
+    return signatures
+
+
+def _vector_input_changes(base_source, head_source, function, fields, domain, signatures, max_combinations):
+    values, expressions = _planning_domain(fields, domain, max_combinations, allow_calls=False)
+    base = _call_vectors(base_source, function, signatures)
+    head = _call_vectors(head_source, function, signatures)
+    old_shadowed = _assignment_shadowed(base_source, function)
+    new_shadowed = _assignment_shadowed(head_source, function)
+    witnesses = []
+    for identity, after_calls in head.items():
+        if len(after_calls) != 1 or len(base.get(identity, ())) != 1:
+            continue
+        changes = [(a, b) for a, b in zip(base[identity][0], after_calls[0], strict=True)
+                   if ast.dump(a) != ast.dump(b)]
+        if len(changes) < 2:
+            continue
+        terms = [
+            (_assignment_expression(a, expressions, old_shadowed),
+             _assignment_expression(b, expressions, new_shadowed))
+            for a, b in changes
+        ]
+        if any(left is None or right is None for left, right in terms):
+            continue
+        used = set().union(*(left[0] | right[0] for left, right in terms))
+        fields_used = [field for field in values if field in used]
+        if not fields_used:
+            continue
+        nearest = {}
+        for distance, row in _candidate_rows(values, fields_used):
+            try:
+                differs = tuple(i for i, (a, b) in enumerate(terms)
+                                if _value_key(a[1](row)) != _value_key(b[1](row)))
+            except (TypeError, ValueError, AttributeError, ArithmeticError):
+                continue
+            if differs and (differs not in nearest or distance < nearest[differs][0]):
+                nearest[differs] = (distance, row)
+        witnesses.extend((len(slots), distance, row) for slots, (distance, row) in nearest.items())
+    return [row for _, _, row in sorted(witnesses, key=lambda item: (-item[0], item[1]))]
 
 
 def _literal(node):
@@ -546,9 +621,16 @@ def python_call_argument_inputs(
     domain: dict[str, list[object]],
     *,
     max_combinations: int = 4096,
+    signatures: dict[str, list[str]] | None = None,
 ) -> list[dict[str, object]]:
-    """Find nearby inputs that change a single argument of a matched call."""
-    return _changed_inputs(
-        base_source, head_source, function, fields, domain,
-        collect=_call_argument_values, guard=False, max_combinations=max_combinations,
+    """Find nearby inputs that change the actual argument values of matched calls."""
+    signatures = _call_signatures(signatures)
+    vectors = _vector_input_changes(
+        base_source, head_source, function, fields, domain, signatures, max_combinations,
     )
+    single = _changed_inputs(
+        base_source, head_source, function, fields, domain,
+        collect=lambda source, symbol: _call_argument_values(source, symbol, signatures),
+        guard=False, max_combinations=max_combinations,
+    )
+    return list({_value_key(row): row for row in vectors + single}.values())

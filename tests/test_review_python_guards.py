@@ -238,6 +238,36 @@ def test_call_argument_inputs_skip_ambiguous_calls_and_expanded_arguments():
     assert python_call_argument_inputs(before, after, "send", {"n": "n"}, {"n": [1, 2]}) == []
 
 
+def test_call_argument_inputs_prioritize_multiple_observed_slot_changes():
+    from marshal_core.review_python_guards import python_call_argument_inputs
+
+    before = "def run(x, y):\n    send(x, y)\n"
+    after = "def run(x, y):\n    send(max(x, 2), max(y, 3))\n"
+    fields = {"x": "x", "y": "y"}
+    domain = {"x": [4, 1], "y": [5, 2]}
+    assert python_call_argument_inputs(before, after, "run", fields, domain) == [
+        {"x": 1, "y": 2}, {"x": 4, "y": 2}, {"x": 1, "y": 5},
+    ]
+    assert python_call_argument_inputs(before, after, "run", fields, {"x": [4], "y": [5]}) == []
+
+
+def test_call_argument_inputs_use_explicit_signature_for_position_to_keyword(tmp_path, capsys):
+    before, after, fields, domain, signatures = [tmp_path / name for name in (
+        "base.py", "head.py", "fields.json", "domain.json", "signatures.json",
+    )]
+    before.write_text("def run(label, count):\n    adapter.send(count, label)\n")
+    after.write_text("def run(label, count):\n    adapter.send(count=count, label=label)\n")
+    fields.write_text(json.dumps({"label": "label", "count": "count"}))
+    domain.write_text(json.dumps({"label": ["a", "b"], "count": ["a", "b"]}))
+    signatures.write_text(json.dumps({"adapter.send": ["label", "count"]}))
+    args = ["python-boundaries", str(after), "run", str(fields),
+            "--call-argument-inputs", str(before), "--input-domain", str(domain)]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert main([*args, "--call-signatures", str(signatures)]) == 0
+    assert json.loads(capsys.readouterr().out) == [{"label": "a", "count": "b"}]
+
+
 def test_guard_inputs_cover_both_directions_and_guard_against_ambiguous_bodies():
     base = 'def choose(mode, tag):\n    if tag is not None and mode == "legacy": return 1\n'
     head = 'def choose(mode, tag):\n    if tag is not None and mode == "new": return 1\n'
