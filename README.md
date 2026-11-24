@@ -403,6 +403,11 @@ For fractional cutoffs it can add the integers immediately below and above. Gene
 remain within the declared range and count toward the same combination and execution limits.
 Exclusions apply to generated values as well. Use `integer_boundary_ranges=` in Python.
 
+The same ranges work with `--comparison-pairs`. A bounded field can gain neighbors of numeric
+values originally supplied for its partner field. Declare a range for each field you want to
+expand. The planner uses the original domain for anchors and applies the normal combination
+limit to the expanded grid. This works for both individual and paired test plans.
+
 Use `python-boundaries source.py PackageClass.method fields.json` to generate threshold hints from
 a supplied Python function or method. The fields file maps plan field names to names, attribute
 paths, or lengths, such as `{"count":"n","batch_size":"len(items)"}`. This command parses source

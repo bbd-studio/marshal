@@ -590,3 +590,55 @@ def test_paired_numeric_comparisons_require_two_shared_fields():
             candidate="b",
             comparison_pairs=[["path", "size"]],
         )
+
+
+def test_integer_ranges_use_original_peer_values_without_cascading():
+    result = plan_test_inputs(
+        {"size": [3], "limit": [7]},
+        comparison_pairs=[["size", "limit"]],
+        integer_boundary_ranges={"size": [0, 10], "limit": [0, 10]},
+        limit=20,
+    )
+    assert result["candidate_combinations"] == 16
+    assert {row["size"] for row in result["cases"]} == {3, 6, 7, 8}
+    assert {row["limit"] for row in result["cases"]} == {2, 3, 4, 7}
+    with pytest.raises(ValueError, match="exceeds max_combinations"):
+        plan_test_inputs(
+            {"size": [3], "limit": [7]},
+            comparison_pairs=[["size", "limit"]],
+            integer_boundary_ranges={"size": [0, 10], "limit": [0, 10]},
+            max_combinations=15,
+        )
+
+
+def test_integer_ranges_use_fractional_peers_and_keep_unbounded_fields_unchanged():
+    result = plan_test_inputs(
+        {"size": [1], "limit": [3.5, None]},
+        comparison_pairs=[["size", "limit"]],
+        integer_boundary_ranges={"size": [1, 10]},
+        limit=10,
+    )
+    assert {row["size"] for row in result["cases"]} == {1, 3, 4}
+    assert {row["limit"] for row in result["cases"]} == {3.5, None}
+    with pytest.raises(ValueError, match="requires a numeric cutoff or comparison peer"):
+        plan_test_inputs(
+            {"size": [1], "limit": [None, False]},
+            comparison_pairs=[["size", "limit"]],
+            integer_boundary_ranges={"size": [1, 10]},
+        )
+
+
+def test_paired_generated_peer_contexts_honor_exclusions_from_either_side():
+    result = plan_test_input_pairs(
+        {"path": ["old", "new"], "size": [2], "cap": [7]},
+        field="path",
+        reference="old",
+        candidate="new",
+        comparison_pairs=[["size", "cap"]],
+        integer_boundary_ranges={"size": [0, 8]},
+        exclude=[{"path": "new", "size": 7}, {"path": "old", "size": 8}],
+        limit=4,
+    )
+    assert result["candidate_contexts"] == 2
+    assert [pair["reference"]["size"] for pair in result["pairs"]] == [2, 6]
+    assert all(pair["reference"]["size"] == pair["candidate"]["size"] for pair in result["pairs"])

@@ -118,7 +118,7 @@ def _numeric_boundaries(boundaries, values_by_field):
     return comparisons
 
 
-def _extend_integer_boundaries(values_by_field, value_indices, cutoffs, ranges):
+def _extend_integer_boundaries(values_by_field, value_indices, cutoffs, ranges, pairs):
     if ranges is None:
         return
     if not isinstance(ranges, dict):
@@ -126,9 +126,23 @@ def _extend_integer_boundaries(values_by_field, value_indices, cutoffs, ranges):
     requested = {}
     for field, cutoff in cutoffs:
         requested.setdefault(field, []).append(cutoff)
+    # Read peer values before expanding any fields so generated values never
+    # become anchors for a second expansion.
+    for first, second in pairs:
+        for field, peer in ((first, second), (second, first)):
+            if field in ranges:
+                anchors = [
+                    Fraction(str(value))
+                    for value in values_by_field[peer]
+                    if type(value) in (int, float)
+                ]
+                if anchors:
+                    requested.setdefault(field, []).extend(anchors)
     for field, bounds in ranges.items():
         if field not in requested:
-            raise ValueError(f"integer boundary range for {field!r} requires a numeric cutoff")
+            raise ValueError(
+                f"integer boundary range for {field!r} requires a numeric cutoff or comparison peer"
+            )
         if (
             not isinstance(bounds, list)
             or len(bounds) != 2
@@ -268,13 +282,16 @@ def plan_test_inputs(
     Priority groups give extra weight to numeric endpoints and then to untested group combinations.
     Comparison pairs favor the nearest eligible numeric values in each ordering.
     Numeric boundaries apply that rule to a field and a fixed cutoff.
-    Integer boundary ranges permit new values immediately next to those cutoffs.
+    Integer boundary ranges permit new values next to fixed cutoffs or original peer values.
     The field and value order breaks ties. The function only selects data for the caller's tests.
     """
     _validate_bounds(domain, limit, max_combinations)
     values_by_field, value_indices = _index_domain(domain)
     cutoffs = _numeric_boundaries(numeric_boundaries, values_by_field)
-    _extend_integer_boundaries(values_by_field, value_indices, cutoffs, integer_boundary_ranges)
+    comparisons = _field_groups(comparison_pairs, domain.keys(), exactly_two=True)
+    _extend_integer_boundaries(
+        values_by_field, value_indices, cutoffs, integer_boundary_ranges, comparisons
+    )
 
     combinations_count = prod(map(len, values_by_field.values()))
     if combinations_count > max_combinations:
@@ -291,7 +308,6 @@ def plan_test_inputs(
         tuple(field_indices[field] for field in group if field in field_indices)
         for group in _field_groups(priority_groups, domain.keys())
     ]
-    comparisons = _field_groups(comparison_pairs, domain.keys(), exactly_two=True)
     comparisons += cutoffs
     endpoints = _numeric_endpoints(varying) if priority_axes else {}
     remaining = [
@@ -468,7 +484,10 @@ def plan_test_input_variants(
 
     contexts = {name: values for name, values in values_by_field.items() if name not in reference}
     cutoffs = _numeric_boundaries(numeric_boundaries, contexts)
-    _extend_integer_boundaries(values_by_field, value_indices, cutoffs, integer_boundary_ranges)
+    comparisons = _field_groups(comparison_pairs, contexts.keys(), exactly_two=True)
+    _extend_integer_boundaries(
+        values_by_field, value_indices, cutoffs, integer_boundary_ranges, comparisons
+    )
     rules = _exclusion_rules(exclude, value_indices, indices)
     context_exclusions = []
     for rule in rules:
@@ -494,14 +513,13 @@ def plan_test_input_variants(
             max_combinations=max_combinations,
             isolate_values=isolate_values,
             numeric_boundaries=numeric_boundaries,
-            comparison_pairs=comparison_pairs,
+            comparison_pairs=comparisons,
             exclude=context_exclusions,
         )
         selected = plan["cases"]
         candidate_contexts = plan["candidate_combinations"]
     else:
         _isolation_points(isolate_values, {}, {})
-        _field_groups(comparison_pairs, contexts.keys(), exactly_two=True)
         selected, candidate_contexts = [{}], 1
 
     def with_variant(context, fixed):
