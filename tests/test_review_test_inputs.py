@@ -767,6 +767,22 @@ def test_continue_test_inputs_selects_untried_unverified_targets(tmp_path, capsy
     }
 
 
+def test_continue_test_inputs_retry_only_eligible_targets_on_an_exact_input():
+    from marshal_core.review_test_inputs import continue_priority_inputs
+
+    domain = {"left": [False, True], "right": [False, True]}
+    targets = [{"left": True}, {"left": True, "right": True}, {"right": True}]
+    used = {"left": True, "right": True}
+    observations = [{"input": used, "verified": [0], "retry": [1]}]
+    report = continue_priority_inputs(domain, priority_cases=targets, observations=observations, limit=2)
+    assert report["cases"] == [{"left": False, "right": True}, used]
+    assert report["retries"] == [{"input": used, "priority_cases": [1]}]
+    assert report["unverified_priority_cases"] == [1, 2]
+    with pytest.raises(ValueError, match="cannot be both verified"):
+        continue_priority_inputs(domain, priority_cases=targets,
+                                 observations=[{"input": used, "verified": [0], "retry": [0]}])
+
+
 def test_continue_test_inputs_rejects_mismatched_feedback_and_reports_exhaustion():
     from marshal_core.review_test_inputs import continue_priority_inputs
 

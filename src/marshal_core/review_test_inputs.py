@@ -56,6 +56,19 @@ def _matches(row, rule) -> bool:
     return all(row[field] == index for field, index in rule)
 
 
+def _feedback_priority_indices(claims, row, targets, label):
+    if not isinstance(claims, list):
+        raise ValueError(f"observation {label} must be an array of priority case indices")
+    resolved = set()
+    for index in claims:
+        if type(index) is not int or not 0 <= index < len(targets):
+            raise ValueError(f"{label} priority case index is outside the target list")
+        if not _matches(row, targets[index]):
+            raise ValueError(f"observed input does not match {label} priority case {index}")
+        resolved.add(index)
+    return resolved
+
+
 def continue_priority_inputs(
     domain: dict[str, list[object]], *,
     priority_cases: Sequence[dict[str, object]],
@@ -75,53 +88,59 @@ def continue_priority_inputs(
     if not isinstance(observations, (list, tuple)):
         raise ValueError("observations must be an array")
     verified = set()
-    tried = set()
+    tried = {}
     for event in observations:
-        if not isinstance(event, dict) or event.keys() != {"input", "verified"}:
-            raise ValueError("each observation requires input and verified fields")
+        if not isinstance(event, dict) or event.keys() not in (
+            {"input", "verified"}, {"input", "verified", "retry"},
+        ):
+            raise ValueError("each observation requires input and verified fields, with optional retry")
         case, claims = event["input"], event["verified"]
         if not isinstance(case, dict) or case.keys() != fields.keys():
             raise ValueError("each observed input must contain every domain field")
         assignments, = _case_rules([case], indices, axes, kind="observed input")
         row = tuple(value for _, value in sorted(assignments))
-        if not isinstance(claims, list):
-            raise ValueError("observation verified must be an array of priority case indices")
-        for index in claims:
-            if type(index) is not int or not 0 <= index < len(targets):
-                raise ValueError("verified priority case index is outside the target list")
-            if not _matches(row, targets[index]):
-                raise ValueError(f"observed input does not match verified priority case {index}")
-            verified.add(index)
-        tried.add(row)
+        confirmed = _feedback_priority_indices(claims, row, targets, "verified")
+        retries = _feedback_priority_indices(event.get("retry", []), row, targets, "retry")
+        if confirmed & retries:
+            raise ValueError("a priority case cannot be both verified and scheduled for retry")
+        verified.update(confirmed)
+        tried[row] = retries
 
     pending = set(range(len(targets))) - verified
     candidates = []
     if pending:
         for row in product(*(range(len(options)) for options in fields.values())):
-            if row in tried or _excluded(row, exclusions):
+            if _excluded(row, exclusions):
                 continue
             covered = {index for index in pending if _matches(row, targets[index])}
+            if row in tried:
+                covered &= tried[row]
             if covered:
                 repeated = sum(_matches(row, targets[index]) for index in verified)
                 distance = sum(index != 0 for index in row)
                 candidates.append((row, covered, repeated, distance))
     unavailable = pending - {index for _, covered, _, _ in candidates for index in covered}
     planned = []
+    retries = []
     outstanding = pending.copy()
     for _ in range(limit):
         if not outstanding or not candidates:
             break
         winner = max(range(len(candidates)), key=lambda i: (
-            len(candidates[i][1] & outstanding), -candidates[i][2], -candidates[i][3],
+            len(candidates[i][1] & outstanding), candidates[i][0] not in tried,
+            -candidates[i][2], -candidates[i][3],
         ))
         row, covered, _, _ = candidates.pop(winner)
         if not covered & outstanding:
             break
+        inputs = {name: deepcopy(options[index])
+                  for (name, options), index in zip(fields.items(), row, strict=True)}
+        if row in tried:
+            retries.append({"input": inputs, "priority_cases": sorted(covered & outstanding)})
         outstanding.difference_update(covered)
-        planned.append({name: deepcopy(options[index])
-                        for (name, options), index in zip(fields.items(), row, strict=True)})
+        planned.append(inputs)
     return {"cases": planned, "unverified_priority_cases": sorted(pending),
-            "unavailable_priority_cases": sorted(unavailable)}
+            "unavailable_priority_cases": sorted(unavailable), **({"retries": retries} if retries else {})}
 
 
 def _excluded(row, rules) -> bool:

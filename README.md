@@ -679,6 +679,12 @@ to a fixture alongside its `check` for the output that would verify the target. 
 `head_pass`, `base_pass`, `fixed`, `regression` and `newly_applicable_failure`.
 Checks on the same input share a feedback row. A failed check leaves its target
 unverified, and an input with only incomparable checks stays available for retry.
+When some checks on an input complete and others report an error or skip, feedback
+includes a `retry` list for targets with no completed check. Continuation can select
+that input again for those targets. Its `retries` field identifies the requested
+checks. The additional input limit applies to retries as well.
+Include the completed retry as a new fixture row to retain earlier verified
+targets and clear the retry request.
 
 Use `--guard-path-inputs base.py` with the same domain to account for enclosing
 `if` and `else` conditions. This can also find a guard whose body and own test

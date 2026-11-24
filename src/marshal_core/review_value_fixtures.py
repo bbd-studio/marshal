@@ -2,7 +2,7 @@
 
 from hashlib import sha256
 import json
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
@@ -33,6 +33,7 @@ class FixtureVerification(BaseModel):
 class FixtureFeedback(TypedDict):
     input: dict[str, JsonValue]
     verified: list[int]
+    retry: NotRequired[list[int]]
 
 
 class ValueFixture(BaseModel):
@@ -95,23 +96,40 @@ def build_value_fixture_feedback(diff: str, fixtures: ValueFixtureSet) -> list[F
     checks = _evaluate_fixture_checks(diff, fixtures)
     comparisons = compare_checks(checks.checks)["comparisons"]
     cases: dict[str, tuple[dict[str, JsonValue], set[int]]] = {}
+    incomplete: dict[str, set[int]] = {}
+    completed: dict[str, set[int]] = {}
     for fixture, comparison in zip(fixtures.fixtures, comparisons, strict=True):
-        if comparison["status"] == "incomparable":
-            continue
+        comparable = comparison["status"] != "incomparable"
         if not isinstance(fixture.input, dict):
-            raise ValueError("fixture feedback requires object inputs")
+            if comparable:
+                raise ValueError("fixture feedback requires object inputs")
+            continue
         key = json.dumps(fixture.input, sort_keys=True, allow_nan=False)
-        _, verified = cases.setdefault(key, (fixture.input, set()))
         claim = fixture.verify
+        if not comparable:
+            if claim is not None and any(
+                comparison[side]["status"] in {"error", "skipped"} for side in ("base", "head")
+            ):
+                incomplete.setdefault(key, set()).add(claim.priority_case)
+            continue
+        _, verified = cases.setdefault(key, (fixture.input, set()))
         if claim is None:
             continue
+        completed.setdefault(key, set()).add(claim.priority_case)
         observed = {
             "head_pass": comparison["head"]["status"] == "pass",
             "base_pass": comparison["base"]["status"] == "pass",
         }.get(claim.when, comparison["status"] == claim.when)
         if observed:
             verified.add(claim.priority_case)
-    return [{"input": inputs, "verified": sorted(verified)} for inputs, verified in cases.values()]
+    feedback: list[FixtureFeedback] = []
+    for key, (inputs, verified) in cases.items():
+        row: FixtureFeedback = {"input": inputs, "verified": sorted(verified)}
+        unresolved = incomplete.get(key, set()) - completed.get(key, set())
+        if unresolved:
+            row["retry"] = sorted(unresolved)
+        feedback.append(row)
+    return feedback
 
 
 def build_value_fixture_evidence(

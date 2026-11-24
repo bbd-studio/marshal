@@ -308,6 +308,30 @@ def test_fixture_feedback_uses_results_instead_of_matching_inputs(tmp_path, caps
     assert planned["unverified_priority_cases"] == [1]
 
 
+def test_fixture_feedback_retries_only_targets_without_a_completed_check(tmp_path, capsys):
+    patch, path = tmp_path / "change.diff", tmp_path / "fixtures.json"
+    patch.write_text(PATCH)
+    inputs = {"left": True, "right": True}
+
+    def record(check_id, target, outcome):
+        return {"input": inputs, "verify": {"priority_case": target, "when": "head_pass"},
+                "check": {"id": check_id, "title": check_id, "expected": True,
+                          "base": {"status": "observed", "value": False}, "head": outcome}}
+
+    retries = record("incomplete", 1, {"status": "error", "evidence": "runner was interrupted"})
+    base = {"patch_sha256": sha256(PATCH.encode()).hexdigest(),
+            "base_revision": "old", "head_revision": "new", "definition_sha256": "d" * 64,
+            "fixtures": [record("finished", 0, {"status": "observed", "value": True}), retries]}
+    path.write_text(json.dumps(base))
+    assert cli.main(["fixture-feedback", str(patch), str(path)]) == 0
+    assert json.loads(capsys.readouterr().out) == [{"input": inputs, "verified": [0], "retry": [1]}]
+
+    base["fixtures"].append(record("replayed", 1, {"status": "observed", "value": False}))
+    path.write_text(json.dumps(base))
+    assert cli.main(["fixture-feedback", str(patch), str(path)]) == 0
+    assert json.loads(capsys.readouterr().out) == [{"input": inputs, "verified": [0]}]
+
+
 def test_file_scope_routes_observations_by_paths_including_renames_and_deletions():
     rename = (
         "diff --git a/old name.py b/new name.py\n"
