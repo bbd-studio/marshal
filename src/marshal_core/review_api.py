@@ -119,16 +119,20 @@ class _Finding(BaseModel):
     fix: str = Field(min_length=1)
 
 
-def _read_findings(body: str, lens: str) -> tuple[list[dict], int]:
+def _read_findings(body: str, lens: str) -> tuple[list[dict], int, str]:
     try:
         data = json.loads(body)
     except ValueError:
         raise ReviewError("reviewer returned invalid JSON") from None
-    if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
+    if isinstance(data, list):
+        items, response_shape = data, "array"
+    elif isinstance(data, dict) and isinstance(data.get("findings"), list):
+        items, response_shape = data["findings"], "object"
+    else:
         raise ReviewError("reviewer returned no findings array")
     findings = []
     rejected = 0
-    for item in data["findings"]:
+    for item in items:
         try:
             finding = _Finding.model_validate(item).model_dump()
         except ValidationError:
@@ -142,7 +146,7 @@ def _read_findings(body: str, lens: str) -> tuple[list[dict], int]:
         key = sha256(json.dumps(identity).encode()).hexdigest()
         findings.append({**finding, "file": path.as_posix(), "source": lens, "dimension": lens,
                          "key": key})
-    return findings, rejected
+    return findings, rejected, response_shape
 
 
 def _run_lens(model: ReviewModel, lens: str, user: str, max_tokens: int) -> dict:
@@ -152,9 +156,9 @@ def _run_lens(model: ReviewModel, lens: str, user: str, max_tokens: int) -> dict
         body, result["usage"] = model.complete(
             f"{SYSTEM}\nReview perspective: {LENSES[lens]}", user, max_tokens,
         )
-        findings, rejected = _read_findings(body, lens)
+        findings, rejected, response_shape = _read_findings(body, lens)
         result.update(status="degraded" if rejected else "complete", findings=findings,
-                      rejected_findings=rejected)
+                      rejected_findings=rejected, response_shape=response_shape)
     except ReviewError as error:
         result["error"] = str(error)
         if error.usage is not None:

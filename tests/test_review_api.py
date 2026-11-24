@@ -87,6 +87,19 @@ def test_output_limit_keeps_token_usage():
     assert call["error"] == "provider did not complete generation (length)"
 
 
+@pytest.mark.parametrize("findings", [[], [FINDING]])
+def test_provider_array_preserves_valid_findings(findings):
+    response = httpx.MockTransport(lambda _: httpx.Response(200, json={
+        "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(findings)}}],
+    }))
+    with httpx.Client(transport=response) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        result = review_patch(PATCH, model, lenses=("correctness",))
+    assert result["status"] == "complete"
+    assert result["calls"][0]["response_shape"] == "array"
+    assert len(result["findings"]) == len(findings)
+
+
 def test_file_scope_covers_each_file_and_enforces_planned_call_limit():
     other = PATCH.replace("demo.py", "other.py")
     seen = []
