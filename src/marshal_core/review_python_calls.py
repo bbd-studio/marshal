@@ -81,6 +81,7 @@ class UnresolvedPythonCallSite(TypedDict):
     column: int
     reason: str
     unpacks: NotRequired[list[UnresolvedUnpack]]
+    known_keywords: NotRequired[list[str]]
 
 
 class PythonCallSiteShapes(TypedDict):
@@ -117,14 +118,18 @@ def python_source_signature(source: str, function: str) -> Signature:
     )
 
 
-def _unpack_binding(argument, kind, bindings, unresolved):
-    location = f"{argument.lineno}:{argument.col_offset}"
+def _location(node):
+    return f"{node.lineno}:{node.col_offset}"
+
+
+def _unpack_binding(argument, expression, kind, bindings, unresolved):
+    location = _location(argument)
     if location not in bindings:
         unresolved.append(
             {
                 "location": location,
                 "kind": kind,
-                "expression": ast.unparse(argument.value),
+                "expression": ast.unparse(expression),
             }
         )
         return None
@@ -152,22 +157,99 @@ def _positional_argument_count(arguments, bindings, unresolved):
         if isinstance(argument.value, (ast.Tuple, ast.List)):
             count += _positional_argument_count(argument.value.elts, bindings, unresolved)
         else:
-            count += _unpack_binding(argument, "positional", bindings, unresolved) or 0
+            count += (
+                _unpack_binding(argument, argument.value, "positional", bindings, unresolved) or 0
+            )
     return count
 
 
-def _keyword_argument_names(arguments, bindings, unresolved):
+def _adjacent_dicts(nodes):
+    dictionaries = {}
+    external = {
+        name
+        for node in nodes
+        if isinstance(node, (ast.Global, ast.Nonlocal))
+        for name in node.names
+    }
+    for node in nodes:
+        for _, block in ast.iter_fields(node):
+            if not isinstance(block, list) or not all(isinstance(item, ast.stmt) for item in block):
+                continue
+            for prior, current in zip(block, block[1:]):
+                if isinstance(prior, ast.Assign) and len(prior.targets) == 1:
+                    target = prior.targets[0]
+                elif isinstance(prior, ast.AnnAssign):
+                    target = prior.target
+                else:
+                    continue
+                if (
+                    not isinstance(target, ast.Name)
+                    or target.id in external
+                    or not isinstance(prior.value, ast.Dict)
+                ):
+                    continue
+                call = getattr(current, "value", None)
+                if not isinstance(
+                    current, (ast.Assign, ast.AnnAssign, ast.Expr, ast.Return)
+                ) or not isinstance(call, ast.Call):
+                    continue
+                unpacked = [argument for argument in call.keywords if argument.arg is None]
+                ordinary = [
+                    *call.args,
+                    *(argument.value for argument in call.keywords if argument.arg is not None),
+                ]
+                if len(unpacked) != 1 or not all(
+                    isinstance(value, (ast.Name, ast.Constant)) for value in ordinary
+                ):
+                    continue
+                named_uses = [
+                    n for n in ast.walk(call) if isinstance(n, ast.Name) and n.id == target.id
+                ]
+                argument = unpacked[0]
+                if named_uses == [argument.value]:
+                    dictionaries[id(argument)] = prior.value
+    return dictionaries
+
+
+def _string_keys(dictionary):
+    return all(
+        key is None or (isinstance(key, ast.Constant) and isinstance(key.value, str))
+        for key in dictionary.keys
+    )
+
+
+def _dictionary_names(dictionary, bindings, unresolved):
+    names = []
+    for key, value in zip(dictionary.keys, dictionary.values):
+        if key is not None:
+            names.append(key.value)
+        elif (
+            _location(value) not in bindings and isinstance(value, ast.Dict) and _string_keys(value)
+        ):
+            names.extend(_dictionary_names(value, bindings, unresolved))
+        else:
+            names.extend(_unpack_binding(value, value, "keywords", bindings, unresolved) or ())
+    return dict.fromkeys(names)
+
+
+def _keyword_argument_names(arguments, dictionaries, bindings, unresolved):
     names = []
     for argument in arguments:
         if argument.arg is not None:
             names.append(argument.arg)
-        elif isinstance(argument.value, ast.Dict) and all(
-            isinstance(key, ast.Constant) and isinstance(key.value, str)
-            for key in argument.value.keys
-        ):
-            names.extend(dict.fromkeys(key.value for key in argument.value.keys))
         else:
-            names.extend(_unpack_binding(argument, "keywords", bindings, unresolved) or ())
+            dictionary = dictionaries.get(id(argument), argument.value)
+            if (
+                _location(argument) not in bindings
+                and isinstance(dictionary, ast.Dict)
+                and _string_keys(dictionary)
+            ):
+                names.extend(_dictionary_names(dictionary, bindings, unresolved))
+            else:
+                names.extend(
+                    _unpack_binding(argument, argument.value, "keywords", bindings, unresolved)
+                    or ()
+                )
     return tuple(names)
 
 
@@ -192,18 +274,25 @@ def python_callsite_shapes(
         raise ValueError("unpack_bindings must map source locations to recorded unpack shapes")
     bindings = dict(unpack_bindings or {})
     target = _find_function(_parse(source), caller)
+    nodes = list(_nodes(target.body))
+    dictionaries = _adjacent_dicts([target, *nodes])
     calls = []
     unresolved = []
-    for node in _nodes(target.body):
+    for node in nodes:
         if not isinstance(node, ast.Call) or ast.unparse(node.func) != callee:
             continue
         location = {"line": node.lineno, "column": node.col_offset}
         missing = []
         count = _positional_argument_count(node.args, bindings, missing)
-        names = _keyword_argument_names(node.keywords, bindings, missing)
+        names = _keyword_argument_names(node.keywords, dictionaries, bindings, missing)
         if missing:
             unresolved.append(
-                {**location, "reason": "dynamic argument unpacking", "unpacks": missing}
+                {
+                    **location,
+                    "reason": "dynamic argument unpacking",
+                    "unpacks": missing,
+                    **({"known_keywords": list(dict.fromkeys(names))} if names else {}),
+                }
             )
         elif len(names) != len(set(names)):
             unresolved.append({**location, "reason": "duplicate keyword after unpacking"})

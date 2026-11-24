@@ -240,6 +240,11 @@ the number of positional items for `*args` and the list of keyword names for `**
 Omitted bindings stay unresolved, and unused locations are rejected. These shapes describe the
 recorded execution. Python callers can supply the same map as `unpack_bindings=`.
 
+Marshal can read a string-key dictionary literal assigned to a local name immediately before its
+sole expansion in a simple call in the same statement block. For dictionaries that merge dynamic
+mappings, `known_keywords` lists the names already visible in source. Capture just the unresolved
+inner mappings to get a complete shape. A capture of the whole outer expansion remains supported.
+
 ```python
 from inspect import signature
 from marshal_core.review_python_calls import PythonCallShape, python_call_evidence

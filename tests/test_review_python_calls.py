@@ -343,3 +343,54 @@ def test_callsite_shapes_resolve_only_recorded_unpacks_at_their_locations(tmp_pa
         ["mode", "revision"],
         [],
     ]
+
+
+def test_callsite_shapes_resolve_adjacent_dictionary_names_and_inner_expansions():
+    from marshal_core.review_python_calls import python_callsite_shapes
+
+    source = """def dispatch(item, extra):
+    settings = {"required": item, **extra, "mode": "fixed"}
+    if item:
+        pass
+    static = {"name": item}
+    target(**static)
+    options = {"base": item, **extra, "mode": "fixed"}
+    target(item, **options)
+    return target(**settings)
+"""
+    first = python_callsite_shapes(source, "dispatch", "target")
+    (static,) = first["calls"]
+    assert static["shape"].keywords == ("name",)
+    inner, distant = first["unresolved"]
+    assert inner["known_keywords"] == ["base", "mode"]
+    assert distant["unpacks"][0]["expression"] == "settings"
+    (slot,) = inner["unpacks"]
+    assert slot["expression"] == "extra"
+    captured = python_callsite_shapes(
+        source, "dispatch", "target", unpack_bindings={slot["location"]: ["mode", "other"]}
+    )
+    assert len(captured["unresolved"]) == 1
+    assert captured["calls"][1]["shape"].keywords == ("base", "mode", "other")
+
+
+def test_callsite_shapes_leave_mutable_and_external_aliases_unresolved():
+    from marshal_core.review_python_calls import python_callsite_shapes
+
+    source = """def dispatch():
+    global shared
+    shared = {"in_source": True}
+    target(**shared)
+    changed = {"in_source": True}
+    changed.update({"runtime": True})
+    target(**changed)
+    direct = {"in_source": True}
+    target(mutate(direct), **direct)
+"""
+    result = python_callsite_shapes(source, "dispatch", "target")
+    assert result["calls"] == []
+    assert all("known_keywords" not in entry for entry in result["unresolved"])
+    assert [entry["unpacks"][0]["expression"] for entry in result["unresolved"]] == [
+        "shared",
+        "changed",
+        "direct",
+    ]
