@@ -188,6 +188,15 @@ fixture. Marshal sends its comparable base/head statuses and change classificati
 that row. It uses the statuses to ask the model to distinguish a repaired failure from a
 failure on head. The check's evidence text stays in the local report.
 
+Use `review-api change.diff --value-fixtures fixtures.json` when the test runner can
+produce both outcomes together. The file contains `patch_sha256`, `base_revision`,
+`head_revision`, `definition_sha256`, and a `fixtures` array. Each fixture has an
+`input`, optional `paths`, and a `check` in the format accepted by `checks-values`.
+Marshal evaluates the check and links the same recorded outcomes to its result. Checks
+whose outcomes are incomparable stay in the local report. Additional evidence files can
+still be supplied with `--checks`. Python callers can use `build_value_fixture_evidence`
+from `marshal_core.review_value_fixtures`.
+
 Repeat `--checks` to include independent evidence files in one review, or pass a sequence of
 `CheckEvidence` objects to `review_patch`. The files must refer to the same diff and distinct
 base and head revisions. Identical checks with the same ID appear once. Conflicting IDs or

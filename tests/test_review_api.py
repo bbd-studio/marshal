@@ -214,6 +214,61 @@ def test_review_rejects_unknown_and_incomparable_observation_links_before_provid
         review_patch(PATCH, NoCalls(), checks=checks, observations=observed)
 
 
+def test_review_cli_uses_same_fixture_for_observation_and_local_check(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MARSHAL_API_KEY", "test-key")
+    monkeypatch.setenv("MARSHAL_MODEL", "test-model")
+    monkeypatch.setenv("MARSHAL_API_BASE_URL", "https://review.example/v1")
+    diff = tmp_path / "change.diff"
+    diff.write_text(PATCH)
+    path = tmp_path / "fixtures.json"
+    returned_null = {"status": "observed", "value": None}
+    raised = {"status": "raised", "exception_type": "ValueError", "cause_types": []}
+    private_result = {"status": "error", "evidence": "local check harness trace"}
+    fixtures = {
+        "patch_sha256": sha256(PATCH.encode()).hexdigest(),
+        "base_revision": "old", "head_revision": "new", "definition_sha256": "c" * 64,
+        "fixtures": [
+            {"input": {"size": 0}, "paths": ["demo.py"], "check": {
+                "id": "null", "title": "Null remains valid", "expected": None,
+                "base": returned_null, "head": raised,
+            }},
+            {"input": {"size": 1}, "check": {
+                "id": "harness", "title": "Unavailable harness",
+                "expected": None, "base": private_result, "head": returned_null,
+            }},
+        ],
+    }
+    path.write_text(json.dumps(fixtures))
+    received = []
+
+    def post(url, **kwargs):
+        contents = json.loads(kwargs["json"]["messages"][1]["content"])
+        context = contents["related_source"]
+        prefix = (OBSERVATION_CONTEXT + "A local contract check is attached to each observation. "
+                  + OBSERVATION_CHECK_POLICY)
+        assert context.startswith(prefix)
+        received.extend(json.loads(context.removeprefix(prefix)))
+        response = reply([])
+        response.request = httpx.Request("POST", url)
+        return response
+
+    monkeypatch.setattr(httpx, "post", post)
+    argv = ["review-api", str(diff), "--value-fixtures", str(path), "--lens", "correctness"]
+    assert cli.main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert received == [{
+        "input": {"size": 0}, "base": returned_null, "head": raised,
+        "local_check": {"base": "pass", "head": "fail", "comparison": "regression"},
+    }]
+    assert report["checks"]["regressions"] == ["null"]
+    assert report["checks"]["incomparable"] == ["harness"]
+    assert report["checks"]["comparisons"][1]["base"]["evidence"] == private_result["evidence"]
+    diff.write_text(PATCH + "\n")
+    assert cli.main(argv) != 0
+    assert len(received) == 1
+    assert "value fixtures refer to a different patch" in capsys.readouterr().out
+
+
 def test_file_scope_routes_observations_by_paths_including_renames_and_deletions():
     rename = (
         "diff --git a/old name.py b/new name.py\n"
