@@ -141,6 +141,87 @@ def test_review_observation_conflicts_fail_before_calling_provider():
         review_patch(PATCH, NoCalls(), observations=observations, checks=checks)
     with pytest.raises(ValueError, match="character limit"):
         review_patch(PATCH, NoCalls(), observations=observations, max_input_chars=150)
+    observations.observations[0].paths = ["missing.py"]
+    with pytest.raises(ValueError, match="absent from the patch: missing.py"):
+        review_patch(PATCH, NoCalls(), observations=observations)
+
+
+def test_file_scope_routes_observations_by_paths_including_renames_and_deletions():
+    rename = (
+        "diff --git a/old name.py b/new name.py\n"
+        "similarity index 100%\nrename from old name.py\nrename to new name.py\n"
+    )
+    deleted = (
+        "diff --git a/gone.py b/gone.py\ndeleted file mode 100644\n"
+        "--- a/gone.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-old = 1\n"
+    )
+    mode = "diff --git a/with space b/with space\nold mode 100644\nnew mode 100755\n"
+    patch = PATCH + rename + deleted + mode
+    records = [
+        {"input": "all units", "base": 1, "head": 2},
+        {"input": "source pair", "base": 1, "head": 2, "paths": ["demo.py", "old name.py"]},
+        {"input": "deleted", "base": 1, "head": None, "paths": ["gone.py"]},
+        {"input": "file mode", "base": False, "head": True, "paths": ["with space"]},
+    ]
+    observations = ReviewObservations(
+        patch_sha256=sha256(patch.encode()).hexdigest(),
+        base_revision="old", head_revision="new", observations=records,
+    )
+    received = {}
+
+    def handle(request):
+        content = json.loads(json.loads(request.content)["messages"][1]["content"])
+        rows = json.loads(content["related_source"].removeprefix(OBSERVATION_CONTEXT))
+        assert all("paths" not in row for row in rows)
+        received[content["patch"]] = [row["input"] for row in rows]
+        return reply([])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        report = review_patch(patch, model, scope="file", lenses=("correctness",),
+                              observations=observations)
+    assert received == {
+        PATCH: ["all units", "source pair"], rename: ["all units", "source pair"],
+        deleted: ["all units", "deleted"], mode: ["all units", "file mode"],
+    }
+    assert [(row["unit"], row["count"]) for row in report["observations"]["units"]] == [
+        (1, 2), (2, 2), (3, 2), (4, 2),
+    ]
+    assert report["observations"]["count"] == 4
+
+
+def test_hunk_budget_uses_only_observations_for_the_candidate_unit():
+    other = PATCH.replace("demo.py", "other.py").replace("+x = 2", "+" + "z" * 280)
+    patch = PATCH + other
+    row = {"input": "long observation", "base": "a" * 600, "head": 1}
+    observed = ReviewObservations(
+        patch_sha256=sha256(patch.encode()).hexdigest(),
+        base_revision="old", head_revision="new",
+        observations=[{**row, "paths": ["demo.py"]}],
+    )
+    measured = OBSERVATION_CONTEXT + json.dumps([row])
+    limit = len(review_input(PATCH, measured))
+    received = {}
+
+    def handle(request):
+        content = json.loads(request.content)["messages"][1]["content"]
+        assert len(content) <= limit
+        user = json.loads(content)
+        received[user["patch"]] = user["related_source"]
+        return reply([])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        report = review_patch(patch, model, scope="hunk", lenses=("correctness",),
+                              observations=observed, max_input_chars=limit, max_calls=2)
+        assert received == {PATCH: measured, other: ""}
+        assert report["observations"]["units"][1]["count"] == 0
+        untagged = observed.model_copy(update={"observations": [
+            observed.observations[0].model_copy(update={"paths": []}),
+        ]})
+        with pytest.raises(ValueError, match="single hunk"):
+            review_patch(patch, model, scope="hunk", lenses=("correctness",),
+                         observations=untagged, max_input_chars=limit, max_calls=2)
 
 
 def test_output_limit_keeps_token_usage():

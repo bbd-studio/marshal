@@ -161,6 +161,12 @@ The caller chooses which inputs and results to send to the provider. The report 
 revision pair, observation digest, and row count. The Python API accepts a
 `ReviewObservations` object through the `observations` keyword.
 
+Each observation can include `"paths":["path/in/repo.py"]`. With file or hunk scope, Marshal
+sends that row only to units containing one of its paths. Omit the field for a row relevant to
+every unit. Use exact repository-relative paths from the diff, including either name of a
+rename. The report includes the observation count and context digest for each unit when paths
+are supplied.
+
 Use `--scope hunk` for a Git diff that exceeds the input limit. Marshal batches complete hunks in
 order and keeps their original file headers and line coordinates. The input limit includes
 related source and execution observations. Marshal validates the complete plan before starting

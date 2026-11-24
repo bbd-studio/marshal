@@ -17,9 +17,23 @@ def _path(header: str) -> str | None:
     return path
 
 
-def patch_locations(patch: str) -> dict[str, dict[int, str]]:
-    """Index lines in head hunks and retain files with empty hunks."""
+def _same_path(header: str) -> str | None:
+    # A non-renamed path has equally long spellings in the two Git header slots.
+    middle = len(header) // 2
+    if header[middle : middle + 1] != " ":
+        return None
+    before, after = _path(header[:middle]), _path(header[middle + 1 :])
+    if before and after:
+        if before == after:
+            return after
+        if before.startswith("a/") and after.startswith("b/") and before[2:] == after[2:]:
+            return after[2:]
+    return None
+
+
+def _scan_patch(patch: str) -> tuple[dict[str, dict[int, str]], set[str]]:
     by_file: dict[str, dict[int, str]] = {}
+    paths: set[str] = set()
     current: dict[int, str] | None = None
     left = right = line_number = 0
     git_prefix: bool | None = None
@@ -30,6 +44,8 @@ def patch_locations(patch: str) -> dict[str, dict[int, str]]:
             left = right = 0
             git_prefix = line[11:].startswith(("a/", '"a/'))
             before_path = None
+            if path := _same_path(line[11:]):
+                paths.add(path)
         elif left or right:
             marker = line[:1]
             if marker not in {" ", "-", "+"}:
@@ -48,17 +64,34 @@ def patch_locations(patch: str) -> dict[str, dict[int, str]]:
             prefixed = git_prefix if git_prefix is not None else (
                 before_path is not None and (before_path.startswith("a/") or before_path == "/dev/null")
             )
+            if before_path and before_path != "/dev/null":
+                paths.add(before_path.removeprefix("a/") if prefixed else before_path)
             if path and path != "/dev/null":
-                current = by_file.setdefault(path.removeprefix("b/") if prefixed else path, {})
+                head_path = path.removeprefix("b/") if prefixed else path
+                paths.add(head_path)
+                current = by_file.setdefault(head_path, {})
             else:
                 current = None
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            if path := _path(line.split(" ", 2)[2]):
+                paths.add(path)
         else:
             hunk = _HUNK.match(line)
             if hunk:
                 before, number, after = hunk.groups()
                 left, right = int(before or "1"), int(after or "1")
                 line_number = int(number)
-    return by_file
+    return by_file, paths
+
+
+def patch_locations(patch: str) -> dict[str, dict[int, str]]:
+    """Index lines in head hunks and retain files with empty hunks."""
+    return _scan_patch(patch)[0]
+
+
+def patch_file_paths(patch: str) -> set[str]:
+    """Return both revision paths, including rename and mode-only sections."""
+    return _scan_patch(patch)[1]
 
 
 def patch_location_status(index: dict[str, dict[int, str]], file: str, line: int | None) -> str:

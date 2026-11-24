@@ -9,11 +9,14 @@ from time import perf_counter
 from typing import Protocol
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
+from pydantic import (
+    BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator,
+    model_serializer, model_validator,
+)
 
 from marshal_core.review import aggregate_review
 from marshal_core.review_checks import CheckEvidence, combine_check_evidence, compare_checks
-from marshal_core.review_patch_locations import patch_location_status, patch_locations
+from marshal_core.review_patch_locations import patch_file_paths, patch_location_status, patch_locations
 from marshal_core.review_patch_units import file_sections, hunk_units, review_input
 
 
@@ -57,6 +60,24 @@ class ReviewObservation(BaseModel):
     input: JsonValue
     base: JsonValue
     head: JsonValue
+    paths: list[str] = Field(default_factory=list)
+
+    @field_validator("paths")
+    @classmethod
+    def validate_paths(cls, paths: list[str]) -> list[str]:
+        if len(paths) != len(set(paths)):
+            raise ValueError("observation paths must be distinct")
+        for path in paths:
+            if "\x00" in path or any(part in {"", ".", ".."} for part in path.split("/")):
+                raise ValueError("observation paths must be repository-relative file paths")
+        return paths
+
+    @model_serializer(mode="wrap")
+    def omit_empty_paths(self, handler):
+        row = handler(self)
+        if not self.paths:
+            row.pop("paths", None)
+        return row
 
 
 class ReviewObservations(BaseModel):
@@ -350,6 +371,7 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         raise ValueError("the check evidence refers to a different patch")
     check_results = compare_checks(checks.checks) if checks is not None else None
     observation_metadata = None
+    observation_rows = []
     if observations is not None:
         if observations.patch_sha256 != patch_sha256:
             raise ValueError("the review observations refer to a different patch")
@@ -360,26 +382,50 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
             raise ValueError("review observations and checks must use the same base and head revisions")
         data = observations.model_dump()
         payload = json.dumps(data, sort_keys=True, allow_nan=False)
-        evidence_text = OBSERVATION_CONTEXT + json.dumps(
-            data["observations"], allow_nan=False
-        )
-        context = f"{context}\n\n{evidence_text}" if context else evidence_text
+        for row in data["observations"]:
+            paths = set(row.pop("paths", []))
+            observation_rows.append((paths, row))
         observation_metadata = {
             "sha256": sha256(payload.encode()).hexdigest(),
             "base_revision": revisions[0], "head_revision": revisions[1],
             "count": len(observations.observations),
         }
+    tagged = {path for paths, _ in observation_rows for path in paths}
+    if tagged and (unknown := tagged - patch_file_paths(diff)):
+        raise ValueError(f"observation paths are absent from the patch: {', '.join(sorted(unknown))}")
+
+    def render_context(rows):
+        if not rows:
+            return context
+        text = OBSERVATION_CONTEXT + json.dumps(rows, allow_nan=False)
+        return f"{context}\n\n{text}" if context else text
+
+    def rows_for_patch(patch):
+        paths = patch_file_paths(patch)
+        return [row for tags, row in observation_rows if not tags or tags & paths]
+
+    full_context = render_context([row for _, row in observation_rows])
     if scope == "patch":
         patches = [diff]
     elif scope == "file":
         patches = file_sections(diff)
     elif scope == "hunk":
-        patches = hunk_units(diff, context, max_input_chars)
+        render_unit = (lambda patch: render_context(rows_for_patch(patch))) if tagged else None
+        patches = hunk_units(diff, full_context, max_input_chars, context_for_patch=render_unit)
     else:
         raise ValueError("unknown patch review scope")
     if len(lenses) * len(patches) > max_calls:
         raise ValueError("the planned review exceeds the configured call limit")
-    users = [review_input(patch, context) for patch in patches]
+    if tagged and observation_metadata is not None:
+        unit_rows = [rows_for_patch(patch) for patch in patches]
+        contexts = [render_context(rows) for rows in unit_rows]
+        observation_metadata["units"] = [
+            {"unit": i, "count": len(rows), "context_sha256": sha256(related.encode()).hexdigest()}
+            for i, (rows, related) in enumerate(zip(unit_rows, contexts, strict=True), 1)
+        ]
+    else:
+        contexts = [full_context] * len(patches)
+    users = [review_input(patch, related) for patch, related in zip(patches, contexts, strict=True)]
     if any(len(user) > max_input_chars for user in users):
         raise ValueError("the review input exceeds the configured character limit")
     locations = [patch_locations(patch) for patch in patches]
@@ -403,7 +449,7 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         "status": "complete" if all(call["status"] == "complete" for call in calls) else "degraded",
         "model": model.name, "prompt_version": PROMPT_VERSION,
         "patch_sha256": patch_sha256,
-        "context_sha256": sha256(context.encode()).hexdigest(),
+        "context_sha256": sha256(full_context.encode()).hexdigest(),
         "scope": scope, "units": [sha256(patch.encode()).hexdigest() for patch in patches],
         "lenses": list(lenses), "calls": calls, "findings": findings,
         "aggregation": aggregate_review(findings),
