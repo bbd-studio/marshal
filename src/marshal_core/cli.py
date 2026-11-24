@@ -397,8 +397,8 @@ def cmd_python_default_variants(a) -> int:
     return _emit(python_default_variants(base, head, a.function))
 
 
-def cmd_python_keyword_witnesses(a) -> int:
-    from marshal_core.review_python_calls import python_keyword_witnesses, python_source_signature
+def _python_witness_report(a, discover):
+    from marshal_core.review_python_calls import python_source_signature
 
     base, head = (
         python_source_signature(Path(path).read_text(encoding="utf-8"), a.function)
@@ -406,8 +406,20 @@ def cmd_python_keyword_witnesses(a) -> int:
     )
     return _emit([
         {**witness, "shape": witness["shape"].model_dump(mode="json")}
-        for witness in python_keyword_witnesses(base, head)
+        for witness in discover(base, head)
     ])
+
+
+def cmd_python_keyword_witnesses(a) -> int:
+    from marshal_core.review_python_calls import python_keyword_witnesses
+
+    return _python_witness_report(a, python_keyword_witnesses)
+
+
+def cmd_python_positional_witnesses(a) -> int:
+    from marshal_core.review_python_calls import python_positional_witnesses
+
+    return _python_witness_report(a, python_positional_witnesses)
 
 
 def cmd_plan_test_pairs(a) -> int:
@@ -1235,6 +1247,12 @@ def build_parser() -> argparse.ArgumentParser:
     keywords.add_argument("head", help="head Python source path")
     keywords.add_argument("function", help="function or qualified method")
     keywords.set_defaults(func=cmd_python_keyword_witnesses)
+
+    positional = sub.add_parser("python-positional-witnesses", help="find calls with changed positional binding")
+    positional.add_argument("base", help="base Python source path")
+    positional.add_argument("head", help="head Python source path")
+    positional.add_argument("function", help="function or qualified method")
+    positional.set_defaults(func=cmd_python_positional_witnesses)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")
     inputs.add_argument("domain", help="JSON field-to-values map path or - for stdin")

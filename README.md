@@ -219,6 +219,13 @@ with `python_call_evidence`. Source methods produce unbound shapes, which includ
 when present in the signature. Python callers can use `python_keyword_witnesses` with observed
 signatures. Execute calls that route through `**kwargs` to determine whether the keyword is used.
 
+Run `python-positional-witnesses base.py head.py Class.method` to find changes to occupied
+positional slots. The report gives the zero-based slot and its parameter on each side, plus
+the exact call shape and whether it binds. Named parameters, `*args`, and unavailable slots
+are distinct. Multiple changed slots that use the same call shape share one witness.
+Source methods include the receiver. Python callers can use `python_positional_witnesses`.
+Execute the proposed call to establish whether a change in binding affects behavior.
+
 ```python
 from inspect import signature
 from marshal_core.review_python_calls import PythonCallShape, python_call_evidence

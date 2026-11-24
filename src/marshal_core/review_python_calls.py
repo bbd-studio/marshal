@@ -35,12 +35,26 @@ class PythonCallShape(BaseModel):
 
 KeywordChannel = Literal["named", "kwargs", "rejected"]
 _KEYWORD_KINDS = {Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY}
+_POSITIONAL_KINDS = {Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD}
 
 
 class PythonKeywordWitness(TypedDict):
     keyword: str
     base_channel: KeywordChannel
     head_channel: KeywordChannel
+    shape: PythonCallShape
+
+
+class PositionalBinding(TypedDict):
+    position: int
+    base_parameter: str | None
+    head_parameter: str | None
+
+
+class PythonPositionalWitness(TypedDict):
+    bindings: list[PositionalBinding]
+    base_binds: bool
+    head_binds: bool
     shape: PythonCallShape
 
 
@@ -127,6 +141,50 @@ def python_keyword_witnesses(base: Signature, head: Signature) -> list[PythonKey
                 }
             )
     return witnesses
+
+
+def _positional_slots(signature: Signature):
+    names = []
+    tail = None
+    for parameter in signature.parameters.values():
+        if parameter.kind in _POSITIONAL_KINDS:
+            names.append(parameter.name)
+        elif parameter.kind == Parameter.VAR_POSITIONAL:
+            tail = f"*{parameter.name}"
+    return names, tail
+
+
+def python_positional_witnesses(base: Signature, head: Signature) -> list[PythonPositionalWitness]:
+    """Propose calls that exercise changed positional bindings, even when both bind."""
+    (before, base_tail), (after, head_tail) = map(_positional_slots, (base, head))
+    witnesses: dict[tuple[int, tuple[str, ...]], PythonPositionalWitness] = {}
+    for position in range(max(len(before), len(after))):
+        a = before[position] if position < len(before) else base_tail
+        b = after[position] if position < len(after) else head_tail
+        if a == b:
+            continue
+        origin = base if a is not None else head
+        required = [p for p in origin.parameters.values() if p.default is Parameter.empty]
+        count = max(position + 1, sum(p.kind in _POSITIONAL_KINDS for p in required))
+        keywords = tuple(p.name for p in required if p.kind == Parameter.KEYWORD_ONLY)
+        key = count, keywords
+        if key not in witnesses:
+            call = PythonCallShape(
+                id=f"positional:{position}",
+                title=f"Call with {count} positional arguments",
+                positional_count=count,
+                keywords=keywords,
+            )
+            witnesses[key] = {
+                "bindings": [],
+                "base_binds": _bind(base, call)[0],
+                "head_binds": _bind(head, call)[0],
+                "shape": call,
+            }
+        witnesses[key]["bindings"].append(
+            {"position": position, "base_parameter": a, "head_parameter": b}
+        )
+    return list(witnesses.values())
 
 
 def _observe(

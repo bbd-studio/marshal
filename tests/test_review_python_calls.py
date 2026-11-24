@@ -172,3 +172,57 @@ def test_keyword_witnesses_allow_positional_only_names_to_reach_kwargs():
         "class Hidden:\n    def method(self, __private=3): pass", "Hidden.method"
     )
     assert inferred.parameters.keys() == signature(Hidden.method).parameters.keys()
+
+
+def test_positional_witnesses_group_reordered_slots_when_same_call_still_binds(tmp_path, capsys):
+    import json
+
+    from marshal_core.cli import main
+    from marshal_core.review_python_calls import (
+        python_positional_witnesses,
+        python_source_signature,
+    )
+
+    base = "def move(left, right, /, *, mode): return left, right, mode"
+    head = "def move(right, left, /, *, mode): return left, right, mode"
+    older, newer = [python_source_signature(s, "move") for s in (base, head)]
+    (witness,) = python_positional_witnesses(older, newer)
+    assert witness["base_binds"] and witness["head_binds"]
+    assert witness["bindings"] == [
+        {"position": 0, "base_parameter": "left", "head_parameter": "right"},
+        {"position": 1, "base_parameter": "right", "head_parameter": "left"},
+    ]
+    assert witness["shape"].positional_count == 2
+    assert witness["shape"].keywords == ("mode",)
+    first, second = tmp_path / "base.py", tmp_path / "head.py"
+    first.write_text(base)
+    second.write_text(head)
+    assert main(["python-positional-witnesses", str(first), str(second), "move"]) == 0
+    assert json.loads(capsys.readouterr().out) == [
+        {**witness, "shape": witness["shape"].model_dump(mode="json")}
+    ]
+
+
+def test_positional_witnesses_distinguish_keyword_only_variadic_and_rejected_slots():
+    from marshal_core.review_python_calls import python_positional_witnesses
+
+    def base(item, prefix=""):
+        pass
+
+    def keyword_only(item, *, prefix=""):
+        pass
+
+    def variadic(item, *args):
+        pass
+
+    (first,) = python_positional_witnesses(signature(base), signature(keyword_only))
+    assert first["base_binds"] and not first["head_binds"]
+    assert first["bindings"] == [
+        {"position": 1, "base_parameter": "prefix", "head_parameter": None}
+    ]
+    (second,) = python_positional_witnesses(signature(variadic), signature(base))
+    assert second["base_binds"] and second["head_binds"]
+    assert second["bindings"] == [
+        {"position": 1, "base_parameter": "*args", "head_parameter": "prefix"}
+    ]
+    assert python_positional_witnesses(signature(base), signature(base)) == []
