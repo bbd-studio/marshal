@@ -302,6 +302,15 @@ def cmd_checks_junit(a) -> int:
     return _emit(evidence.model_dump())
 
 
+def cmd_plan_test_inputs(a) -> int:
+    from marshal_core.review_test_inputs import plan_test_inputs
+
+    source = sys.stdin.read() if a.domain == "-" else Path(a.domain).read_text(encoding="utf-8")
+    return _emit(plan_test_inputs(
+        json.loads(source), limit=a.limit, max_combinations=a.max_combinations,
+    ))
+
+
 def cmd_review_verify(a) -> int:
     # ③ 对抗式验证二段: 按 skeptic 投票裁决每条发现 (default-to-refute)。
     # --run-id: ⑧ 顺手把每条发现的裁决链落 review trace (不带则行为不变, 纯函数)。
@@ -1008,6 +1017,12 @@ def build_parser() -> argparse.ArgumentParser:
     junit.add_argument("--definition-sha256", required=True,
                        help="hash identifying the shared test definitions, inputs and configuration")
     junit.set_defaults(func=cmd_checks_junit)
+
+    inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")
+    inputs.add_argument("domain", help="JSON field-to-values map path or - for stdin")
+    inputs.add_argument("--limit", type=int, default=6)
+    inputs.add_argument("--max-combinations", type=int, default=4096)
+    inputs.set_defaults(func=cmd_plan_test_inputs)
 
     rv = sub.add_parser("review-verify")
     rv.add_argument("--votes-json", dest="votes_json", required=True)

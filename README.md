@@ -182,6 +182,19 @@ python -m marshal_core.cli checks-junit change.diff \
 Tests are paired by classname and name. Missing, skipped and setup-error cases are reported as
 incomparable. Run each CI matrix separately if its reports reuse the same test names.
 
+Use `plan-test-inputs` to select cases from an explicit JSON field-to-values map for an existing
+functional test. It prioritizes uncovered individual values and then uncovered pairs within the
+case limit. Field and value order breaks ties. The command runs locally without an API key.
+
+```bash
+python -m marshal_core.cli plan-test-inputs inputs.json --limit 6 > cases.json
+```
+
+Python callers can import `marshal_core.review_test_inputs.plan_test_inputs`. Pass its `cases`
+to the same test definition on base and head and import their results with `checks-junit`.
+The domain can contain up to 4096 distinct combinations by default. Adjust this bound with
+`--max-combinations` or `max_combinations`.
+
 The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
 the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates
 for triage. A quorum indicates agreement between perspectives. Use behavioral evidence or team
