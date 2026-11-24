@@ -27,16 +27,35 @@ class UnavailableValue(BaseModel):
 ValueObservation = Annotated[ObservedValue | UnavailableValue, Field(discriminator="status")]
 
 
-class ValueCheck(BaseModel):
-    """One expected JSON value and two observations of the same contract."""
-
+class _ValueCheckIdentity(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class ValueCheck(_ValueCheckIdentity):
+    """One expected JSON value and two observations of the same contract."""
+
     expected: JsonValue
     base: ValueObservation
     head: ValueObservation
+
+
+class PathObservations(BaseModel):
+    """Two paths that should agree within a single revision."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    reference: ValueObservation
+    candidate: ValueObservation
+
+
+class EquivalenceCheck(_ValueCheckIdentity):
+    """Observe the agreement of a reference and candidate path on each revision."""
+
+    base: PathObservations
+    head: PathObservations
 
 
 def _canonical(value: JsonValue) -> str:
@@ -72,15 +91,38 @@ def _observe(
     )
 
 
+def _observe_paths(paths: PathObservations, revision: str, definition: str) -> CheckObservation:
+    reference, candidate = paths.reference, paths.candidate
+    if isinstance(reference, ObservedValue) and isinstance(candidate, ObservedValue):
+        reference_value, candidate_value = _canonical(reference.value), _canonical(candidate.value)
+        status = "pass" if reference_value == candidate_value else "fail"
+        evidence = f"Reference {_preview(reference_value)}. Candidate {_preview(candidate_value)}."
+    else:
+        missing = [
+            (name, item)
+            for name, item in (("Reference", reference), ("Candidate", candidate))
+            if isinstance(item, UnavailableValue)
+        ]
+        unavailable = {item.status for _, item in missing}
+        status = next(s for s in ("error", "skipped", "not_applicable") if s in unavailable)
+        evidence = " ".join(f"{name} {item.status}. {item.evidence}" for name, item in missing)
+    return CheckObservation(
+        revision=revision,
+        definition_sha256=definition,
+        status=status,
+        evidence=evidence,
+    )
+
+
 def value_check_evidence(
     diff: str,
-    checks: Sequence[ValueCheck],
+    checks: Sequence[ValueCheck | EquivalenceCheck],
     *,
     base_revision: str,
     head_revision: str,
     definition_sha256: str,
 ) -> CheckEvidence:
-    """Compare both observations to each check's declared expected value."""
+    """Compare against an expected value or compare two paths within each revision."""
     if len(definition_sha256) != 64 or any(c not in "0123456789abcdef" for c in definition_sha256):
         raise ValueError("definition_sha256 must contain 64 lowercase hexadecimal digits")
     if len({check.id for check in checks}) != len(checks):
@@ -88,16 +130,25 @@ def value_check_evidence(
 
     comparisons = []
     for check in checks:
-        expected = _canonical(check.expected)
-        definition = sha256(
-            _canonical(["json-value-v1", definition_sha256, check.id, expected]).encode()
-        ).hexdigest()
+        if isinstance(check, EquivalenceCheck):
+            definition = sha256(
+                _canonical(["json-path-equivalence-v1", definition_sha256, check.id]).encode()
+            ).hexdigest()
+            base = _observe_paths(check.base, base_revision, definition)
+            head = _observe_paths(check.head, head_revision, definition)
+        else:
+            expected = _canonical(check.expected)
+            definition = sha256(
+                _canonical(["json-value-v1", definition_sha256, check.id, expected]).encode()
+            ).hexdigest()
+            base = _observe(check.base, expected, base_revision, definition)
+            head = _observe(check.head, expected, head_revision, definition)
         comparisons.append(
             CheckComparison(
                 id=check.id,
                 title=check.title,
-                base=_observe(check.base, expected, base_revision, definition),
-                head=_observe(check.head, expected, head_revision, definition),
+                base=base,
+                head=head,
             )
         )
     return CheckEvidence(patch_sha256=sha256(diff.encode()).hexdigest(), checks=comparisons)

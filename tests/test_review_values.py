@@ -6,7 +6,9 @@ import pytest
 from marshal_core.cli import main
 from marshal_core.review_checks import CheckEvidence, compare_checks
 from marshal_core.review_values import (
+    EquivalenceCheck,
     ObservedValue,
+    PathObservations,
     UnavailableValue,
     ValueCheck,
     value_check_evidence,
@@ -88,6 +90,56 @@ def test_invalid_values_and_duplicate_ids_fail_before_reporting():
         evidence([], definition="unknown")
 
 
+def test_equivalence_compares_within_each_revision():
+    def paths(reference, candidate):
+        return PathObservations(
+            reference=ObservedValue(value=reference), candidate=ObservedValue(value=candidate)
+        )
+
+    old = paths([1, 2], [1, 2])
+    records = [
+        EquivalenceCheck(id="order", title="Output order", base=old, head=paths([1, 2], [2, 1])),
+        EquivalenceCheck(id="shared", title="Shared change", base=old, head=paths([3], [3])),
+        EquivalenceCheck(id="fixed", title="Repaired ordering", base=paths([1], [2]), head=old),
+    ]
+
+    result = compare_checks(evidence(records).checks)
+    assert [row["status"] for row in result["comparisons"]] == ["regression", "unchanged", "fixed"]
+    assert result["regressions"] == ["order"]
+    assert result["comparisons"][0]["head"]["evidence"] == "Reference [1,2]. Candidate [2,1]."
+
+
+def test_equivalence_unavailable_paths_preserve_incomparable_outcomes():
+    absent = UnavailableValue(status="not_applicable", evidence="Capability absent")
+    broken = UnavailableValue(status="error", evidence="Probe setup failed")
+    skipped = UnavailableValue(status="skipped", evidence="Probe was skipped")
+    observed = ObservedValue(value=None)
+    disagrees = PathObservations(reference=observed, candidate=ObservedValue(value=False))
+    cases = [
+        EquivalenceCheck(
+            id="new",
+            title="New path",
+            head=disagrees,
+            base=PathObservations(reference=observed, candidate=absent),
+        ),
+        EquivalenceCheck(
+            id="bad-base",
+            title="Failed setup",
+            head=disagrees,
+            base=PathObservations(reference=broken, candidate=absent),
+        ),
+        EquivalenceCheck(
+            id="skip-base",
+            title="Skipped setup",
+            head=disagrees,
+            base=PathObservations(reference=skipped, candidate=absent),
+        ),
+    ]
+    result = compare_checks(evidence(cases).checks)
+    assert result["newly_applicable_failures"] == ["new"]
+    assert result["incomparable"] == ["bad-base", "skip-base"]
+
+
 def test_checks_values_cli_imports_observations_without_model_credentials(
     tmp_path, monkeypatch, capsys
 ):
@@ -95,8 +147,22 @@ def test_checks_values_cli_imports_observations_without_model_credentials(
     patch = tmp_path / "change.diff"
     patch.write_text("patch", encoding="utf-8")
     observations = tmp_path / "values.json"
+    same = {"status": "observed", "value": 0}
     observations.write_text(
-        json.dumps([pair("legacy", {"code": "001"}, {"code": "001"}, {"code": 1}).model_dump()]),
+        json.dumps(
+            [
+                pair("legacy", {"code": "001"}, {"code": "001"}, {"code": 1}).model_dump(),
+                {
+                    "id": "batch",
+                    "title": "Compare paths",
+                    "base": {"reference": same, "candidate": same},
+                    "head": {
+                        "reference": same,
+                        "candidate": {"status": "observed", "value": False},
+                    },
+                },
+            ]
+        ),
         encoding="utf-8",
     )
 
@@ -117,4 +183,4 @@ def test_checks_values_cli_imports_observations_without_model_credentials(
         == 0
     )
     output = CheckEvidence.model_validate_json(capsys.readouterr().out)
-    assert compare_checks(output.checks)["regressions"] == ["legacy"]
+    assert compare_checks(output.checks)["regressions"] == ["legacy", "batch"]

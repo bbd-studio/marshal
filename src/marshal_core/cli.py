@@ -320,10 +320,12 @@ def cmd_plan_test_inputs(a) -> int:
 
 def cmd_checks_values(a) -> int:
     from pydantic import TypeAdapter
-    from marshal_core.review_values import ValueCheck, value_check_evidence
+    from marshal_core.review_values import EquivalenceCheck, ValueCheck, value_check_evidence
 
     diff = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
-    checks = TypeAdapter(list[ValueCheck]).validate_json(Path(a.observations).read_bytes())
+    checks = TypeAdapter(list[ValueCheck | EquivalenceCheck]).validate_json(
+        Path(a.observations).read_bytes(),
+    )
     evidence = value_check_evidence(
         diff, checks, base_revision=a.base_revision, head_revision=a.head_revision,
         definition_sha256=a.definition_sha256,
@@ -1040,9 +1042,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="JSON array declaring tests for capabilities unavailable on base")
     junit.set_defaults(func=cmd_checks_junit)
 
-    values = sub.add_parser("checks-values", help="compare observed JSON values against expected values")
+    values = sub.add_parser("checks-values", help="check expected JSON values or equivalent paths")
     values.add_argument("diff", help="unified diff path or - for stdin")
-    values.add_argument("observations", help="JSON array of expected values and base/head observations")
+    values.add_argument("observations", help="JSON array of value or path-equivalence checks")
     values.add_argument("--base-revision", required=True)
     values.add_argument("--head-revision", required=True)
     values.add_argument("--definition-sha256", required=True,
