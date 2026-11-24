@@ -31,6 +31,15 @@ SYSTEM = (
     "Return an empty findings array when no issue has sufficient evidence."
 )
 PROMPT_VERSION = "functional-v1"
+TRACE_PROMPT = (
+    "In addition to the findings, return a coverage array with one entry for each executable "
+    "changed file. Each entry has file, input, base_result and head_result strings. Walk the "
+    "changed branches and expressions before choosing the most diagnostic case for each file. "
+    "Use the same concrete input on both sides. A newly added callable should be compared "
+    "against its specified behavior. Consider valid empty, zero, absent, repeated or ordinary "
+    "fallback inputs when relevant. Record 'unknown' when source cannot establish a result. "
+    "Keep each entry brief. Use the trace to find concrete regressions, not stylistic changes."
+)
 
 
 class ReviewError(Exception):
@@ -120,7 +129,31 @@ class _Finding(BaseModel):
     fix: str = Field(min_length=1)
 
 
-def _read_findings(body: str, lens: str) -> tuple[list[dict], int, str]:
+class _TraceEntry(BaseModel):
+    model_config = ConfigDict(strict=True, str_strip_whitespace=True, extra="ignore")
+
+    file: str = Field(min_length=1)
+    input: str = Field(min_length=1)
+    base_result: str = Field(min_length=1)
+    head_result: str = Field(min_length=1)
+
+
+def _read_trace(data) -> dict:
+    raw = data.get("coverage") if isinstance(data, dict) else None
+    entries = []
+    if raw is None:
+        return {"status": "missing", "entries": entries}
+    if not isinstance(raw, list):
+        return {"status": "invalid", "entries": entries}
+    for item in raw:
+        try:
+            entries.append(_TraceEntry.model_validate(item).model_dump())
+        except ValidationError:
+            continue
+    return {"status": "reported" if len(entries) == len(raw) else "invalid", "entries": entries}
+
+
+def _read_findings(body: str, lens: str, trace: bool) -> dict:
     try:
         data = json.loads(body)
     except ValueError:
@@ -147,23 +180,28 @@ def _read_findings(body: str, lens: str) -> tuple[list[dict], int, str]:
         key = sha256(json.dumps(identity).encode()).hexdigest()
         findings.append({**finding, "file": path.as_posix(), "source": lens, "dimension": lens,
                          "key": key})
-    return findings, rejected, response_shape
+    return {
+        "status": "degraded" if rejected else "complete",
+        "findings": findings, "rejected_findings": rejected, "response_shape": response_shape,
+        **({"behavior_trace": _read_trace(data)} if trace else {}),
+    }
 
 
-def _run_lens(model: ReviewModel, lens: str, user: str, max_tokens: int) -> dict:
+def _run_lens(model: ReviewModel, lens: str, user: str, max_tokens: int, trace: bool) -> dict:
     started = perf_counter()
     result = {"lens": lens, "status": "degraded", "findings": [], "usage": {}}
     try:
-        body, result["usage"] = model.complete(
-            f"{SYSTEM}\nReview perspective: {LENSES[lens]}", user, max_tokens,
-        )
-        findings, rejected, response_shape = _read_findings(body, lens)
-        result.update(status="degraded" if rejected else "complete", findings=findings,
-                      rejected_findings=rejected, response_shape=response_shape)
+        system = f"{SYSTEM}\nReview perspective: {LENSES[lens]}"
+        if trace:
+            system = f"{system}\n{TRACE_PROMPT}"
+        body, result["usage"] = model.complete(system, user, max_tokens)
+        result.update(_read_findings(body, lens, trace))
     except ReviewError as error:
         result["error"] = str(error)
         if error.usage is not None:
             result["usage"] = error.usage
+        if trace:
+            result["behavior_trace"] = {"status": "unavailable", "entries": []}
     result["elapsed_s"] = round(perf_counter() - started, 3)
     return result
 
@@ -171,10 +209,12 @@ def _run_lens(model: ReviewModel, lens: str, user: str, max_tokens: int) -> dict
 def review_patch(diff: str, model: ReviewModel, *, context: str = "",
                  lenses: tuple[str, ...] = tuple(LENSES), max_input_chars: int = 95_000,
                  max_output_tokens: int = 4_700, scope: str = "patch", max_calls: int = 12,
-                 checks: CheckEvidence | None = None) -> dict:
+                 checks: CheckEvidence | None = None, trace_edge_cases: bool = False) -> dict:
     """Run independent perspectives on a caller-supplied patch and optional source excerpts."""
     if not lenses or len(set(lenses)) != len(lenses) or any(lens not in LENSES for lens in lenses):
         raise ValueError("provide distinct supported review lenses")
+    if trace_edge_cases and "edge-cases" not in lenses:
+        raise ValueError("behavior tracing requires the edge-cases lens")
     if min(max_output_tokens, max_input_chars, max_calls) < 1:
         raise ValueError("review limits must be positive")
     if not diff.strip():
@@ -201,7 +241,8 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
 
     def run(job):
         number, lens, user = job
-        return {"unit": number, **_run_lens(model, lens, user, max_output_tokens)}
+        trace = trace_edge_cases and lens == "edge-cases"
+        return {"unit": number, **_run_lens(model, lens, user, max_output_tokens, trace)}
 
     with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as workers:
         calls = list(workers.map(run, jobs))
@@ -215,4 +256,5 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         "lenses": list(lenses), "calls": calls, "findings": findings,
         "aggregation": aggregate_review(findings),
         **({"checks": check_results} if check_results is not None else {}),
+        **({"trace_edge_cases": True} if trace_edge_cases else {}),
     }

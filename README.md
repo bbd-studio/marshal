@@ -153,6 +153,10 @@ Use `--scope file` to give each Git file diff its own review and `--max-calls` t
 number of model calls. The default reviews the whole patch together, so a lens can trace changes
 across files.
 
+Use `--trace-edge-cases` to request concrete base and head outcomes from the edge-case lens.
+This reuses its existing call. Each response reports whether the requested behavior comparisons
+were returned. The comparisons are model predictions and can guide executable checks.
+
 Use `--checks evidence.json` to include results from tests already run on base and head. The JSON
 contains the diff's `patch_sha256` and a `checks` array. Each comparison has an `id`, a `title`,
 and `base` and `head` observations. Each observation has a `revision`, a `definition_sha256`

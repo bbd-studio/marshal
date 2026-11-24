@@ -284,6 +284,7 @@ def cmd_review_api(a) -> int:
         patch, ChatCompletionsModel(name, base_url, key, disable_thinking=a.disable_thinking),
         context=context, lenses=tuple(a.lens or LENSES), max_input_chars=a.max_input_chars,
         max_output_tokens=a.max_output_tokens, scope=a.scope, max_calls=a.max_calls, checks=checks,
+        trace_edge_cases=a.trace_edge_cases,
     )
     _emit(result)
     return 0 if result["status"] == "complete" else 2
@@ -982,6 +983,8 @@ def build_parser() -> argparse.ArgumentParser:
     api.add_argument("--max-calls", type=int, default=12)
     api.add_argument("--disable-thinking", action="store_true",
                      help="send enable_thinking=false to providers that support it")
+    api.add_argument("--trace-edge-cases", action="store_true",
+                     help="ask the edge-case lens for explicit base/head behavior comparisons")
     api.set_defaults(func=cmd_review_api)
 
     rv = sub.add_parser("review-verify")

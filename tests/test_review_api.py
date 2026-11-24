@@ -172,3 +172,37 @@ def test_reject_check_evidence_bound_to_a_different_patch():
     model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key")
     with pytest.raises(ValueError, match="different patch"):
         review_patch(PATCH, model, checks=evidence)
+
+
+def test_trace_asks_only_the_edge_lens_and_retains_findings_with_an_invalid_entry():
+    entry = {"file": "demo.py", "input": "x omitted", "base_result": "1", "head_result": "2"}
+
+    def handle(request):
+        payload = json.loads(request.content)
+        prompt = payload["messages"][0]["content"]
+        edge = "Check normal boundary inputs" in prompt
+        assert ("return a coverage array" in prompt) == edge
+        if edge:
+            return httpx.Response(200, json={
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({
+                    "findings": [FINDING], "coverage": [entry, {"file": "broken"}],
+                })}}],
+            })
+        return reply([])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        result = review_patch(PATCH, model, trace_edge_cases=True)
+    assert len(result["calls"]) == 3
+    assert result["status"] == "complete"
+    assert "behavior_trace" not in result["calls"][0]
+    assert result["calls"][2]["behavior_trace"] == {"status": "invalid", "entries": [entry]}
+    assert [finding["title"] for finding in result["findings"]] == [FINDING["title"]]
+
+
+def test_missing_trace_is_distinct_from_reported_empty_trace():
+    with httpx.Client(transport=httpx.MockTransport(lambda _: reply([FINDING]))) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        result = review_patch(PATCH, model, lenses=("edge-cases",), trace_edge_cases=True)
+    assert result["calls"][0]["behavior_trace"] == {"status": "missing", "entries": []}
+    assert len(result["findings"]) == 1
