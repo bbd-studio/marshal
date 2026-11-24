@@ -63,6 +63,7 @@ ValueObservation = Annotated[
     ObservedValue | RaisedValue | UnavailableValue, Field(discriminator="status")
 ]
 AbsoluteTolerance = Annotated[float | None, Field(gt=0, allow_inf_nan=False)]
+FieldTolerance = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
 def _decode_pointer(pointer: str) -> tuple[str, ...]:
@@ -90,12 +91,20 @@ class _CheckIdentity(BaseModel):
 
 class _ValueCheckIdentity(_CheckIdentity):
     absolute_tolerance: AbsoluteTolerance = None
+    absolute_tolerances_at: dict[str, FieldTolerance] = Field(default_factory=dict)
     unordered: bool = False
     unordered_paths: list[str] = Field(default_factory=list)
     allow_extra_fields_at: list[str] = Field(default_factory=list)
     null_equals_missing_at: list[str] = Field(default_factory=list)
     item_fields: list[str] = Field(default_factory=list)
     candidate_subset: bool = False
+
+    @field_validator("absolute_tolerances_at")
+    @classmethod
+    def validate_tolerance_paths(cls, tolerances: dict[str, float]) -> dict[str, float]:
+        if any(not _is_pointer(pointer) for pointer in tolerances):
+            raise ValueError("absolute_tolerances_at must use non-root JSON pointers")
+        return tolerances
 
     @field_validator("item_fields")
     @classmethod
@@ -146,6 +155,7 @@ class _ValueCheckIdentity(_CheckIdentity):
             or self.allow_extra_fields_at
             or self.null_equals_missing_at
             or self.absolute_tolerance is not None
+            or self.absolute_tolerances_at
         ):
             raise ValueError("candidate_subset can only combine with item_fields")
         if self.item_fields and (
@@ -153,6 +163,7 @@ class _ValueCheckIdentity(_CheckIdentity):
             or self.allow_extra_fields_at
             or self.null_equals_missing_at
             or self.absolute_tolerance is not None
+            or self.absolute_tolerances_at
         ):
             raise ValueError("item_fields only combines with root unordered comparison")
         if self.unordered and self.unordered_paths:
@@ -162,6 +173,9 @@ class _ValueCheckIdentity(_CheckIdentity):
         for object_path in object_paths:
             if any(object_path[: len(array)] == array for array in array_paths):
                 raise ValueError("object field rules cannot apply at or below an unordered array")
+        for field_path in map(_decode_pointer, self.absolute_tolerances_at):
+            if any(field_path[: len(array)] == array for array in array_paths):
+                raise ValueError("numeric tolerances cannot apply at or below an unordered array")
         for nullable in map(_decode_pointer, self.null_equals_missing_at):
             if any(
                 nullable[: len(array)] == array or array[: len(nullable)] == nullable
@@ -188,6 +202,7 @@ class _ExpectedExceptionCheck(_ValueCheckIdentity):
     def validate_exception_policy(self):
         if (
             self.absolute_tolerance is not None
+            or self.absolute_tolerances_at
             or self.unordered
             or self.unordered_paths
             or self.allow_extra_fields_at
@@ -363,6 +378,7 @@ def _first_difference(
     unordered_paths=frozenset(),
     object_subset_paths=frozenset(),
     nullable_fields=None,
+    tolerances=None,
 ):
     if type(reference) is not type(candidate):
         return path, reference, candidate
@@ -386,6 +402,7 @@ def _first_difference(
                 unordered_paths,
                 object_subset_paths,
                 nullable_fields,
+                tolerances,
             )
             if difference is not None:
                 return difference
@@ -404,6 +421,7 @@ def _first_difference(
                 unordered_paths,
                 object_subset_paths,
                 nullable_fields,
+                tolerances,
             )
             if difference is not None:
                 return difference
@@ -415,6 +433,8 @@ def _first_difference(
     elif reference != candidate or (
         isinstance(reference, float) and repr(reference) != repr(candidate)
     ):
+        if tolerances and _within_tolerance(reference, candidate, tolerances.get(path)):
+            return None
         return path, reference, candidate
     return None
 
@@ -518,6 +538,10 @@ def _compare(
 
     left, right = _canonical(reference), _canonical(candidate)
     tolerance = check.absolute_tolerance
+    _validate_tolerance_reference(reference, check.absolute_tolerances_at)
+    tolerances = {
+        _decode_pointer(path): value for path, value in check.absolute_tolerances_at.items()
+    }
     approximate = left != right and _within_tolerance(reference, candidate, tolerance)
     locations = frozenset(map(_decode_pointer, check.unordered_paths))
     object_subsets = frozenset(map(_decode_pointer, check.allow_extra_fields_at))
@@ -534,6 +558,7 @@ def _compare(
             unordered_paths=locations,
             object_subset_paths=object_subsets,
             nullable_fields=nullable_fields,
+            tolerances=tolerances,
         )
         if left != right
         else None
@@ -542,6 +567,8 @@ def _compare(
         evidence = f"{left_label} {_preview(left)}. {right_label} {_preview(right)}."
         if approximate:
             evidence += f" Absolute tolerance {tolerance} satisfied."
+        if left != right and tolerances:
+            evidence += " Declared field tolerances satisfied."
         if left != right and locations:
             evidence += " Declared arrays match by item count."
         if left != right and object_subsets:
@@ -559,6 +586,7 @@ def _compare(
         )
 
     evidence = _difference_evidence(difference, left_label, right_label)
+    tolerance = tolerances.get(path, tolerance)
     if tolerance is not None:
         evidence += f" Absolute tolerance {tolerance} applies to matching scalar numeric types."
     return "fail", evidence
@@ -758,6 +786,12 @@ def _is_finite_number(value):
     return type(value) is int or (type(value) is float and isfinite(value))
 
 
+def _validate_tolerance_reference(reference, tolerances):
+    for path in tolerances:
+        if not _is_finite_number(_follow_pointer(reference, path)):
+            raise ValueError(f"tolerance path {path!r} must identify a finite reference number")
+
+
 def _relation_value(value):
     if value is _MISSING:
         return "<missing>"
@@ -904,6 +938,7 @@ def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity
         return sha256(_canonical(identity).encode()).hexdigest()
     if isinstance(check, (ValueCheck, ValueRunCheck)):
         value = check.expected
+        _validate_tolerance_reference(value, check.absolute_tolerances_at)
         if check.item_fields or check.candidate_subset:
             value = _project_array_fields(value, check.item_fields, "Expected")
         if (check.unordered or check.candidate_subset) and isinstance(value, list):
@@ -923,6 +958,8 @@ def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity
         key = ["json-path-equivalence-v1", seed, check.id]
     if check.absolute_tolerance is not None:
         key.append({"absolute_tolerance": check.absolute_tolerance})
+    if check.absolute_tolerances_at:
+        key.append({"absolute_tolerances_at": check.absolute_tolerances_at})
     if check.unordered:
         key.append({"unordered": True})
     if check.unordered_paths:

@@ -333,6 +333,12 @@ For a scalar whose contract allows rounding, set a positive `absolute_tolerance`
 Marshal applies it to two integers or two decimal values. The tolerance applies only to scalar numbers of the same type. Record the tolerance in both reports when using
 `checks-value-runs`. A tolerance change makes the definitions incomparable.
 
+For structured output, set `"absolute_tolerances_at":{"/metrics/latency":0.000001}` to allow
+rounding at specific JSON pointers. Each pointer must identify a finite reference number. Other
+fields compare exactly, and a number must retain its JSON type even at a tolerant path. These
+rules work with expected values and reference/candidate paths. Use ordered arrays when
+configuring tolerances for individual array positions.
+
 ```bash
 python -m marshal_core.cli checks-values change.diff observations.json \
   --base-revision "$BASE_SHA" --head-revision "$HEAD_SHA" \

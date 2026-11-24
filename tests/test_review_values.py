@@ -1327,3 +1327,60 @@ def test_application_outcome_changes_keep_status_and_ignore_exception_messages()
         "kind": "raised",
         "exception_type": "ValueError",
     }
+
+
+def test_scoped_tolerance_matches_only_configured_numeric_fields():
+    expected = {"bounds": [{"elapsed/s": 0.3, "exact": 0.3}], "count": 2}
+
+    def check(label, amount, exact=0.3, count=2):
+        return ValueCheck(
+            id=label,
+            title=label,
+            expected=expected,
+            absolute_tolerances_at={"/bounds/0/elapsed~1s": 1e-6},
+            base=ObservedValue(value=expected),
+            head=ObservedValue(
+                value={"bounds": [{"elapsed/s": amount, "exact": exact}], "count": count}
+            ),
+        )
+
+    rows = [
+        check("rounding", 0.30000000001),
+        check("strict-sibling", 0.30000000001, exact=0.30000000001),
+        check("wrong-count", 0.30000000001, count=3),
+        check("large-error", 0.31),
+        check("wrong-type", True),
+    ]
+    result = compare_checks(evidence(rows).checks)
+    assert result["regressions"] == ["strict-sibling", "wrong-count", "large-error", "wrong-type"]
+    assert "field tolerances satisfied" in result["comparisons"][0]["head"]["evidence"]
+    assert 'First difference at "/bounds/0/exact"' in result["comparisons"][1]["head"]["evidence"]
+    assert (
+        'First difference at "/bounds/0/elapsed~1s"' in result["comparisons"][3]["head"]["evidence"]
+    )
+
+
+def test_independent_scoped_tolerance_runs_bind_policy_and_require_reference_numbers():
+    def run(revision, thresholds):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                ValueRunCheck(
+                    id="value",
+                    title="value",
+                    definition_sha256="d" * 64,
+                    expected={"value": 0.3},
+                    observation=ObservedValue(value={"value": 0.30000001}),
+                    absolute_tolerances_at=thresholds,
+                )
+            ],
+        )
+
+    base = run("base", {"/value": 1e-6})
+    assert compare_checks(merge_value_runs("patch", base, run("head", {"/value": 1e-7})).checks)[
+        "incomparable"
+    ] == ["value"]
+    with pytest.raises(ValueError, match="finite reference number"):
+        merge_value_runs("patch", base, run("head", {"/missing": 1e-6}))
+    with pytest.raises(ValueError, match="non-root JSON pointers"):
+        run("head", {"": 1e-6})
