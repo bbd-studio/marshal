@@ -31,31 +31,33 @@ def _value_key(value: object) -> str:
     return json.dumps(value, sort_keys=True, allow_nan=False)
 
 
-def _exclusion_rules(exclude, value_indices, varying_fields):
-    if not isinstance(exclude, Sequence) or isinstance(exclude, (str, bytes, bytearray)):
-        raise ValueError("exclusions must be an array of field-to-value objects")
+def _case_rules(cases, value_indices, varying_fields, *, kind):
+    if not isinstance(cases, Sequence) or isinstance(cases, (str, bytes, bytearray)):
+        raise ValueError(f"{kind}s must be an array of field-to-value objects")
     rules = []
-    for fields in exclude:
+    for fields in cases:
         if not isinstance(fields, dict) or not fields:
-            raise ValueError("each exclusion must be a non-empty field-to-value object")
+            raise ValueError(f"each {kind} must be a non-empty field-to-value object")
         rule = []
         for field, value in fields.items():
             if field not in value_indices:
-                raise ValueError(f"exclusion references unknown field {field!r}")
+                raise ValueError(f"{kind} references unknown field {field!r}")
             try:
                 index = value_indices[field][_value_key(value)]
             except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"exclusion value is outside the domain for field {field!r}"
-                ) from exc
+                raise ValueError(f"{kind} value is outside the domain for field {field!r}") from exc
             if field in varying_fields:
                 rule.append((varying_fields[field], index))
         rules.append(rule)
     return rules
 
 
+def _matches(row, rule) -> bool:
+    return all(row[field] == index for field, index in rule)
+
+
 def _excluded(row, rules) -> bool:
-    return any(all(row[field] == index for field, index in rule) for rule in rules)
+    return any(_matches(row, rule) for rule in rules)
 
 
 def _field_groups(groups, known_fields, *, exactly_two=False):
@@ -269,6 +271,7 @@ def plan_test_inputs(
     isolate_nulls: bool = False,
     isolate_values: dict[str, list[object]] | None = None,
     exclude: Sequence[dict[str, object]] = (),
+    priority_cases: Sequence[dict[str, object]] = (),
     priority_groups: Sequence[Sequence[str]] = (),
     comparison_pairs: Sequence[Sequence[str]] = (),
     numeric_boundaries: dict[str, list[int | float]] | None = None,
@@ -279,6 +282,7 @@ def plan_test_inputs(
     When isolate_values is set, try each target with peers from the first eligible combination.
     When isolate_nulls is set, give declared null variants priority over the other variants.
     Each exclusion removes combinations matching all of its field values.
+    Priority cases try declared value combinations before single-field variants.
     Priority groups give extra weight to numeric endpoints and then to untested group combinations.
     Comparison pairs favor the nearest eligible numeric values in each ordering.
     Numeric boundaries apply that rule to a field and a fixed cutoff.
@@ -303,7 +307,8 @@ def plan_test_inputs(
     field_pairs = list(combinations(range(len(varying)), 2))
     field_indices = {field: index for index, field in enumerate(varying_fields)}
     isolation = _isolation_points(isolate_values, value_indices, field_indices)
-    rules = _exclusion_rules(exclude, value_indices, field_indices)
+    rules = _case_rules(exclude, value_indices, field_indices, kind="exclusion")
+    targets = _case_rules(priority_cases, value_indices, field_indices, kind="priority case")
     priority_axes = [
         tuple(field_indices[field] for field in group if field in field_indices)
         for group in _field_groups(priority_groups, domain.keys())
@@ -366,6 +371,20 @@ def plan_test_inputs(
     budget = min(limit, combinations_count)
     take(max(range(len(remaining)), key=lambda i: score(remaining[i])))
     nominal = selected[0]
+    for target in targets:
+        if len(selected) == budget:
+            break
+        if any(_matches(row, target) for row in selected):
+            continue
+        closest = min(
+            (i for i, row in enumerate(remaining) if _matches(row, target)),
+            key=lambda i: sum(a != b for a, b in zip(remaining[i], nominal)),
+            default=None,
+        )
+        if closest is not None:
+            take(closest)
+    focused = selected[1:]
+
     for axis, value in isolation:
         if len(selected) == budget:
             break
@@ -384,7 +403,7 @@ def plan_test_inputs(
             if value is None and index != nominal[field]
         ]
         null_variants = [row for row in null_variants if not _excluded(row, rules)]
-        selected = list(dict.fromkeys([nominal, *null_variants, *selected]))[:limit]
+        selected = list(dict.fromkeys([nominal, *focused, *null_variants, *selected]))[:limit]
         seen_values = {point for row in selected for point in enumerate(row)}
         seen_pairs = {pair for row in selected for pair in points(row)}
 
@@ -417,6 +436,7 @@ def plan_test_input_pairs(
     limit: int = 3,
     max_combinations: int = 4096,
     isolate_values: dict[str, list[object]] | None = None,
+    priority_cases: Sequence[dict[str, object]] = (),
     numeric_boundaries: dict[str, list[int | float]] | None = None,
     comparison_pairs: Sequence[Sequence[str]] = (),
     integer_boundary_ranges: dict[str, list[int]] | None = None,
@@ -432,6 +452,7 @@ def plan_test_input_pairs(
         limit=limit,
         max_combinations=max_combinations,
         isolate_values=isolate_values,
+        priority_cases=priority_cases,
         numeric_boundaries=numeric_boundaries,
         comparison_pairs=comparison_pairs,
         integer_boundary_ranges=integer_boundary_ranges,
@@ -448,6 +469,7 @@ def plan_test_input_variants(
     limit: int = 3,
     max_combinations: int = 4096,
     isolate_values: dict[str, list[object]] | None = None,
+    priority_cases: Sequence[dict[str, object]] = (),
     numeric_boundaries: dict[str, list[int | float]] | None = None,
     comparison_pairs: Sequence[Sequence[str]] = (),
     integer_boundary_ranges: dict[str, list[int]] | None = None,
@@ -492,7 +514,7 @@ def plan_test_input_variants(
     _extend_integer_boundaries(
         values_by_field, value_indices, cutoffs, integer_boundary_ranges, comparisons
     )
-    rules = _exclusion_rules(exclude, value_indices, indices)
+    rules = _case_rules(exclude, value_indices, indices, kind="exclusion")
     context_exclusions = []
     for rule in rules:
         fixed_conditions = [(position, index) for position, index in rule if position in left]
@@ -516,6 +538,7 @@ def plan_test_input_variants(
             limit=limit,
             max_combinations=max_combinations,
             isolate_values=isolate_values,
+            priority_cases=priority_cases,
             numeric_boundaries=numeric_boundaries,
             comparison_pairs=comparisons,
             exclude=context_exclusions,
@@ -524,6 +547,7 @@ def plan_test_input_variants(
         candidate_contexts = plan["candidate_combinations"]
     else:
         _isolation_points(isolate_values, {}, {})
+        _case_rules(priority_cases, {}, {}, kind="priority case")
         selected, candidate_contexts = [{}], 1
 
     def with_variant(context, fixed):

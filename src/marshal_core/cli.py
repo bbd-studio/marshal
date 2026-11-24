@@ -367,11 +367,13 @@ def cmd_plan_test_inputs(a) -> int:
     boundaries = json.loads(Path(a.numeric_boundaries).read_text(encoding="utf-8")) if a.numeric_boundaries else None
     integer_ranges = json.loads(Path(a.integer_boundary_ranges).read_text(encoding="utf-8")) if a.integer_boundary_ranges else None
     exclusions = json.loads(Path(a.exclude).read_text(encoding="utf-8")) if a.exclude else ()
+    priority_cases = json.loads(Path(a.priority_cases).read_text(encoding="utf-8")) if a.priority_cases else ()
     priorities = json.loads(Path(a.priority_groups).read_text(encoding="utf-8")) if a.priority_groups else ()
     comparisons = json.loads(Path(a.comparison_pairs).read_text(encoding="utf-8")) if a.comparison_pairs else ()
     return _emit(plan_test_inputs(
         json.loads(source), limit=a.limit, max_combinations=a.max_combinations,
-        isolate_nulls=a.isolate_nulls, isolate_values=isolation, exclude=exclusions, priority_groups=priorities,
+        isolate_nulls=a.isolate_nulls, isolate_values=isolation, exclude=exclusions,
+        priority_cases=priority_cases, priority_groups=priorities,
         comparison_pairs=comparisons, numeric_boundaries=boundaries, integer_boundary_ranges=integer_ranges,
     ))
 
@@ -396,10 +398,11 @@ def cmd_plan_test_pairs(a) -> int:
     boundaries = json.loads(Path(a.numeric_boundaries).read_text(encoding="utf-8")) if a.numeric_boundaries else None
     integer_ranges = json.loads(Path(a.integer_boundary_ranges).read_text(encoding="utf-8")) if a.integer_boundary_ranges else None
     exclusions = json.loads(Path(a.exclude).read_text(encoding="utf-8")) if a.exclude else ()
+    priority_cases = json.loads(Path(a.priority_cases).read_text(encoding="utf-8")) if a.priority_cases else ()
     comparisons = json.loads(Path(a.comparison_pairs).read_text(encoding="utf-8")) if a.comparison_pairs else ()
     return _emit(plan(
         json.loads(source), **variants, limit=a.limit, max_combinations=a.max_combinations,
-        isolate_values=isolation, numeric_boundaries=boundaries, integer_boundary_ranges=integer_ranges,
+        isolate_values=isolation, priority_cases=priority_cases, numeric_boundaries=boundaries, integer_boundary_ranges=integer_ranges,
         comparison_pairs=comparisons, exclude=exclusions,
     ))
 
@@ -1191,6 +1194,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="test each declared null with peers from the first eligible case")
     inputs.add_argument("--isolate-values", help="JSON field-to-values map of isolated cases")
     inputs.add_argument("--exclude", help="JSON array of field combinations to exclude")
+    inputs.add_argument("--priority-cases", help="JSON array of field-value combinations to try together")
     inputs.add_argument("--priority-groups", help="JSON array of field groups to prioritize")
     inputs.add_argument("--comparison-pairs", help="JSON array of numeric field pairs to test near equality")
     inputs.add_argument("--numeric-boundaries", help="JSON map of numeric field cutoffs")
@@ -1204,6 +1208,7 @@ def build_parser() -> argparse.ArgumentParser:
     pair_inputs.add_argument("--max-combinations", type=int, default=4096)
     pair_inputs.add_argument("--isolate-values", help="JSON map of shared context values to isolate")
     pair_inputs.add_argument("--exclude", help="JSON array of field combinations to exclude")
+    pair_inputs.add_argument("--priority-cases", help="JSON array of shared context combinations to try together")
     pair_inputs.add_argument("--numeric-boundaries", help="JSON map of numeric shared-context cutoffs")
     pair_inputs.add_argument("--comparison-pairs", help="JSON array of numeric shared-context field pairs")
     pair_inputs.add_argument("--integer-boundary-ranges", help="JSON map of inclusive integer shared-context ranges")

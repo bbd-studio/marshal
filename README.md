@@ -422,6 +422,13 @@ The planner first looks for untested individual values. It then favors new group
 the minimum or maximum of every numeric field in the group, followed by other group combinations
 and general pairs. Use `priority_groups=` in Python. Exclusions and the case limit still apply.
 
+Use `--priority-cases cases.json` when particular values need to appear together, for example
+`[{"training":false,"mode":"training"}]`. The planner keeps the first ordinary case, then tries
+each listed combination in order before single-field isolation. It fills unspecified fields
+with values as close to the first case as the exclusions allow, and skips excluded or already
+covered targets. Values must be in the domain. In paired plans, targets apply to shared context
+fields. Use `priority_cases=` in Python.
+
 Use `--comparison-pairs comparisons.json` to test numeric fields close to a decision threshold.
 The file contains pairs of field names, such as `[["minimum_tokens","maximum_tokens"]]`.
 After the first case and unseen individual values, the planner favors the closest eligible values

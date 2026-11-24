@@ -709,3 +709,84 @@ def test_coordinated_omission_pairs_bind_the_union_of_variant_fields():
             allow_omission=True,
             comparison_pairs=[["shared", "old"]],
         )
+
+
+def test_priority_cases_keep_joint_values_and_find_nearest_eligible_context():
+    domain = {
+        "mode": ["auto", "manual"],
+        "cache": [True, False],
+        "format": ["native", "portable"],
+        "trace": [False, True],
+    }
+    priority = [
+        {"mode": "auto"},
+        {"mode": "manual", "cache": True},
+        {"mode": "manual", "cache": False},
+        {"mode": "manual", "cache": False, "format": "portable"},
+    ]
+    result = plan_test_inputs(
+        domain,
+        limit=2,
+        priority_cases=priority,
+        exclude=[
+            {"mode": "manual", "cache": True},
+            {"mode": "manual", "cache": False, "format": "native"},
+        ],
+    )
+    assert result["cases"] == [
+        {"mode": "auto", "cache": True, "format": "native", "trace": False},
+        {"mode": "manual", "cache": False, "format": "portable", "trace": False},
+    ]
+    with pytest.raises(ValueError, match="priority case value is outside the domain"):
+        plan_test_inputs(domain, priority_cases=[{"cache": 1}])
+
+
+def test_priority_cases_precede_null_isolation_without_stealing_the_normal_case():
+    domain = {"mode": ["auto", "manual"], "window": [True, False], "label": ["x", None]}
+    result = plan_test_inputs(
+        domain,
+        limit=3,
+        priority_cases=[{"mode": "manual", "window": True}],
+        isolate_nulls=True,
+    )
+    assert result["cases"] == [
+        {"mode": "auto", "window": True, "label": "x"},
+        {"mode": "manual", "window": True, "label": "x"},
+        {"mode": "auto", "window": True, "label": None},
+    ]
+
+
+def test_priority_cases_work_in_paired_cli_with_common_exclusions(tmp_path, capsys):
+    domain = {"path": ["one", "batch"], "mode": ["safe", "fast"], "store": [True, False]}
+    variant = {"field": "path", "reference": "one", "candidate": "batch"}
+    settings = {
+        "domain": domain,
+        "variant": variant,
+        "targets": [{"mode": "fast"}],
+        "exclude": [{"path": "batch", "mode": "fast", "store": True}],
+    }
+    for key, value in settings.items():
+        (tmp_path / key).write_text(json.dumps(value))
+    assert (
+        main(
+            [
+                "plan-test-pairs",
+                str(tmp_path / "domain"),
+                str(tmp_path / "variant"),
+                "--limit",
+                "2",
+                "--priority-cases",
+                str(tmp_path / "targets"),
+                "--exclude",
+                str(tmp_path / "exclude"),
+            ]
+        )
+        == 0
+    )
+    pairs = json.loads(capsys.readouterr().out)["pairs"]
+    assert pairs[1] == {
+        "reference": {"path": "one", "mode": "fast", "store": False},
+        "candidate": {"path": "batch", "mode": "fast", "store": False},
+    }
+    with pytest.raises(ValueError, match="priority case references unknown field"):
+        plan_test_input_pairs(domain, **variant, priority_cases=[{"path": "batch"}])
