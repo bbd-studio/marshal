@@ -75,6 +75,32 @@ def _branch_effects(source, function):
     return branches
 
 
+def _exit_guard_sites(source, function):
+    sites = defaultdict(list)
+
+    def visit(body, enclosing, earlier):
+        prior_tests = list(earlier)
+        for node in body:
+            if isinstance(node, (ast.Return, ast.Raise)):
+                break
+            if not isinstance(node, ast.If):
+                continue
+            path = (*enclosing, node.test)
+            opposite = ast.UnaryOp(op=ast.Not(), operand=node.test)
+            key = tuple(ast.dump(test) for test in path)
+            exits = isinstance(node.body[-1], (ast.Return, ast.Raise))
+            sites[key].append((enclosing, tuple(prior_tests), node.test, exits))
+            visit(node.body, path, prior_tests)
+            visit(node.orelse, (*enclosing, opposite), prior_tests)
+            if exits:
+                prior_tests.append(node.test)
+            if node.orelse and isinstance(node.orelse[-1], (ast.Return, ast.Raise)):
+                prior_tests.append(opposite)
+
+    visit(_find_function(_parse(source), function).body, (), ())
+    return sites
+
+
 def _assignment_values(source, function):
     assignments = defaultdict(list)
     for node in _find_function(_parse(source), function).body:
@@ -338,6 +364,60 @@ def python_changed_branch_inputs(
         if closest is not None:
             results.setdefault(_value_key(closest[1]), closest[1])
     return list(results.values())
+
+
+def python_new_guard_pairs(
+    base_source: str,
+    head_source: str,
+    function: str,
+    fields: dict[str, str],
+    domain: dict[str, list[object]],
+    *,
+    max_combinations: int = 4096,
+) -> list[dict]:
+    """Pair a new exit with a nearby bypass under matching enclosing conditions."""
+    values, expressions = _planning_domain(fields, domain, max_combinations, allow_calls=True)
+    prior = _exit_guard_sites(base_source, function)
+    updated = _exit_guard_sites(head_source, function)
+    pairs = []
+    seen = set()
+    for key, sites in updated.items():
+        if key in prior or len(sites) != 1:
+            continue
+        (path, earlier, node, exits), = sites
+        guard = _expression(node, expressions)
+        enclosing = [_expression(test, expressions) for test in path]
+        if not exits or guard is None or not guard[0] or any(term is None for term in enclosing):
+            continue
+        previous = [term for test in earlier if (term := _expression(test, expressions)) is not None]
+        used = guard[0].union(*(term[0] for term in enclosing + previous))
+        selected = [field for field in values if field in used]
+        taken, bypassed = [], []
+        for distance, row in _candidate_rows(values, selected):
+            try:
+                if not all(term[1](row) for term in enclosing) or any(term[1](row) for term in previous):
+                    continue
+                group = taken if guard[1](row) else bypassed
+                group.append((distance, row))
+            except (TypeError, ValueError, AttributeError):
+                continue
+        if not taken or not bypassed:
+            continue
+        _, candidate = min(taken, key=lambda item: item[0])
+        candidate_keys = {field: _value_key(value) for field, value in candidate.items()}
+
+        def distance_to_candidate(item):
+            distance, row = item
+            changes = sum(_value_key(row[field]) != candidate_keys[field] for field in selected)
+            return changes, distance
+
+        _, reference = min(bypassed, key=distance_to_candidate)
+        pair = {"reference": reference, "candidate": candidate}
+        identity = _value_key(pair)
+        if identity not in seen:
+            pairs.append({"guard": ast.unparse(node), **pair})
+            seen.add(identity)
+    return pairs
 
 
 def python_assignment_inputs(

@@ -136,6 +136,37 @@ def test_changed_branch_inputs_omit_ambiguous_and_unbound_paths():
     assert python_changed_branch_inputs(base, head, "run", {"x": "x"}, {"x": [False, True]}) == []
 
 
+def test_new_guard_pairs_hold_enclosing_context_and_skip_earlier_exits(tmp_path, capsys):
+    from marshal_core.review_python_guards import python_new_guard_pairs
+
+    base = """
+def serve(blocked, active, option):
+    if blocked:
+        return "blocked"
+    if active:
+        return "open"
+    return "idle"
+"""
+    head = base.replace('        return "open"', '        if option == "stop":\n            raise ValueError()\n        return "open"')
+    fields = {name: name for name in ("blocked", "active", "option")}
+    domain = {"blocked": [True, False], "active": [False, True], "option": ["ok", "stop"]}
+    pair = [{
+        "guard": "option == 'stop'",
+        "reference": {"blocked": False, "active": True, "option": "ok"},
+        "candidate": {"blocked": False, "active": True, "option": "stop"},
+    }]
+    assert python_new_guard_pairs(base, head, "serve", fields, domain) == pair
+    assert python_new_guard_pairs(head, head, "serve", fields, domain) == []
+    assert python_new_guard_pairs(base, head, "serve", fields, {**domain, "blocked": [True]}) == []
+    original, revised, aliases, data = (tmp_path / name for name in ("base.py", "head.py", "fields.json", "domain.json"))
+    for path, content in ((original, base), (revised, head),
+                          (aliases, json.dumps(fields)), (data, json.dumps(domain))):
+        path.write_text(content)
+    assert main(["python-boundaries", str(revised), "serve", str(aliases),
+                 "--new-guard-pairs", str(original), "--input-domain", str(data)]) == 0
+    assert json.loads(capsys.readouterr().out) == pair
+
+
 def test_guard_inputs_cover_both_directions_and_guard_against_ambiguous_bodies():
     base = 'def choose(mode, tag):\n    if tag is not None and mode == "legacy": return 1\n'
     head = 'def choose(mode, tag):\n    if tag is not None and mode == "new": return 1\n'

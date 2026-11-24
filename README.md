@@ -673,6 +673,13 @@ and its enclosing conditions stay the same. The planner matches unique
 Execute those inputs on both revisions to verify the resulting behavior.
 Python callers can use `python_changed_branch_inputs`.
 
+Use `--new-guard-pairs base.py` to plan two inputs for a new `if` path ending
+in `return` or `raise`. The `candidate` takes the exit and the `reference`
+bypasses it under the same enclosing conditions. The planner accounts for
+earlier exits it can evaluate and chooses a nearby bypass. Verify the actual
+callable, including any earlier exit or side effect outside the bound predicates.
+Python callers can use `python_new_guard_pairs`.
+
 Use `--assignment-inputs base.py` with the same domain to compare assigned values. This matches
 unique named assignments directly in the selected function body. It handles nested conditional
 expressions and preserves the operand values returned by `and` and `or`. Bind any external
