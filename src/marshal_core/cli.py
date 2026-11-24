@@ -407,6 +407,17 @@ def cmd_plan_test_inputs(a) -> int:
     ))
 
 
+def cmd_python_mapping_null_variants(a) -> int:
+    from marshal_core.review_python_boundaries import python_mapping_null_variants
+
+    source = sys.stdin.read() if a.source == "-" else Path(a.source).read_text(encoding="utf-8")
+    fields = json.loads(Path(a.fields).read_text(encoding="utf-8"))
+    domain = json.loads(Path(a.domain).read_text(encoding="utf-8"))
+    return _emit(python_mapping_null_variants(
+        source, a.function, fields, domain, limit=a.limit, max_combinations=a.max_combinations,
+    ))
+
+
 def cmd_python_default_variants(a) -> int:
     from marshal_core.review_python_boundaries import python_default_variants
 
@@ -1280,6 +1291,16 @@ def build_parser() -> argparse.ArgumentParser:
     defaults.add_argument("head", help="head Python source path")
     defaults.add_argument("function", help="function or qualified method")
     defaults.set_defaults(func=cmd_python_default_variants)
+
+    mapping_variants = sub.add_parser("python-mapping-null-variants",
+                                     help="plan omitted and explicitly null mapping keys")
+    mapping_variants.add_argument("source", help="Python source path or - for stdin")
+    mapping_variants.add_argument("function", help="function or qualified method")
+    mapping_variants.add_argument("fields", help="JSON map of test input names to Python expressions")
+    mapping_variants.add_argument("domain", help="JSON input domain with declared values")
+    mapping_variants.add_argument("--limit", type=int, default=3)
+    mapping_variants.add_argument("--max-combinations", type=int, default=4096)
+    mapping_variants.set_defaults(func=cmd_python_mapping_null_variants)
 
     keywords = sub.add_parser("python-keyword-witnesses", help="find calls facing changed keyword binding")
     keywords.add_argument("base", help="base Python source path")

@@ -633,6 +633,12 @@ prioritize a declared null in `plan-test-inputs --isolate-values`. Run the calla
 to see whether it accepts or rejects null. Python callers can use
 `python_mapping_null_inputs`.
 
+Use `python-mapping-null-variants source.py function fields.json domain.json --limit 2`
+to turn those hints into pairs. For each eligible field the reference omits the key,
+the candidate supplies null, and all other fields share the same values. Declare null
+in the domain for each field you want to test. The limit counts pairs across all fields.
+The planner tries one context per field before adding further contexts.
+
 Use `python-boundaries --falsy-inputs --input-domain domain.json` to select
 declared falsy values for bound operands tested by a condition or an `or`
 fallback. The hints preserve the input's JSON type, including `false`, zero,

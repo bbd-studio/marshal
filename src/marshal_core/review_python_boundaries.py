@@ -1,6 +1,7 @@
 """Find test-input hints in Python source without evaluating the code."""
 
 import ast
+from itertools import islice, zip_longest
 import json
 from math import isfinite
 
@@ -429,3 +430,31 @@ def python_mapping_null_inputs(
                 if expression is not None:
                     found.update(expressions.get(ast.unparse(expression), ()))
     return {name: [None] for name in sorted(found)}
+
+
+def python_mapping_null_variants(
+    source: str, function: str, fields: dict[str, str], domain: dict[str, list[object]],
+    *, limit: int = 3, max_combinations: int = 4096,
+) -> dict:
+    """Plan omission and explicit null with the same remaining input fields."""
+    from marshal_core.review_test_inputs import (
+        _index_domain, _validate_bounds, plan_test_input_variants,
+    )
+
+    _validate_bounds(domain, limit, max_combinations)
+    values, _ = _index_domain(domain)
+    hints = python_mapping_null_inputs(source, function, fields)
+    if unknown := fields.keys() - values.keys():
+        raise ValueError(f"input bindings reference unknown fields {sorted(unknown)!r}")
+    eligible = [field for field, options in values.items()
+                if field in hints and any(value is None for value in options)]
+    plans = []
+    for field in eligible[:limit]:
+        plan = plan_test_input_variants(
+            values, reference={}, candidate={field: None}, allow_omission=True,
+            limit=limit, max_combinations=max_combinations,
+        )
+        plans.append([{"field": field, **pair} for pair in plan["pairs"]])
+    # Give each field one context before taking a second context for the same field.
+    pairs = (pair for group in zip_longest(*plans) for pair in group if pair is not None)
+    return {"eligible_fields": eligible, "pairs": list(islice(pairs, limit))}

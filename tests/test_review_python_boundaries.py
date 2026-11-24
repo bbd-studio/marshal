@@ -294,6 +294,38 @@ class Parser:
     assert json.loads(capsys.readouterr().out) == result
 
 
+def test_mapping_null_variants_keep_context_fixed_and_share_the_pair_budget(tmp_path, capsys):
+    from marshal_core.review_python_boundaries import python_mapping_null_variants
+
+    source = """
+def read(config, peer):
+    if "alpha" in config:
+        return config["alpha"]
+    return config.get("beta", {}) or config.get("unlisted", 5)
+"""
+    fields = {"alpha": "config['alpha']", "beta": "config['beta']", "unlisted": "config['unlisted']"}
+    domain = {"beta": [False, None], "alpha": [0, None], "unlisted": [5], "peer": ["a", "b"]}
+    result = python_mapping_null_variants(source, "read", fields, domain, limit=3)
+    assert result == {
+        "eligible_fields": ["beta", "alpha"],
+        "pairs": [
+            {"field": "beta", "reference": {"alpha": 0, "unlisted": 5, "peer": "a"},
+             "candidate": {"beta": None, "alpha": 0, "unlisted": 5, "peer": "a"}},
+            {"field": "alpha", "reference": {"beta": False, "unlisted": 5, "peer": "a"},
+             "candidate": {"beta": False, "alpha": None, "unlisted": 5, "peer": "a"}},
+            {"field": "beta", "reference": {"alpha": None, "unlisted": 5, "peer": "b"},
+             "candidate": {"beta": None, "alpha": None, "unlisted": 5, "peer": "b"}},
+        ],
+    }
+    src_path, bind_path, domain_path = (tmp_path / item for item in ("source.py", "fields.json", "domain.json"))
+    src_path.write_text(source)
+    bind_path.write_text(json.dumps(fields))
+    domain_path.write_text(json.dumps(domain))
+    assert main(["python-mapping-null-variants", str(src_path), "read", str(bind_path),
+                 str(domain_path), "--limit", "1"]) == 0
+    assert json.loads(capsys.readouterr().out) == {**result, "pairs": result["pairs"][:1]}
+
+
 def test_falsy_hints_keep_declared_json_types_and_stay_on_bound_truthiness(tmp_path, capsys):
     from marshal_core.review_python_boundaries import python_falsy_inputs
 
