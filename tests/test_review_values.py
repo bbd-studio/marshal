@@ -646,6 +646,59 @@ def test_raised_message_in_path_equivalence_is_compared_as_recorded():
     assert compare_checks(evidence([check]).checks)["regressions"] == ["path"]
 
 
+@pytest.mark.parametrize(
+    ("candidate_types", "status"),
+    [
+        (["TypeError", "KeyError"], "pass"),
+        (["KeyError", "TypeError"], "fail"),
+        (["TypeError"], "fail"),
+        ([], "fail"),
+        (None, "error"),
+    ],
+)
+def test_exception_chain_checks_explicit_order_and_missing_observations(candidate_types, status):
+    from marshal_core.review_values import ExceptionCheck, ExceptionSpec, RaisedValue
+
+    expected = ExceptionSpec(
+        exception_type="ValueError", message="same", cause_types=["TypeError", "KeyError"]
+    )
+    reference = RaisedValue(**expected.model_dump())
+    candidate = RaisedValue(exception_type="ValueError", message="same", cause_types=candidate_types)
+    exception = ExceptionCheck(
+        id="exception", title="Exception chain", expected_exception=expected,
+        base=reference, head=candidate,
+    )
+    paths = EquivalenceCheck(
+        id="paths", title="Path equivalence",
+        base=PathObservations(reference=reference, candidate=reference),
+        head=PathObservations(reference=reference, candidate=candidate),
+    )
+    for check in evidence([exception, paths]).checks:
+        assert check.head.status == status
+        assert 'with explicit cause types ["TypeError","KeyError"]' in check.head.evidence
+        if status == "error":
+            assert "did not record explicit cause types" in check.head.evidence
+
+
+def test_exception_chain_distinguishes_an_empty_expectation_in_independent_reports():
+    from marshal_core.review_values import ExceptionRunCheck, ExceptionSpec, RaisedValue
+
+    def run(revision, cause_types):
+        return ValueRun(revision=revision, checks=[ExceptionRunCheck(
+            id="chain", title="An exception without an explicit cause",
+            definition_sha256="a" * 64,
+            expected_exception=ExceptionSpec(exception_type="ValueError", cause_types=cause_types),
+            observation=RaisedValue(exception_type="ValueError", cause_types=[]),
+        )])
+
+    base = run("base", [])
+    head = ValueRun.model_validate_json(run("head", []).model_dump_json())
+    matches = compare_checks(merge_value_runs("patch", base, head).checks)
+    assert matches["comparisons"][0]["status"] == "unchanged"
+    changed = compare_checks(merge_value_runs("patch", base, run("head", None)).checks)
+    assert changed["incomparable"] == ["chain"]
+
+
 def test_expected_exception_runs_bind_definition_and_round_trip():
     from marshal_core.review_values import ExceptionRunCheck, ExceptionSpec, RaisedValue
 

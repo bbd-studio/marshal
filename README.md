@@ -360,8 +360,14 @@ When the tested operation raises, record
 For a check that expects an exception, provide `expected_exception` in place of `expected`.
 For example, `"expected_exception":{"exception_type":"ValueError"}` checks just the type.
 Include a message in the expectation only when its exact text is part of the contract.
+Use `"cause_types":["ValueError","TypeError"]` to check the explicit cause chain, starting
+with the cause of the raised exception and ending with the innermost cause. Record the
+same field in each raised observation. In Python, follow `__cause__` for each link.
+An empty array records that the exception has no explicit cause. If the contract specifies
+a chain and a matching exception observation omits it, the check reports an observation error.
 For path-equivalence checks, both raised observations must have the same type and supplied
-message. Use `status: "error"` for setup or harness failures that prevented an observation.
+message. A chain recorded on the reference side also becomes part of the comparison.
+Use `status: "error"` for setup or harness failures that prevented an observation.
 The same representation works in independent value reports.
 
 For a scalar whose contract allows rounding, set a positive `absolute_tolerance` on that check.

@@ -44,13 +44,17 @@ class UnavailableValue(BaseModel):
     evidence: str = Field(min_length=1)
 
 
+ExceptionType = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
 class ExceptionSpec(BaseModel):
-    """An application exception type and optional message."""
+    """An application exception and its optional explicit cause chain."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    exception_type: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    exception_type: ExceptionType
     message: str | None = None
+    cause_types: list[ExceptionType] | None = None
 
 
 class RaisedValue(ExceptionSpec):
@@ -674,6 +678,8 @@ def _describe_outcome(outcome: JsonValue | ExceptionSpec) -> str:
         detail = f"raised {_preview(_canonical(outcome.exception_type))}"
         if outcome.message is not None:
             detail += f" with message {_preview(_canonical(outcome.message))}"
+        if outcome.cause_types is not None:
+            detail += f" with explicit cause types {_preview(_canonical(outcome.cause_types))}"
         return detail
     return f"returned {_preview(_canonical(outcome))}"
 
@@ -690,21 +696,27 @@ def _compare_outcomes(
     if isinstance(observed, ObservedValue) and not isinstance(expected, ExceptionSpec):
         return _compare(expected, observed.value, check, left_label, right_label)
     observed_outcome = observed if isinstance(observed, RaisedValue) else observed.value
-    matches = (
-        not (check.item_fields or check.candidate_subset)
-        and isinstance(expected, ExceptionSpec)
-        and isinstance(observed, RaisedValue)
-        and expected.exception_type == observed.exception_type
-        and (
-            expected.message == observed.message
-            or (expected.message is None and not exact_exception_message)
-        )
-    )
-    return (
-        "pass" if matches else "fail",
+    evidence = (
         f"{left_label} {_describe_outcome(expected)}. "
-        f"{right_label} {_describe_outcome(observed_outcome)}.",
+        f"{right_label} {_describe_outcome(observed_outcome)}."
     )
+    if (
+        check.item_fields
+        or check.candidate_subset
+        or not isinstance(expected, ExceptionSpec)
+        or not isinstance(observed, RaisedValue)
+        or expected.exception_type != observed.exception_type
+        or (
+            expected.message != observed.message
+            and (expected.message is not None or exact_exception_message)
+        )
+    ):
+        return "fail", evidence
+    if expected.cause_types is None:
+        return "pass", evidence
+    if observed.cause_types is None:
+        return "error", f"{evidence} {right_label} did not record explicit cause types."
+    return ("pass" if expected.cause_types == observed.cause_types else "fail"), evidence
 
 
 def _application_outcome(observed: ValueObservation) -> ApplicationOutcome | None:
@@ -1154,6 +1166,8 @@ def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity
     elif isinstance(check, _ExpectedExceptionCheck):
         exception = check.expected_exception
         key = ["json-exception-v1", seed, check.id, exception.exception_type, exception.message]
+        if exception.cause_types is not None:
+            key.append({"cause_types": exception.cause_types})
     else:
         key = ["json-path-equivalence-v1", seed, check.id]
     if check.absolute_tolerance is not None:
