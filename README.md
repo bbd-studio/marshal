@@ -153,6 +153,11 @@ Use `--scope file` to give each Git file diff its own review and `--max-calls` t
 number of model calls. The default reviews the whole patch together, so a lens can trace changes
 across files.
 
+Use `--scope hunk` for a Git diff that exceeds the input limit. Marshal batches complete hunks in
+order and keeps their original file headers and line coordinates. The input limit includes
+related source. Marshal validates the complete plan before starting any calls. A single hunk or
+file section that exceeds the limit is reported as an input error.
+
 Use `--trace-edge-cases` to request concrete base and head outcomes from the edge-case lens.
 This reuses its existing call. Each response reports whether the requested behavior comparisons
 were returned. The comparisons are model predictions and can guide executable checks.

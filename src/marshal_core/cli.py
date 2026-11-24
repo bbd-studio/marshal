@@ -991,7 +991,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="repeat to select perspectives; default runs all")
     api.add_argument("--max-input-chars", type=int, default=95_000)
     api.add_argument("--max-output-tokens", type=int, default=4700)
-    api.add_argument("--scope", choices=("patch", "file"), default="patch")
+    api.add_argument("--scope", choices=("patch", "file", "hunk"), default="patch")
     api.add_argument("--max-calls", type=int, default=12)
     api.add_argument("--disable-thinking", action="store_true",
                      help="send enable_thinking=false to providers that support it")

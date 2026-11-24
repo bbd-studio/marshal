@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 from pathlib import PurePosixPath
-import re
 from time import perf_counter
 from typing import Protocol
 
@@ -14,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from marshal_core.review import aggregate_review
 from marshal_core.review_checks import CheckEvidence, compare_checks
 from marshal_core.review_patch_locations import patch_location_status, patch_locations
+from marshal_core.review_patch_units import file_sections, hunk_units, review_input
 
 
 LENSES = {
@@ -238,16 +238,15 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     check_results = compare_checks(checks.checks) if checks is not None else None
     if scope == "patch":
         patches = [diff]
-    elif scope == "file" and diff.startswith("diff --git "):
-        patches = re.split(r"\n(?=diff --git )", diff)
-        # Keep the newline that separates adjacent Git file sections.
-        patches = [part + "\n" for part in patches[:-1]] + patches[-1:]
+    elif scope == "file":
+        patches = file_sections(diff)
+    elif scope == "hunk":
+        patches = hunk_units(diff, context, max_input_chars)
     else:
-        raise ValueError("file scope requires a Git diff beginning with a file header")
+        raise ValueError("unknown patch review scope")
     if len(lenses) * len(patches) > max_calls:
         raise ValueError("the planned review exceeds the configured call limit")
-    users = [json.dumps({"patch": patch, "related_source": context}, ensure_ascii=False)
-             for patch in patches]
+    users = [review_input(patch, context) for patch in patches]
     if any(len(user) > max_input_chars for user in users):
         raise ValueError("the review input exceeds the configured character limit")
     locations = [patch_locations(patch) for patch in patches]

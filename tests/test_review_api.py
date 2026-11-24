@@ -9,6 +9,7 @@ from marshal_core import cli
 from marshal_core.review_api import ChatCompletionsModel, review_patch
 from marshal_core.review_checks import CheckEvidence, compare_checks, junit_check_evidence
 from marshal_core.review_patch_locations import patch_locations
+from marshal_core.review_patch_units import hunk_units, review_input
 
 
 PATCH = "diff --git a/demo.py b/demo.py\n--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
@@ -295,3 +296,45 @@ def test_patch_locations_handles_quoted_paths_and_header_like_added_lines():
 def test_patch_locations_preserves_real_b_directory_in_git_no_prefix_patch():
     patch = "diff --git b/main.py b/main.py\n--- b/main.py\n+++ b/main.py\n@@ -1 +1 @@\n-a\n+b\n"
     assert patch_locations(patch) == {"b/main.py": {1: "changed_line"}}
+
+
+def test_hunk_scope_keeps_line_numbers_and_header_for_each_unit():
+    header = "diff --git a/demo.py b/demo.py\n--- a/demo.py\n+++ b/demo.py\n"
+    first = "@@ -2 +2 @@\n-old='1'\n+new='1'\n"
+    second = "@@ -90 +90 @@\n-old='2'\n+new='2'\n"
+    patch = header + first + second
+    context = 'Related "source"\n'
+    limit = max(len(review_input(header + hunk, context)) for hunk in (first, second))
+    assert hunk_units(patch, context, limit) == [header + first, header + second]
+    seen = []
+
+    def handle(request):
+        user = json.loads(json.loads(request.content)["messages"][1]["content"])
+        assert user["related_source"] == context
+        assert len(review_input(user["patch"], context)) <= limit
+        line = 2 if "@@ -2 " in user["patch"] else 90
+        seen.append(line)
+        return reply([FINDING | {"line": line}])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        with pytest.raises(ValueError, match="call limit"):
+            review_patch(patch, model, context=context, scope="hunk", max_input_chars=limit,
+                         lenses=("edge-cases",), max_calls=1)
+        assert seen == []
+        with pytest.raises(ValueError, match="single hunk"):
+            review_patch(patch, model, context=context, scope="hunk", max_input_chars=limit - 20,
+                         lenses=("edge-cases",), max_calls=2)
+        assert seen == []
+        result = review_patch(patch, model, context=context, scope="hunk", max_input_chars=limit,
+                              lenses=("edge-cases",), max_calls=2)
+    assert sorted(seen) == [2, 90]
+    assert [list(call["patch_location_checks"].values()) for call in result["calls"]] == [
+        ["changed_line"], ["changed_line"],
+    ]
+
+
+def test_hunk_plan_preserves_a_mode_only_section():
+    mode_change = "diff --git a/tool b/tool\nold mode 100644\nnew mode 100755\n"
+    limit = len(review_input(PATCH, ""))
+    assert hunk_units(PATCH + mode_change, "", limit) == [PATCH, mode_change]
