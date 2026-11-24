@@ -1384,3 +1384,58 @@ def test_independent_scoped_tolerance_runs_bind_policy_and_require_reference_num
         merge_value_runs("patch", base, run("head", {"/missing": 1e-6}))
     with pytest.raises(ValueError, match="non-root JSON pointers"):
         run("head", {"": 1e-6})
+
+
+def test_relative_tolerance_uses_reference_magnitude_with_an_absolute_floor():
+    target = {"large": -100.0, "small": 1e-6, "zero": 0.0, "count": 2}
+
+    def check(name, **updates):
+        return ValueCheck(
+            id=name,
+            title=name,
+            expected=target,
+            absolute_tolerances_at={"/zero": 1e-9},
+            relative_tolerances_at={"/large": 0.1, "/small": 0.1, "/zero": 0.1},
+            base=ObservedValue(value=target),
+            head=ObservedValue(value={**target, **updates}),
+        )
+
+    report = compare_checks(
+        evidence(
+            [
+                check("inside", large=-110.0, small=1.05e-6, zero=1e-9),
+                check("reference-bound", large=-110.5),
+                check("tiny-scale", small=1.2e-6),
+                check("floor", zero=1.2e-9),
+                check("strict", count=3),
+            ]
+        ).checks
+    )
+    assert report["regressions"] == ["reference-bound", "tiny-scale", "floor", "strict"]
+    assert "Relative tolerance 0.1" in report["comparisons"][1]["head"]["evidence"]
+    assert "Declared field tolerances satisfied" in report["comparisons"][0]["head"]["evidence"]
+
+
+def test_relative_tolerance_zero_reference_and_policy_drift_in_independent_runs():
+    def run(rev, threshold, candidate):
+        return ValueRun(
+            revision=rev,
+            checks=[
+                ValueRunCheck(
+                    id="r",
+                    title="r",
+                    definition_sha256="b" * 64,
+                    expected={"metric": 0.0},
+                    observation=ObservedValue(value={"metric": candidate}),
+                    relative_tolerances_at={"/metric": threshold},
+                )
+            ],
+        )
+
+    base = run("base", 1e-6, 0.0)
+    assert compare_checks(merge_value_runs("patch", base, run("head", 1e-6, 1e-20)).checks)[
+        "regressions"
+    ] == ["r"]
+    assert compare_checks(merge_value_runs("patch", base, run("head", 1e-4, 0.0)).checks)[
+        "incomparable"
+    ] == ["r"]

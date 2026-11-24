@@ -339,6 +339,11 @@ fields compare exactly, and a number must retain its JSON type even at a toleran
 rules work with expected values and reference/candidate paths. Use ordered arrays when
 configuring tolerances for individual array positions.
 
+Use `"relative_tolerances_at":{"/metrics/latency":0.000001}` when the allowed error should
+scale with the reference magnitude. At a path with both rules, the bound is the larger of
+the absolute tolerance and the relative tolerance multiplied by the absolute reference value.
+A zero reference uses the absolute tolerance if one is declared.
+
 ```bash
 python -m marshal_core.cli checks-values change.diff observations.json \
   --base-revision "$BASE_SHA" --head-revision "$HEAD_SHA" \
