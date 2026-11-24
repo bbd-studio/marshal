@@ -659,6 +659,14 @@ values for each direction of change. Pass the resulting JSON to `plan-test-input
 These are test inputs. Run the actual callable to establish reachability and behavior. Python
 callers can use `python_guard_inputs` from `marshal_core.review_python_guards`.
 
+Use `--guard-path-inputs base.py` with the same domain to account for enclosing
+`if` and `else` conditions. This can also find a guard whose body and own test
+stay the same but whose enclosing conditions change. Bind each condition to
+declared data. A bound zero-argument call represents a recorded value. The
+planner evaluates no application code. Run the actual callable to check earlier
+returns and other runtime dependencies. Python callers can use
+`python_guard_path_inputs`.
+
 Use `--assignment-inputs base.py` with the same domain to compare assigned values. This matches
 unique named assignments directly in the selected function body. It handles nested conditional
 expressions and preserves the operand values returned by `and` and `or`. Bind any external

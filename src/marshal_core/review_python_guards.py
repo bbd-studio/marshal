@@ -15,8 +15,13 @@ from marshal_core.review_python_boundaries import (
 )
 from marshal_core.review_test_inputs import _index_domain, _validate_bounds, _value_key
 
-_EQUALITY = {ast.Eq: operator.eq, ast.NotEq: operator.ne}
+_COMPARISONS = {
+    ast.Eq: operator.eq, ast.NotEq: operator.ne,
+    ast.In: lambda member, collection: member in collection,
+    ast.NotIn: lambda member, collection: member not in collection,
+}
 _IDENTITY = {ast.Is: operator.is_, ast.IsNot: operator.is_not}
+_TYPES = {"str": str, "bool": bool, "int": int, "float": float, "dict": dict, "list": list}
 
 
 def _guard_bodies(source, function):
@@ -24,6 +29,24 @@ def _guard_bodies(source, function):
     for node in _nodes(_find_function(_parse(source), function).body):
         if isinstance(node, ast.If):
             guards[tuple(ast.dump(statement) for statement in node.body)].append(node.test)
+    return guards
+
+
+def _guard_paths(source, function):
+    guards = defaultdict(list)
+
+    def visit(body, enclosing):
+        for node in body:
+            if not isinstance(node, ast.If):
+                continue
+            identity = tuple(ast.dump(statement) for statement in node.body)
+            taken = (*enclosing, node.test)
+            effective = ast.BoolOp(op=ast.And(), values=list(taken)) if enclosing else node.test
+            guards[identity].append(effective)
+            visit(node.body, taken)
+            visit(node.orelse, (*enclosing, ast.UnaryOp(op=ast.Not(), operand=node.test)))
+
+    visit(_find_function(_parse(source), function).body, ())
     return guards
 
 
@@ -56,6 +79,11 @@ def _operand(node, expressions):
         return set(), lambda _: node.value
     if (number := _number(node)) is not None:
         return set(), lambda _: number
+    if isinstance(node, (ast.List, ast.Tuple)) and all(
+        _literal(value) or _number(value) is not None for value in node.elts
+    ):
+        values = ast.literal_eval(node)
+        return set(), lambda _: values
     return None
 
 
@@ -68,6 +96,36 @@ def _short_circuit(row, operands, stop_on_truthy):
 
 
 def _expression(node, expressions):
+    if isinstance(node, ast.JoinedStr):
+        terms = []
+        for part in node.values:
+            if isinstance(part, ast.FormattedValue):
+                if part.format_spec is not None or part.conversion != -1:
+                    return None
+                part = part.value
+            term = _operand(part, expressions)
+            if term is None:
+                return None
+            terms.append(term)
+        return (
+            set().union(*(term[0] for term in terms)),
+            lambda row: "".join(str(term[1](row)) for term in terms),
+        )
+    if isinstance(node, ast.Call) and not node.keywords:
+        if (isinstance(node.func, ast.Name) and node.func.id == "isinstance"
+                and len(node.args) == 2 and isinstance(node.args[1], ast.Name)
+                and node.args[1].id in _TYPES):
+            value = _operand(node.args[0], expressions)
+            expected = _TYPES[node.args[1].id]
+            if value is not None:
+                return value[0], lambda row: isinstance(value[1](row), expected)
+        if (isinstance(node.func, ast.Attribute) and node.func.attr in {"endswith", "startswith"}
+                and len(node.args) == 1):
+            value = _operand(node.func.value, expressions)
+            part = _expression(node.args[0], expressions)
+            if value is not None and part is not None:
+                method = getattr(str, node.func.attr)
+                return value[0] | part[0], lambda row: method(value[1](row), part[1](row))
     if isinstance(node, ast.IfExp):
         condition = _expression(node.test, expressions)
         body = _expression(node.body, expressions)
@@ -94,7 +152,7 @@ def _expression(node, expressions):
     if isinstance(node, ast.Compare) and len(node.ops) == 1:
         left, right = node.left, node.comparators[0]
         operation = type(node.ops[0])
-        compare = _EQUALITY.get(operation)
+        compare = _COMPARISONS.get(operation)
         if compare is None and any(
             _literal(item) and type(item.value) is not str for item in (left, right)
         ):
@@ -121,7 +179,7 @@ def _changed_inputs(
     values, _ = _index_domain(domain)
     if prod(map(len, values.values())) > max_combinations:
         raise ValueError(f"test input domain exceeds max_combinations ({max_combinations})")
-    expressions, _, _ = _field_bindings(fields)
+    expressions, _, _ = _field_bindings(fields, allow_zero_arg_calls=collect is _guard_paths)
     if unknown := fields.keys() - domain.keys():
         raise ValueError(f"input bindings reference unknown fields {sorted(unknown)!r}")
 
@@ -145,7 +203,10 @@ def _changed_inputs(
         closest = {}
         for indices in product(*(range(len(values[field])) for field in selected)):
             row = {field: values[field][index] for field, index in zip(selected, indices)}
-            left, right = a[1](row), b[1](row)
+            try:
+                left, right = a[1](row), b[1](row)
+            except (TypeError, ValueError, AttributeError):
+                continue
             if guard:
                 outcome = bool(left), bool(right)
                 if outcome[0] == outcome[1]:
@@ -181,6 +242,22 @@ def python_guard_inputs(
         collect=_guard_bodies,
         guard=True,
         max_combinations=max_combinations,
+    )
+
+
+def python_guard_path_inputs(
+    base_source: str,
+    head_source: str,
+    function: str,
+    fields: dict[str, str],
+    domain: dict[str, list[object]],
+    *,
+    max_combinations: int = 4096,
+) -> list[dict[str, object]]:
+    """Select inputs for changes under nested, bound if/else conditions."""
+    return _changed_inputs(
+        base_source, head_source, function, fields, domain,
+        collect=_guard_paths, guard=True, max_combinations=max_combinations,
     )
 
 

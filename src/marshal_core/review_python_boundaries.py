@@ -81,7 +81,7 @@ def _truthiness_sites(node):
             yield from _truthiness_terms(operand)
 
 
-def _field_root(target):
+def _field_root(target, *, allow_zero_arg_calls=False):
     if (
         isinstance(target, ast.Call)
         and isinstance(target.func, ast.Name)
@@ -90,7 +90,8 @@ def _field_root(target):
         and not target.keywords
         and isinstance(target.args[1], ast.Constant)
         and isinstance(target.args[1].value, str)
-        and (len(target.args) == 2 or isinstance(target.args[2], ast.Constant))
+        and (len(target.args) == 2 or isinstance(target.args[2], ast.Constant)
+             or (isinstance(target.args[2], ast.Dict) and not target.args[2].keys))
     ):
         target = target.args[0]
     if (
@@ -109,10 +110,15 @@ def _field_root(target):
         ):
             return None
         target = target.value
+    if (
+        allow_zero_arg_calls and isinstance(target, ast.Call)
+        and isinstance(target.func, ast.Name) and not target.args and not target.keywords
+    ):
+        return target.func
     return target if isinstance(target, ast.Name) else None
 
 
-def _field_bindings(fields):
+def _field_bindings(fields, *, allow_zero_arg_calls=False):
     if not isinstance(fields, dict) or not fields:
         raise ValueError("fields must be a non-empty map of input names to Python expressions")
     expressions, lengths, roots = {}, {}, {}
@@ -130,7 +136,7 @@ def _field_bindings(fields):
         )
         if length_binding:
             target = node.args[0]
-        if (root := _field_root(target)) is None:
+        if (root := _field_root(target, allow_zero_arg_calls=allow_zero_arg_calls)) is None:
             raise ValueError(
                 "field expressions must be names, attributes, literal-key lookups or subscripts, "
                 "or len() of those"

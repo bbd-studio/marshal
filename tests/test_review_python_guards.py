@@ -47,6 +47,58 @@ class Router:
     assert json.loads(capsys.readouterr().out) == expected
 
 
+def test_guard_path_inputs_include_enclosing_then_and_else_conditions(tmp_path, capsys):
+    from marshal_core.review_python_guards import python_guard_path_inputs
+
+    base = '''
+def select(name, suffix, mode):
+    if mode:
+        if suffix not in name:
+            return "first"
+    else:
+        if suffix not in name:
+            return "second"
+'''
+    head = base.replace("suffix not in name", 'not name.endswith(f".{suffix}")')
+    fields = {"name": "name", "suffix": "suffix", "mode": "mode"}
+    domain = {"mode": [False, True], "name": ["file.parquet", "parquet-source"], "suffix": ["parquet"]}
+    expected = [
+        {"mode": True, "name": "parquet-source", "suffix": "parquet"},
+        {"mode": False, "name": "parquet-source", "suffix": "parquet"},
+    ]
+    assert python_guard_path_inputs(base, head, "select", fields, domain) == expected
+    assert python_guard_inputs(base, head, "select", fields, domain) == [
+        {"name": "parquet-source", "suffix": "parquet"},
+    ]
+    a, b, aliases, values = (tmp_path / name for name in ("base.py", "head.py", "fields.json", "domain.json"))
+    for path, data in ((a, base), (b, head), (aliases, json.dumps(fields)), (values, json.dumps(domain))):
+        path.write_text(data)
+    argv = ["python-boundaries", str(b), "select", str(aliases),
+            "--guard-path-inputs", str(a), "--input-domain", str(values)]
+    assert main(argv) == 0
+    assert json.loads(capsys.readouterr().out) == expected
+
+
+def test_guard_path_inputs_only_uses_declared_call_results_for_enclosing_conditions():
+    from marshal_core.review_python_guards import python_guard_path_inputs
+
+    base = '''
+def rewrite(self, key):
+    if key in ("old", "alternate"):
+        if not tracing():
+            notify()
+        return "new"
+    return key
+'''
+    head = base.replace('("old", "alternate")', '("old", "alternate") and key not in getattr(self, "fields", {})')
+    fields = {"key": "key", "schema": 'getattr(self, "fields", {})', "tracing": "tracing()"}
+    domain = {"key": ["new", "old"], "schema": [{}, {"old": True}], "tracing": [True, False]}
+    assert python_guard_path_inputs(base, head, "rewrite", fields, domain) == [
+        {"key": "old", "schema": {"old": True}},
+        {"key": "old", "schema": {"old": True}, "tracing": False},
+    ]
+
+
 def test_guard_inputs_cover_both_directions_and_guard_against_ambiguous_bodies():
     base = 'def choose(mode, tag):\n    if tag is not None and mode == "legacy": return 1\n'
     head = 'def choose(mode, tag):\n    if tag is not None and mode == "new": return 1\n'
