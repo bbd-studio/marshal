@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 from io import StringIO
 
 import httpx
@@ -6,6 +7,7 @@ import pytest
 
 from marshal_core import cli
 from marshal_core.review_api import ChatCompletionsModel, review_patch
+from marshal_core.review_checks import CheckEvidence
 
 
 PATCH = "diff --git a/demo.py b/demo.py\n--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
@@ -133,3 +135,40 @@ def test_review_api_cli_reads_stdin_and_returns_partial_result(monkeypatch, caps
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "degraded"
     assert report["calls"][0]["error"] == "provider HTTP 429"
+
+
+def test_executed_checks_preserve_regressions_when_the_provider_fails(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("MARSHAL_API_KEY", "test-key")
+    monkeypatch.setenv("MARSHAL_MODEL", "mock")
+    monkeypatch.setenv("MARSHAL_API_BASE_URL", "https://review.example/v1")
+    monkeypatch.setattr(httpx, "post", lambda url, **_: httpx.Response(
+        503, request=httpx.Request("POST", url),
+    ))
+    monkeypatch.setattr("sys.stdin", StringIO(PATCH))
+    old = {"revision": "base", "definition_sha256": "a" * 64, "status": "pass", "evidence": "fixture passed"}
+    new = {**old, "revision": "head", "status": "fail", "evidence": "expected 1, got 2"}
+    checks = {
+        "patch_sha256": sha256(PATCH.encode()).hexdigest(),
+        "checks": [
+            {"id": "test-value", "title": "Value mismatch", "base": old, "head": new},
+            {"id": "changed-input", "title": "Different configuration", "base": old,
+             "head": {**new, "definition_sha256": "b" * 64}},
+            {"id": "skipped-head", "title": "Skipped check", "base": old,
+             "head": {**new, "status": "skipped"}},
+        ],
+    }
+    path = tmp_path / "checks.json"
+    path.write_text(json.dumps(checks))
+    assert cli.main(["review-api", "-", "--lens", "correctness", "--checks", str(path)]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "degraded"
+    assert report["findings"] == []
+    assert report["checks"]["regressions"] == ["test-value"]
+    assert report["checks"]["incomparable"] == ["changed-input", "skipped-head"]
+
+
+def test_reject_check_evidence_bound_to_a_different_patch():
+    evidence = CheckEvidence(patch_sha256="a" * 64, checks=[])
+    model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key")
+    with pytest.raises(ValueError, match="different patch"):
+        review_patch(PATCH, model, checks=evidence)

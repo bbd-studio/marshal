@@ -153,6 +153,13 @@ Use `--scope file` to give each Git file diff its own review and `--max-calls` t
 number of model calls. The default reviews the whole patch together, so a lens can trace changes
 across files.
 
+Use `--checks evidence.json` to include results from tests already run on base and head. The JSON
+contains the diff's `patch_sha256` and a `checks` array. Each comparison has an `id`, a `title`,
+and `base` and `head` observations. Each observation has a `revision`, a `definition_sha256`
+covering the test, inputs and configuration, a `status` of `pass`, `fail`, `skipped` or `error`,
+and an `evidence` reference or summary. A comparable pass on base and failure on head is
+reported under `checks.regressions`. The check records stay in the local report.
+
 The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
 the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates
 for triage. A quorum indicates agreement between perspectives. Use behavioral evidence or team

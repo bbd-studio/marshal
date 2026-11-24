@@ -12,6 +12,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from marshal_core.review import aggregate_review
+from marshal_core.review_checks import CheckEvidence, compare_checks
 
 
 LENSES = {
@@ -169,7 +170,8 @@ def _run_lens(model: ReviewModel, lens: str, user: str, max_tokens: int) -> dict
 
 def review_patch(diff: str, model: ReviewModel, *, context: str = "",
                  lenses: tuple[str, ...] = tuple(LENSES), max_input_chars: int = 95_000,
-                 max_output_tokens: int = 4_700, scope: str = "patch", max_calls: int = 12) -> dict:
+                 max_output_tokens: int = 4_700, scope: str = "patch", max_calls: int = 12,
+                 checks: CheckEvidence | None = None) -> dict:
     """Run independent perspectives on a caller-supplied patch and optional source excerpts."""
     if not lenses or len(set(lenses)) != len(lenses) or any(lens not in LENSES for lens in lenses):
         raise ValueError("provide distinct supported review lenses")
@@ -177,6 +179,10 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         raise ValueError("review limits must be positive")
     if not diff.strip():
         raise ValueError("the patch is empty")
+    patch_sha256 = sha256(diff.encode()).hexdigest()
+    if checks is not None and checks.patch_sha256 != patch_sha256:
+        raise ValueError("the check evidence refers to a different patch")
+    check_results = compare_checks(checks.checks) if checks is not None else None
     if scope == "patch":
         patches = [diff]
     elif scope == "file" and diff.startswith("diff --git "):
@@ -203,9 +209,10 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     return {
         "status": "complete" if all(call["status"] == "complete" for call in calls) else "degraded",
         "model": model.name, "prompt_version": PROMPT_VERSION,
-        "patch_sha256": sha256(diff.encode()).hexdigest(),
+        "patch_sha256": patch_sha256,
         "context_sha256": sha256(context.encode()).hexdigest(),
         "scope": scope, "units": [sha256(patch.encode()).hexdigest() for patch in patches],
         "lenses": list(lenses), "calls": calls, "findings": findings,
         "aggregation": aggregate_review(findings),
+        **({"checks": check_results} if check_results is not None else {}),
     }
