@@ -5,6 +5,8 @@ from collections.abc import Sequence
 from fractions import Fraction
 from hashlib import sha256
 import json
+from math import isfinite
+import operator
 import re
 from typing import Annotated, Literal
 
@@ -72,11 +74,14 @@ def _encode_pointer(path: tuple[str, ...]) -> str:
     return "".join("/" + part.replace("~", "~0").replace("/", "~1") for part in path)
 
 
-class _ValueCheckIdentity(BaseModel):
+class _CheckIdentity(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class _ValueCheckIdentity(_CheckIdentity):
     absolute_tolerance: AbsoluteTolerance = None
     unordered: bool = False
     unordered_paths: list[str] = Field(default_factory=list)
@@ -165,6 +170,41 @@ class ExceptionCheck(_ExpectedExceptionCheck):
     head: ValueObservation
 
 
+class NumericRelation(BaseModel):
+    """Compare two finite numbers selected by JSON pointers."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    left: str
+    operator: Literal["<", "<=", "==", "!=", ">=", ">"]
+    right: str
+
+    @field_validator("left", "right")
+    @classmethod
+    def validate_pointer(cls, pointer: str) -> str:
+        if not _is_pointer(pointer, root_allowed=True):
+            raise ValueError("numeric relation operands must be JSON pointers")
+        return pointer
+
+
+class _NumericRelationIdentity(_CheckIdentity):
+    relation: NumericRelation
+
+
+class NumericRelationCheck(_NumericRelationIdentity):
+    """One numerical relation evaluated within the output of each revision."""
+
+    base: ValueObservation
+    head: ValueObservation
+
+
+class NumericRelationRunCheck(_NumericRelationIdentity):
+    """A numerical relation check executed on one revision."""
+
+    definition_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    observation: ValueObservation
+
+
 class PathObservations(BaseModel):
     """Two paths that should agree within a single revision."""
 
@@ -207,7 +247,7 @@ class ValueRun(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     revision: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-    checks: list[ValueRunCheck | ExceptionRunCheck | EquivalenceRunCheck]
+    checks: list[ValueRunCheck | ExceptionRunCheck | EquivalenceRunCheck | NumericRelationRunCheck]
 
 
 def _canonical(value: JsonValue) -> str:
@@ -516,7 +556,79 @@ def _observe_paths(
     )
 
 
-def _definition(seed: str, check: _ValueCheckIdentity) -> str:
+_COMPARISONS = {
+    "<": operator.lt,
+    "<=": operator.le,
+    "==": operator.eq,
+    "!=": operator.ne,
+    ">=": operator.ge,
+    ">": operator.gt,
+}
+
+
+def _follow_pointer(value, pointer):
+    for part in _decode_pointer(pointer):
+        if isinstance(value, dict):
+            value = value.get(part, _MISSING)
+            continue
+        if (
+            not isinstance(value, list)
+            or not part.isascii()
+            or not part.isdecimal()
+            or (part.startswith("0") and part != "0")
+            or len(part) > len(str(len(value)))
+        ):
+            return _MISSING
+        index = int(part)
+        if index >= len(value):
+            return _MISSING
+        value = value[index]
+    return value
+
+
+def _is_finite_number(value):
+    return type(value) is int or (type(value) is float and isfinite(value))
+
+
+def _relation_value(value):
+    if value is _MISSING:
+        return "<missing>"
+    if value is None or isinstance(value, (bool, str)) or _is_finite_number(value):
+        return _preview(_canonical(value))
+    return f"<{type(value).__name__} value>"
+
+
+def _observe_relation(
+    observed: ValueObservation, revision: str, definition: str, relation: NumericRelation
+) -> CheckObservation:
+    if isinstance(observed, UnavailableValue):
+        status, evidence = observed.status, observed.evidence
+    elif isinstance(observed, RaisedValue):
+        status = "fail"
+        evidence = f"Expected a result with numeric fields. Observed {_describe_outcome(observed)}."
+    else:
+        left = _follow_pointer(observed.value, relation.left)
+        right = _follow_pointer(observed.value, relation.right)
+        evidence = (
+            f"Numeric relation {_preview(json.dumps(relation.left))} "
+            f"{relation.operator} {_preview(json.dumps(relation.right))}. "
+            f"Observed left {_relation_value(left)} and right {_relation_value(right)}."
+        )
+        if _is_finite_number(left) and _is_finite_number(right):
+            matches = _COMPARISONS[relation.operator](Fraction(str(left)), Fraction(str(right)))
+            status = "pass" if matches else "fail"
+        else:
+            status = "fail"
+            evidence += " Both operands must resolve to finite numbers."
+    return CheckObservation(
+        revision=revision, definition_sha256=definition, status=status, evidence=evidence
+    )
+
+
+def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity) -> str:
+    if isinstance(check, _NumericRelationIdentity):
+        identity = ["json-numeric-relation-v1", seed, check.id, check.relation.model_dump()]
+        return sha256(_canonical(identity).encode()).hexdigest()
     if isinstance(check, (ValueCheck, ValueRunCheck)):
         value = check.expected
         if check.unordered and isinstance(value, list):
@@ -549,13 +661,13 @@ def _definition(seed: str, check: _ValueCheckIdentity) -> str:
 
 def value_check_evidence(
     diff: str,
-    checks: Sequence[ValueCheck | ExceptionCheck | EquivalenceCheck],
+    checks: Sequence[ValueCheck | ExceptionCheck | EquivalenceCheck | NumericRelationCheck],
     *,
     base_revision: str,
     head_revision: str,
     definition_sha256: str,
 ) -> CheckEvidence:
-    """Compare against an expected value or compare two paths within each revision."""
+    """Evaluate expected values, path agreement, or numeric relations on two revisions."""
     if len(definition_sha256) != 64 or any(c not in "0123456789abcdef" for c in definition_sha256):
         raise ValueError("definition_sha256 must contain 64 lowercase hexadecimal digits")
     if len({check.id for check in checks}) != len(checks):
@@ -564,7 +676,10 @@ def value_check_evidence(
     comparisons = []
     for check in checks:
         definition = _definition(definition_sha256, check)
-        if isinstance(check, EquivalenceCheck):
+        if isinstance(check, NumericRelationCheck):
+            base = _observe_relation(check.base, base_revision, definition, check.relation)
+            head = _observe_relation(check.head, head_revision, definition, check.relation)
+        elif isinstance(check, EquivalenceCheck):
             base = _observe_paths(check.base, base_revision, definition, check)
             head = _observe_paths(check.head, head_revision, definition, check)
         else:
@@ -590,7 +705,11 @@ def _run_observations(report: ValueRun) -> dict[str, tuple[str, CheckObservation
         if check.id in entries:
             raise ValueError(f"duplicate check ID {check.id!r} in revision {report.revision!r}")
         definition = _definition(check.definition_sha256, check)
-        if isinstance(check, EquivalenceRunCheck):
+        if isinstance(check, NumericRelationRunCheck):
+            observation = _observe_relation(
+                check.observation, report.revision, definition, check.relation
+            )
+        elif isinstance(check, EquivalenceRunCheck):
             observation = _observe_paths(check.paths, report.revision, definition, check)
         else:
             expected = (

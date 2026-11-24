@@ -818,3 +818,94 @@ def test_independent_null_expectations_bind_the_same_definition():
                 "unordered_paths": ["/output"],
             }
         )
+
+
+def test_numeric_relations_verify_fields_in_one_output(tmp_path, capsys):
+    patch = tmp_path / "patch.diff"
+    patch.write_text("patch")
+    path = tmp_path / "checks.json"
+    relation = {"left": "/pools/0/free~1slots", "operator": "<=", "right": "/pools/0/capacity"}
+
+    def check(name, candidate):
+        return {
+            "id": name,
+            "title": name,
+            "relation": relation,
+            "base": {
+                "status": "observed",
+                "value": {"pools": [{"free/slots": 2, "capacity": 3.0}]},
+            },
+            "head": candidate,
+        }
+
+    rows = [
+        check(
+            "valid",
+            {"status": "observed", "value": {"pools": [{"free/slots": 88, "capacity": 88.0}]}},
+        ),
+        check(
+            "wrong", {"status": "observed", "value": {"pools": [{"free/slots": 5, "capacity": 4}]}}
+        ),
+        check("missing", {"status": "observed", "value": {"pools": [{"capacity": 5}]}}),
+        check(
+            "boolean",
+            {"status": "observed", "value": {"pools": [{"free/slots": False, "capacity": 4}]}},
+        ),
+        check("unavailable", {"status": "error", "evidence": "Runner unavailable."}),
+        check("raised", {"status": "raised", "exception_type": "RuntimeError"}),
+    ]
+    path.write_text(json.dumps(rows))
+    assert (
+        main(
+            [
+                "checks-values",
+                str(patch),
+                str(path),
+                "--base-revision",
+                "base",
+                "--head-revision",
+                "head",
+                "--definition-sha256",
+                "a" * 64,
+            ]
+        )
+        == 0
+    )
+    result = CheckEvidence.model_validate_json(capsys.readouterr().out)
+    report = compare_checks(result.checks)
+    assert report["regressions"] == ["wrong", "missing", "boolean", "raised"]
+    assert report["incomparable"] == ["unavailable"]
+    assert "Observed left <missing> and right 5." in result.checks[2].head.evidence
+
+
+def test_numeric_relations_bind_policy_in_independent_reports():
+    from marshal_core.review_values import NumericRelation, NumericRelationRunCheck
+
+    def run(revision, op, values):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                NumericRelationRunCheck(
+                    id="rel",
+                    title="rel",
+                    definition_sha256="a" * 64,
+                    relation=NumericRelation(left="/lowest", operator=op, right="/highest"),
+                    observation=ObservedValue(value=values),
+                ),
+            ],
+        )
+
+    base = run("base", "<", {"lowest": 2**53, "highest": 2**53 + 1})
+    head = run("head", "<", {"lowest": 2**53, "highest": float(2**53)})
+    encoded = ValueRun.model_validate_json(head.model_dump_json())
+    merged = merge_value_runs("patch", base, encoded)
+    assert compare_checks(merged.checks)["regressions"] == ["rel"]
+    drift = run("head", "<=", {"lowest": 1, "highest": 1})
+    assert compare_checks(merge_value_runs("patch", base, drift).checks)["incomparable"] == ["rel"]
+
+    nan = run("head", "<", {"lowest": float("nan"), "highest": 1})
+    merged_nan = merge_value_runs("patch", base, nan)
+    assert "Both operands must resolve to finite numbers" in merged_nan.checks[0].head.evidence
+    for bad in ("x", "/x~z"):
+        with pytest.raises(ValueError, match="must be JSON pointers"):
+            NumericRelation(left=bad, operator="<=", right="/highest")

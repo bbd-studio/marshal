@@ -247,6 +247,13 @@ or explicitly null. The reference parent must be an object. Values other than nu
 normally, and absence is compared strictly at every unlisted field. This option also works for
 path equivalence and independent reports. It cannot overlap an unordered array rule.
 
+When correctness depends on two fields in the same output, provide a `relation` in place of
+`expected`. For example, `"relation":{"left":"/free_slots","operator":"<=","right":"/total_slots"}`
+checks pool accounting even when allocation sizes differ across executions. Both JSON pointers
+must resolve to finite numbers. Missing fields, booleans, strings and raised exceptions fail the
+contract. Setup failures remain unavailable. The rule works in independent value reports and
+supports `<`, `<=`, `==`, `!=`, `>=` and `>`. Python callers can use `NumericRelationCheck`.
+
 When the tested operation raises, record
 `{"status":"raised","exception_type":"ValueError","message":"optional text"}`.
 For a check that expects an exception, provide `expected_exception` in place of `expected`.

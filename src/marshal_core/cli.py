@@ -403,10 +403,12 @@ def cmd_plan_test_pairs(a) -> int:
 
 def cmd_checks_values(a) -> int:
     from pydantic import TypeAdapter
-    from marshal_core.review_values import EquivalenceCheck, ExceptionCheck, ValueCheck, value_check_evidence
+    from marshal_core.review_values import (
+        EquivalenceCheck, ExceptionCheck, NumericRelationCheck, ValueCheck, value_check_evidence,
+    )
 
     diff = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
-    checks = TypeAdapter(list[ValueCheck | ExceptionCheck | EquivalenceCheck]).validate_json(
+    checks = TypeAdapter(list[ValueCheck | ExceptionCheck | EquivalenceCheck | NumericRelationCheck]).validate_json(
         Path(a.observations).read_bytes(),
     )
     evidence = value_check_evidence(
