@@ -403,6 +403,15 @@ For fractional cutoffs it can add the integers immediately below and above. Gene
 remain within the declared range and count toward the same combination and execution limits.
 Exclusions apply to generated values as well. Use `integer_boundary_ranges=` in Python.
 
+Use `python-boundaries source.py PackageClass.method fields.json` to generate threshold hints from
+a supplied Python function or method. The fields file maps plan field names to names, attribute
+paths, or lengths, such as `{"count":"n","batch_size":"len(items)"}`. This command parses source
+without executing it. It recognizes literal comparisons, truthiness guards, length-related
+presence checks and constant indexing. Runtime thresholds and alias relationships require caller
+input. Pass its JSON output to `--numeric-boundaries`; the planner still needs the test domain
+and any permitted integer ranges. Python callers can use
+`marshal_core.review_python_boundaries.python_numeric_boundaries`.
+
 Use `plan-test-pairs` when two inputs should differ only in one field. The variants file is a JSON
 object such as `{"field":"encoding","reference":"plain","candidate":"alias"}`. Both values must
 be in the field's domain. Each pair uses the same values for every other field, and the planner

@@ -341,6 +341,14 @@ def cmd_checks_repeat(a) -> int:
     ).model_dump())
 
 
+def cmd_python_boundaries(a) -> int:
+    from marshal_core.review_python_boundaries import python_numeric_boundaries
+
+    source = sys.stdin.read() if a.source == "-" else Path(a.source).read_text(encoding="utf-8")
+    fields = json.loads(Path(a.fields).read_text(encoding="utf-8"))
+    return _emit(python_numeric_boundaries(source, a.function, fields))
+
+
 def cmd_plan_test_inputs(a) -> int:
     from marshal_core.review_test_inputs import plan_test_inputs
 
@@ -1145,6 +1153,12 @@ def build_parser() -> argparse.ArgumentParser:
     condition_args.add_argument("--conditions", help="JSON array of predeclared labels in report order")
     condition_args.add_argument("--recorded-conditions", help="JSON per-check base/head condition observations")
     repeats.set_defaults(func=cmd_checks_repeat)
+
+    python_boundaries = sub.add_parser("python-boundaries", help="find numeric cutoff hints in Python source")
+    python_boundaries.add_argument("source", help="Python source path or - for stdin")
+    python_boundaries.add_argument("function", help="function name or qualified method name")
+    python_boundaries.add_argument("fields", help="JSON map of test input names to Python expressions")
+    python_boundaries.set_defaults(func=cmd_python_boundaries)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")
     inputs.add_argument("domain", help="JSON field-to-values map path or - for stdin")
