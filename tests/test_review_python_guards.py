@@ -201,6 +201,43 @@ def test_assignment_inputs_support_conditional_extrema_and_ignore_shadowed_calls
                                     "limit", fields, domain) == []
 
 
+def test_call_argument_inputs_match_positional_and_reordered_keyword_arguments(tmp_path, capsys):
+    from marshal_core.review_python_guards import python_call_argument_inputs
+
+    base = """
+def forward(size, capacity, active):
+    emit("fixed", size)
+    write(mode="replay", flag=active)
+"""
+    head = """
+def forward(size, capacity, active):
+    emit("fixed", max(size, capacity))
+    write(flag=False, mode="replay")
+"""
+    domain = {"size": [2, 6], "capacity": [1, 4], "active": [False, True]}
+    fields = {name: name for name in domain}
+    expected = [{"size": 2, "capacity": 4}, {"active": True}]
+    assert python_call_argument_inputs(base, head, "forward", fields, domain) == expected
+    before, after, bindings, values = [tmp_path / name for name in (
+        "base.py", "head.py", "fields.json", "domain.json",
+    )]
+    for path, data in ((before, base), (after, head), (bindings, json.dumps(fields)), (values, json.dumps(domain))):
+        path.write_text(data)
+    assert main(["python-boundaries", str(after), "forward", str(bindings),
+                 "--call-argument-inputs", str(before), "--input-domain", str(values)]) == 0
+    assert json.loads(capsys.readouterr().out) == expected
+
+
+def test_call_argument_inputs_skip_ambiguous_calls_and_expanded_arguments():
+    from marshal_core.review_python_guards import python_call_argument_inputs
+
+    before = 'def send(n, extra):\n    call("same", n)\n    call("same", n)\n    send(n, **extra)\n'
+    after = before.replace('call("same", n)', 'call("same", n + 1)', 1).replace(
+        "send(n, **extra)", "send(n + 2, **extra)",
+    )
+    assert python_call_argument_inputs(before, after, "send", {"n": "n"}, {"n": [1, 2]}) == []
+
+
 def test_guard_inputs_cover_both_directions_and_guard_against_ambiguous_bodies():
     base = 'def choose(mode, tag):\n    if tag is not None and mode == "legacy": return 1\n'
     head = 'def choose(mode, tag):\n    if tag is not None and mode == "new": return 1\n'

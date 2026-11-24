@@ -121,6 +121,28 @@ def _assignment_values(source, function):
     return assignments
 
 
+def _call_argument_values(source, function):
+    arguments = defaultdict(list)
+    body = _find_function(_parse(source), function).body
+    for node in _nodes(body):
+        if not isinstance(node, ast.Call):
+            continue
+        if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+            item.arg is None for item in node.keywords
+        ):
+            continue
+        positions = list(enumerate(node.args))
+        keywords = sorted(((item.arg, item.value) for item in node.keywords), key=lambda item: item[0])
+        if len({key for key, _ in keywords}) != len(keywords):
+            continue
+        operands = positions + keywords
+        callee = ast.dump(node.func)
+        for slot, value in operands:
+            neighbors = tuple((key, ast.dump(term)) for key, term in operands if key != slot)
+            arguments[(callee, slot, neighbors)].append(value)
+    return arguments
+
+
 def _literal(node):
     return isinstance(node, ast.Constant) and (
         node.value is None or type(node.value) in (bool, str)
@@ -513,4 +535,20 @@ def python_assignment_inputs(
         collect=_assignment_values,
         guard=False,
         max_combinations=max_combinations,
+    )
+
+
+def python_call_argument_inputs(
+    base_source: str,
+    head_source: str,
+    function: str,
+    fields: dict[str, str],
+    domain: dict[str, list[object]],
+    *,
+    max_combinations: int = 4096,
+) -> list[dict[str, object]]:
+    """Find nearby inputs that change a single argument of a matched call."""
+    return _changed_inputs(
+        base_source, head_source, function, fields, domain,
+        collect=_call_argument_values, guard=False, max_combinations=max_combinations,
     )

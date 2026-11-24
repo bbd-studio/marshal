@@ -727,6 +727,12 @@ values returned by `and` and `or`. Bind any external
 symbolic values used by the expression to known domain values, for example an enum constant
 to a one-element domain. Python callers can use `python_assignment_inputs`.
 
+Use `--call-argument-inputs base.py` to look for a changed argument in a unique
+call with the same callee and unchanged remaining arguments. It compares the
+same bound values and arithmetic as assignment planning. Calls with expanded
+arguments are skipped. Execute the real call site to check its surrounding
+control flow. Python callers can use `python_call_argument_inputs`.
+
 Use `plan-test-pairs` when two inputs should differ only in one field. The variants file is a JSON
 object such as `{"field":"encoding","reference":"plain","candidate":"alias"}`. Both values must
 be in the field's domain. Each pair uses the same values for every other field, and the planner
