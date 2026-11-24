@@ -35,7 +35,24 @@ class UnavailableValue(BaseModel):
     evidence: str = Field(min_length=1)
 
 
-ValueObservation = Annotated[ObservedValue | UnavailableValue, Field(discriminator="status")]
+class ExceptionSpec(BaseModel):
+    """An application exception type and optional message."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    exception_type: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    message: str | None = None
+
+
+class RaisedValue(ExceptionSpec):
+    """The tested operation ran and raised an exception."""
+
+    status: Literal["raised"] = "raised"
+
+
+ValueObservation = Annotated[
+    ObservedValue | RaisedValue | UnavailableValue, Field(discriminator="status")
+]
 AbsoluteTolerance = Annotated[float | None, Field(gt=0, allow_inf_nan=False)]
 
 
@@ -83,6 +100,23 @@ class ValueCheck(_ValueCheckIdentity):
     head: ValueObservation
 
 
+class _ExpectedExceptionCheck(_ValueCheckIdentity):
+    expected_exception: ExceptionSpec
+
+    @model_validator(mode="after")
+    def validate_exception_policy(self):
+        if self.absolute_tolerance is not None or self.unordered or self.unordered_paths:
+            raise ValueError("value comparison options do not apply to expected exceptions")
+        return self
+
+
+class ExceptionCheck(_ExpectedExceptionCheck):
+    """One expected application exception and observations on two revisions."""
+
+    base: ValueObservation
+    head: ValueObservation
+
+
 class PathObservations(BaseModel):
     """Two paths that should agree within a single revision."""
 
@@ -107,6 +141,13 @@ class ValueRunCheck(_ValueCheckIdentity):
     observation: ValueObservation
 
 
+class ExceptionRunCheck(_ExpectedExceptionCheck):
+    """An expected exception check executed on one revision."""
+
+    definition_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    observation: ValueObservation
+
+
 class EquivalenceRunCheck(_ValueCheckIdentity):
     """A path comparison executed on one revision."""
 
@@ -118,7 +159,7 @@ class ValueRun(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     revision: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-    checks: list[ValueRunCheck | EquivalenceRunCheck]
+    checks: list[ValueRunCheck | ExceptionRunCheck | EquivalenceRunCheck]
 
 
 def _canonical(value: JsonValue) -> str:
@@ -283,15 +324,52 @@ def _compare(
     return "fail", evidence
 
 
+def _describe_outcome(outcome: JsonValue | ExceptionSpec) -> str:
+    if isinstance(outcome, ExceptionSpec):
+        detail = f"raised {_preview(_canonical(outcome.exception_type))}"
+        if outcome.message is not None:
+            detail += f" with message {_preview(_canonical(outcome.message))}"
+        return detail
+    return f"returned {_preview(_canonical(outcome))}"
+
+
+def _compare_outcomes(
+    expected: JsonValue | ExceptionSpec,
+    observed: ObservedValue | RaisedValue,
+    check: _ValueCheckIdentity,
+    left_label: str,
+    right_label: str,
+    *,
+    exact_exception_message: bool = False,
+) -> tuple[str, str]:
+    if isinstance(observed, ObservedValue) and not isinstance(expected, ExceptionSpec):
+        return _compare(expected, observed.value, check, left_label, right_label)
+    observed_outcome = observed if isinstance(observed, RaisedValue) else observed.value
+    matches = (
+        isinstance(expected, ExceptionSpec)
+        and isinstance(observed, RaisedValue)
+        and expected.exception_type == observed.exception_type
+        and (
+            expected.message == observed.message
+            or (expected.message is None and not exact_exception_message)
+        )
+    )
+    return (
+        "pass" if matches else "fail",
+        f"{left_label} {_describe_outcome(expected)}. "
+        f"{right_label} {_describe_outcome(observed_outcome)}.",
+    )
+
+
 def _observe(
     observed: ValueObservation,
-    expected: JsonValue,
+    expected: JsonValue | ExceptionSpec,
     revision: str,
     definition: str,
     check: _ValueCheckIdentity,
 ) -> CheckObservation:
-    if isinstance(observed, ObservedValue):
-        status, evidence = _compare(expected, observed.value, check, "Expected", "Observed")
+    if not isinstance(observed, UnavailableValue):
+        status, evidence = _compare_outcomes(expected, observed, check, "Expected", "Observed")
     else:
         status, evidence = observed.status, observed.evidence
     return CheckObservation(
@@ -309,9 +387,10 @@ def _observe_paths(
     check: _ValueCheckIdentity,
 ) -> CheckObservation:
     reference, candidate = paths.reference, paths.candidate
-    if isinstance(reference, ObservedValue) and isinstance(candidate, ObservedValue):
-        status, evidence = _compare(
-            reference.value, candidate.value, check, "Reference", "Candidate"
+    if not isinstance(reference, UnavailableValue) and not isinstance(candidate, UnavailableValue):
+        expected = reference if isinstance(reference, RaisedValue) else reference.value
+        status, evidence = _compare_outcomes(
+            expected, candidate, check, "Reference", "Candidate", exact_exception_message=True
         )
     else:
         missing = [
@@ -330,9 +409,7 @@ def _observe_paths(
     )
 
 
-def _definition(
-    seed: str, check: ValueCheck | EquivalenceCheck | ValueRunCheck | EquivalenceRunCheck
-) -> str:
+def _definition(seed: str, check: _ValueCheckIdentity) -> str:
     if isinstance(check, (ValueCheck, ValueRunCheck)):
         value = check.expected
         if check.unordered and isinstance(value, list):
@@ -342,6 +419,9 @@ def _definition(
                 value, frozenset(map(_decode_pointer, check.unordered_paths))
             )
         key = ["json-value-v1", seed, check.id, _canonical(value)]
+    elif isinstance(check, _ExpectedExceptionCheck):
+        exception = check.expected_exception
+        key = ["json-exception-v1", seed, check.id, exception.exception_type, exception.message]
     else:
         key = ["json-path-equivalence-v1", seed, check.id]
     if check.absolute_tolerance is not None:
@@ -355,7 +435,7 @@ def _definition(
 
 def value_check_evidence(
     diff: str,
-    checks: Sequence[ValueCheck | EquivalenceCheck],
+    checks: Sequence[ValueCheck | ExceptionCheck | EquivalenceCheck],
     *,
     base_revision: str,
     head_revision: str,
@@ -374,8 +454,11 @@ def value_check_evidence(
             base = _observe_paths(check.base, base_revision, definition, check)
             head = _observe_paths(check.head, head_revision, definition, check)
         else:
-            base = _observe(check.base, check.expected, base_revision, definition, check)
-            head = _observe(check.head, check.expected, head_revision, definition, check)
+            expected = (
+                check.expected_exception if isinstance(check, ExceptionCheck) else check.expected
+            )
+            base = _observe(check.base, expected, base_revision, definition, check)
+            head = _observe(check.head, expected, head_revision, definition, check)
         comparisons.append(
             CheckComparison(
                 id=check.id,
@@ -396,9 +479,10 @@ def _run_observations(report: ValueRun) -> dict[str, tuple[str, CheckObservation
         if isinstance(check, EquivalenceRunCheck):
             observation = _observe_paths(check.paths, report.revision, definition, check)
         else:
-            observation = _observe(
-                check.observation, check.expected, report.revision, definition, check
+            expected = (
+                check.expected_exception if isinstance(check, ExceptionRunCheck) else check.expected
             )
+            observation = _observe(check.observation, expected, report.revision, definition, check)
         entries[check.id] = check.title, observation
     return entries
 

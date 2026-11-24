@@ -235,6 +235,15 @@ in the reference, and pointers must be distinct and disjoint. Use either `unorde
 root-array `unordered` option. Independent reports normalize the declared arrays in expected values
 before comparing check definitions.
 
+When the tested operation raises, record
+`{"status":"raised","exception_type":"ValueError","message":"optional text"}`.
+For a check that expects an exception, provide `expected_exception` in place of `expected`.
+For example, `"expected_exception":{"exception_type":"ValueError"}` checks just the type.
+Include a message in the expectation only when its exact text is part of the contract.
+For path-equivalence checks, both raised observations must have the same type and supplied
+message. Use `status: "error"` for setup or harness failures that prevented an observation.
+The same representation works in independent value reports.
+
 For a scalar whose contract allows rounding, set a positive `absolute_tolerance` on that check.
 Marshal applies it to two integers or two decimal values. The tolerance applies only to scalar numbers of the same type. Record the tolerance in both reports when using
 `checks-value-runs`. A tolerance change makes the definitions incomparable.

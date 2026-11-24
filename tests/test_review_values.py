@@ -561,3 +561,127 @@ def test_nested_unordered_rejects_invalid_paths_and_checks_equivalence():
             evidence([f.model_copy(update={"unordered_paths": [nonexistent]})])
     different = f.model_copy(update={"head": paths({"items": []}, {"items": None})})
     assert compare_checks(evidence([different]).checks)["regressions"] == ["paths"]
+
+
+def test_raised_exceptions_distinguish_outcomes_from_harness_errors(tmp_path, capsys):
+    patch = tmp_path / "patch.diff"
+    patch.write_text("patch")
+    path = tmp_path / "checks.json"
+    path.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "fixed",
+                    "title": "Expected validation exception",
+                    "expected_exception": {"exception_type": "ValueError"},
+                    "base": {"status": "raised", "exception_type": "TypeError"},
+                    "head": {
+                        "status": "raised",
+                        "exception_type": "ValueError",
+                        "message": "meaningful",
+                    },
+                },
+                {
+                    "id": "wrong-message",
+                    "title": "Expected exact message",
+                    "expected_exception": {"exception_type": "ValueError", "message": "good"},
+                    "base": {"status": "raised", "exception_type": "ValueError", "message": "good"},
+                    "head": {
+                        "status": "raised",
+                        "exception_type": "ValueError",
+                        "message": "good ",
+                    },
+                },
+                {
+                    "id": "raised",
+                    "title": "Return value versus exception",
+                    "expected": {"exception_type": "ValueError"},
+                    "base": {"status": "observed", "value": {"exception_type": "ValueError"}},
+                    "head": {"status": "raised", "exception_type": "ValueError"},
+                },
+                {
+                    "id": "harness",
+                    "title": "Stopped before execution",
+                    "expected": None,
+                    "base": {"status": "observed", "value": None},
+                    "head": {"status": "error", "evidence": "Runner failed to start."},
+                },
+            ]
+        )
+    )
+    assert (
+        main(
+            [
+                "checks-values",
+                str(patch),
+                str(path),
+                "--base-revision",
+                "base",
+                "--head-revision",
+                "head",
+                "--definition-sha256",
+                "a" * 64,
+            ]
+        )
+        == 0
+    )
+    checked = CheckEvidence.model_validate_json(capsys.readouterr().out)
+    result = compare_checks(checked.checks)
+    assert [row["status"] for row in result["comparisons"]] == [
+        "fixed",
+        "regression",
+        "regression",
+        "incomparable",
+    ]
+    assert 'raised "ValueError"' in checked.checks[2].head.evidence
+
+
+def test_raised_message_in_path_equivalence_is_compared_as_recorded():
+    from marshal_core.review_values import RaisedValue
+
+    failure = RaisedValue(exception_type="ValueError", message="a")
+    base = PathObservations(reference=failure, candidate=failure)
+    head = PathObservations(reference=failure, candidate=RaisedValue(exception_type="ValueError"))
+    check = EquivalenceCheck(id="path", title="path", base=base, head=head)
+    assert compare_checks(evidence([check]).checks)["regressions"] == ["path"]
+
+
+def test_expected_exception_runs_bind_definition_and_round_trip():
+    from marshal_core.review_values import ExceptionRunCheck, ExceptionSpec, RaisedValue
+
+    raised = RaisedValue(exception_type="ValueError", message="rule")
+    standard = ExceptionSpec(exception_type="ValueError")
+    before = ValueRun(
+        revision="base",
+        checks=[
+            ExceptionRunCheck(
+                id="r",
+                title="r",
+                definition_sha256="a" * 64,
+                expected_exception=standard,
+                observation=raised,
+            ),
+        ],
+    )
+    head = ValueRun.model_validate_json(
+        before.model_copy(update={"revision": "head"}).model_dump_json()
+    )
+    assert type(head.checks[0]) is ExceptionRunCheck
+    assert not compare_checks(merge_value_runs("patch", before, head).checks)["incomparable"]
+    before.checks[0].expected_exception = ExceptionSpec(exception_type="ValueError", message="rule")
+    assert compare_checks(merge_value_runs("patch", before, head).checks)["incomparable"] == ["r"]
+    normal = ValueRun(
+        revision="head",
+        checks=[
+            ValueRunCheck(
+                id="r",
+                title="r",
+                definition_sha256="a" * 64,
+                expected={"exception_type": "ValueError", "message": "rule"},
+                observation=ObservedValue(
+                    value={"exception_type": "ValueError", "message": "rule"}
+                ),
+            ),
+        ],
+    )
+    assert compare_checks(merge_value_runs("patch", before, normal).checks)["incomparable"] == ["r"]
