@@ -226,6 +226,14 @@ are distinct. Multiple changed slots that use the same call shape share one witn
 Source methods include the receiver. Python callers can use `python_positional_witnesses`.
 Execute the proposed call to establish whether a change in binding affects behavior.
 
+Run `python-callsite-shapes caller.py Class.method target` to extract calls with the exact
+callee spelling in a function body. Use `--implicit-positional 1` when comparing with an
+unbound method or constructor, or when the target signature includes an argument already
+supplied by a partial. The report lists source locations and reusable `PythonCallShape` records.
+Literal tuple, list and string-key dictionary expansions are supported. Dynamic unpacking
+and duplicate keywords are reported as unresolved. The extractor skips nested scopes.
+Python callers can pass the shapes from `python_callsite_shapes` to `python_call_evidence`.
+
 ```python
 from inspect import signature
 from marshal_core.review_python_calls import PythonCallShape, python_call_evidence

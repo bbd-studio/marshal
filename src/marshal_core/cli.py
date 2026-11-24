@@ -422,6 +422,19 @@ def cmd_python_positional_witnesses(a) -> int:
     return _python_witness_report(a, python_positional_witnesses)
 
 
+def cmd_python_callsite_shapes(a) -> int:
+    from marshal_core.review_python_calls import python_callsite_shapes
+
+    report = python_callsite_shapes(
+        Path(a.source).read_text(encoding="utf-8"), a.caller, a.callee,
+        implicit_positional=a.implicit_positional,
+    )
+    return _emit({
+        **report,
+        "calls": [{**site, "shape": site["shape"].model_dump(mode="json")} for site in report["calls"]],
+    })
+
+
 def cmd_plan_test_pairs(a) -> int:
     from marshal_core.review_test_inputs import plan_test_input_pairs, plan_test_input_variants
 
@@ -1253,6 +1266,14 @@ def build_parser() -> argparse.ArgumentParser:
     positional.add_argument("head", help="head Python source path")
     positional.add_argument("function", help="function or qualified method")
     positional.set_defaults(func=cmd_python_positional_witnesses)
+
+    callsites = sub.add_parser("python-callsite-shapes", help="extract call shapes from existing Python callers")
+    callsites.add_argument("source", help="caller Python source path")
+    callsites.add_argument("caller", help="function or qualified method containing the calls")
+    callsites.add_argument("callee", help="exact identifier or dotted attribute used by the caller")
+    callsites.add_argument("--implicit-positional", type=int, default=0,
+                           help="receiver or previously bound positional arguments to include")
+    callsites.set_defaults(func=cmd_python_callsite_shapes)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")
     inputs.add_argument("domain", help="JSON field-to-values map path or - for stdin")

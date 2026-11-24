@@ -226,3 +226,58 @@ def test_positional_witnesses_distinguish_keyword_only_variadic_and_rejected_slo
         {"position": 1, "base_parameter": "*args", "head_parameter": "prefix"}
     ]
     assert python_positional_witnesses(signature(base), signature(base)) == []
+
+
+def test_callsite_shapes_extract_literal_unpacking_and_report_unknown_sites(tmp_path, capsys):
+    import json
+
+    from marshal_core.cli import main
+    from marshal_core.review_python_calls import python_callsite_shapes, python_source_signature
+
+    source = """class Runner:
+    def dispatch(self, target, extras, mapping):
+        target.invoke(item, *(second, *[third]), good=True, **{"level": 1, "level": 2})
+        target.invoke(*(extras,))
+        target.invoke(*extras)
+        target.invoke(**mapping)
+        target.invoke(good=True, **{"good": False})
+        other.invoke()
+        def nested():
+            target.invoke("not part of the selected scope")
+"""
+    extracted = python_callsite_shapes(
+        source, "Runner.dispatch", "target.invoke", implicit_positional=1
+    )
+    assert [site["line"] for site in extracted["calls"]] == [3, 4]
+    first, second = [site["shape"] for site in extracted["calls"]]
+    assert first.positional_count == 4 and first.keywords == ("good", "level")
+    assert second.positional_count == 2 and second.keywords == ()
+    assert [entry["reason"] for entry in extracted["unresolved"]] == [
+        "dynamic argument unpacking",
+        "dynamic argument unpacking",
+        "duplicate keyword after unpacking",
+    ]
+    sig = python_source_signature("def f(self, a, b, c, *, good, level): pass", "f")
+    assert compare(sig, sig, first).checks[0].head.status == "pass"
+    assert compare(sig, sig, second).checks[0].head.status == "fail"
+    path = tmp_path / "caller.py"
+    path.write_text(source)
+    assert (
+        main(
+            [
+                "python-callsite-shapes",
+                str(path),
+                "Runner.dispatch",
+                "target.invoke",
+                "--implicit-positional",
+                "1",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == {
+        **extracted,
+        "calls": [
+            {**row, "shape": row["shape"].model_dump(mode="json")} for row in extracted["calls"]
+        ],
+    }

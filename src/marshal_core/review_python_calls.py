@@ -1,5 +1,6 @@
 """Compare declared Python call shapes against observed signatures."""
 
+import ast
 from collections.abc import Sequence
 from hashlib import sha256
 from inspect import Parameter, Signature
@@ -10,7 +11,12 @@ from typing import Literal, TypedDict
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from marshal_core.review_checks import CheckComparison, CheckEvidence, CheckObservation
-from marshal_core.review_python_boundaries import _find_function, _parameter_defaults, _parse
+from marshal_core.review_python_boundaries import (
+    _find_function,
+    _nodes,
+    _parameter_defaults,
+    _parse,
+)
 
 
 class PythonCallShape(BaseModel):
@@ -58,6 +64,23 @@ class PythonPositionalWitness(TypedDict):
     shape: PythonCallShape
 
 
+class PythonCallSite(TypedDict):
+    line: int
+    column: int
+    shape: PythonCallShape
+
+
+class UnresolvedPythonCallSite(TypedDict):
+    line: int
+    column: int
+    reason: str
+
+
+class PythonCallSiteShapes(TypedDict):
+    calls: list[PythonCallSite]
+    unresolved: list[UnresolvedPythonCallSite]
+
+
 def python_source_signature(source: str, function: str) -> Signature:
     """Read a function's binding shape. Substitute None for each declared default."""
     args = _find_function(_parse(source), function).args
@@ -85,6 +108,73 @@ def python_source_signature(source: str, function: str) -> Signature:
         for kind, arguments in groups
         for arg in arguments
     )
+
+
+def _positional_argument_count(arguments):
+    count = 0
+    for argument in arguments:
+        if not isinstance(argument, ast.Starred):
+            count += 1
+            continue
+        if not isinstance(argument.value, (ast.Tuple, ast.List)):
+            return None
+        expanded = _positional_argument_count(argument.value.elts)
+        if expanded is None:
+            return None
+        count += expanded
+    return count
+
+
+def _keyword_argument_names(arguments):
+    names = []
+    for argument in arguments:
+        if argument.arg is not None:
+            names.append(argument.arg)
+        elif isinstance(argument.value, ast.Dict) and all(
+            isinstance(key, ast.Constant) and isinstance(key.value, str)
+            for key in argument.value.keys
+        ):
+            names.extend(dict.fromkeys(key.value for key in argument.value.keys))
+        else:
+            return None
+    return tuple(names)
+
+
+def python_callsite_shapes(
+    source: str,
+    caller: str,
+    callee: str,
+    *,
+    implicit_positional: int = 0,
+) -> PythonCallSiteShapes:
+    """Collect direct call shapes without executing the supplied caller."""
+    if not all(part.isidentifier() for part in callee.split(".")):
+        raise ValueError("callee must be a Python identifier or dotted attribute")
+    callee = ast.unparse(_parse(callee, expression=True).body)
+    if type(implicit_positional) is not int or implicit_positional < 0:
+        raise ValueError("implicit_positional must be a nonnegative integer")
+    target = _find_function(_parse(source), caller)
+    calls = []
+    unresolved = []
+    for node in _nodes(target.body):
+        if not isinstance(node, ast.Call) or ast.unparse(node.func) != callee:
+            continue
+        location = {"line": node.lineno, "column": node.col_offset}
+        count = _positional_argument_count(node.args)
+        names = _keyword_argument_names(node.keywords)
+        if count is None or names is None:
+            unresolved.append({**location, "reason": "dynamic argument unpacking"})
+        elif len(names) != len(set(names)):
+            unresolved.append({**location, "reason": "duplicate keyword after unpacking"})
+        else:
+            shape = PythonCallShape(
+                id=f"call:{node.lineno}:{node.col_offset}",
+                title=f"{callee} call at line {node.lineno}",
+                positional_count=count + implicit_positional,
+                keywords=names,
+            )
+            calls.append({**location, "shape": shape})
+    return {"calls": calls, "unresolved": unresolved}
 
 
 def _bind(signature: Signature, call: PythonCallShape) -> tuple[bool, str]:
