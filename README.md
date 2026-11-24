@@ -212,6 +212,13 @@ additional arguments through its body, so use a behavior test for wrapper forwar
 Pass the returned evidence to `review_patch(..., checks=evidence)`.
 Serialize it with `evidence.model_dump_json()` for `review-api --checks`.
 
+Run `python-keyword-witnesses base.py head.py Class.method` to propose minimal calls for
+keywords explicitly declared on one revision. Each entry shows whether the exact call binds to
+a named parameter, goes into `**kwargs`, or is rejected on each revision. Its `shape` can be used
+with `python_call_evidence`. Source methods produce unbound shapes, which include the receiver
+when present in the signature. Python callers can use `python_keyword_witnesses` with observed
+signatures. Execute calls that route through `**kwargs` to determine whether the keyword is used.
+
 ```python
 from inspect import signature
 from marshal_core.review_python_calls import PythonCallShape, python_call_evidence

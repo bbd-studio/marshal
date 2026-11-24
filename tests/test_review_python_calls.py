@@ -113,3 +113,62 @@ def test_rejects_repeated_keyword_names_and_check_ids():
     call = PythonCallShape(id="a", title="No input")
     with pytest.raises(ValueError, match="IDs must be distinct"):
         compare(Signature(), Signature(), call, call)
+
+
+def test_keyword_witnesses_use_source_without_importing_defaults_or_decorators(tmp_path, capsys):
+    import json
+
+    from marshal_core.cli import main
+    from marshal_core.review_python_calls import python_keyword_witnesses, python_source_signature
+
+    base = """
+class Route:
+    @decorate()
+    def call(self, request, /, context, *, prior=build_default(), tag):
+        pass
+"""
+    head = base.replace("prior=build_default(), tag", "current=build_default(), tag, **options")
+    older = python_source_signature(base, "Route.call")
+    newer = python_source_signature(head, "Route.call")
+    disappeared, introduced = python_keyword_witnesses(older, newer)
+    assert disappeared["keyword"] == "prior"
+    assert (disappeared["base_channel"], disappeared["head_channel"]) == ("named", "kwargs")
+    assert disappeared["shape"].positional_count == 2
+    assert disappeared["shape"].keywords == ("context", "tag", "prior")
+    assert (introduced["base_channel"], introduced["head_channel"]) == ("rejected", "named")
+    assert python_keyword_witnesses(older, older) == []
+    first, second = tmp_path / "base.py", tmp_path / "head.py"
+    first.write_text(base)
+    second.write_text(head)
+    assert main(["python-keyword-witnesses", str(first), str(second), "Route.call"]) == 0
+    assert json.loads(capsys.readouterr().out) == [
+        {**entry, "shape": entry["shape"].model_dump(mode="json")}
+        for entry in (disappeared, introduced)
+    ]
+
+
+def test_keyword_witnesses_allow_positional_only_names_to_reach_kwargs():
+    from marshal_core.review_python_calls import python_keyword_witnesses, python_source_signature
+
+    def base(value=None):
+        return value
+
+    def head(value=None, /, **options):
+        return options["value"]
+
+    (witness,) = python_keyword_witnesses(signature(base), signature(head))
+    shape = witness["shape"]
+    assert witness["head_channel"] == "kwargs"
+    assert head(**dict.fromkeys(shape.keywords, 7)) == 7
+    assert (
+        compare_checks(compare(signature(base), signature(head), shape).checks)["regressions"] == []
+    )
+
+    class Hidden:
+        def method(self, __private=3):
+            pass
+
+    inferred = python_source_signature(
+        "class Hidden:\n    def method(self, __private=3): pass", "Hidden.method"
+    )
+    assert inferred.parameters.keys() == signature(Hidden.method).parameters.keys()

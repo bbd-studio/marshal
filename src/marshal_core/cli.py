@@ -397,6 +397,19 @@ def cmd_python_default_variants(a) -> int:
     return _emit(python_default_variants(base, head, a.function))
 
 
+def cmd_python_keyword_witnesses(a) -> int:
+    from marshal_core.review_python_calls import python_keyword_witnesses, python_source_signature
+
+    base, head = (
+        python_source_signature(Path(path).read_text(encoding="utf-8"), a.function)
+        for path in (a.base, a.head)
+    )
+    return _emit([
+        {**witness, "shape": witness["shape"].model_dump(mode="json")}
+        for witness in python_keyword_witnesses(base, head)
+    ])
+
+
 def cmd_plan_test_pairs(a) -> int:
     from marshal_core.review_test_inputs import plan_test_input_pairs, plan_test_input_variants
 
@@ -1216,6 +1229,12 @@ def build_parser() -> argparse.ArgumentParser:
     defaults.add_argument("head", help="head Python source path")
     defaults.add_argument("function", help="function or qualified method")
     defaults.set_defaults(func=cmd_python_default_variants)
+
+    keywords = sub.add_parser("python-keyword-witnesses", help="find calls facing changed keyword binding")
+    keywords.add_argument("base", help="base Python source path")
+    keywords.add_argument("head", help="head Python source path")
+    keywords.add_argument("function", help="function or qualified method")
+    keywords.set_defaults(func=cmd_python_keyword_witnesses)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")
     inputs.add_argument("domain", help="JSON field-to-values map path or - for stdin")

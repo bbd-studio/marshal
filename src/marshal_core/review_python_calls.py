@@ -2,13 +2,15 @@
 
 from collections.abc import Sequence
 from hashlib import sha256
-from inspect import Signature
+from inspect import Parameter, Signature
 import json
 import sys
+from typing import Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from marshal_core.review_checks import CheckComparison, CheckEvidence, CheckObservation
+from marshal_core.review_python_boundaries import _find_function, _parameter_defaults, _parse
 
 
 class PythonCallShape(BaseModel):
@@ -31,15 +33,100 @@ class PythonCallShape(BaseModel):
         return names
 
 
+KeywordChannel = Literal["named", "kwargs", "rejected"]
+_KEYWORD_KINDS = {Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY}
+
+
+class PythonKeywordWitness(TypedDict):
+    keyword: str
+    base_channel: KeywordChannel
+    head_channel: KeywordChannel
+    shape: PythonCallShape
+
+
+def python_source_signature(source: str, function: str) -> Signature:
+    """Read a function's binding shape. Substitute None for each declared default."""
+    args = _find_function(_parse(source), function).args
+    owner = function.rsplit(".", 2)[-2].lstrip("_") if "." in function else ""
+
+    def parameter_name(name):
+        if owner and name.startswith("__") and not name.endswith("__"):
+            return f"_{owner}{name}"
+        return name
+
+    optional = {arg.arg for arg, value in _parameter_defaults(args) if value is not None}
+    groups = (
+        (Parameter.POSITIONAL_ONLY, args.posonlyargs),
+        (Parameter.POSITIONAL_OR_KEYWORD, args.args),
+        (Parameter.VAR_POSITIONAL, [args.vararg] if args.vararg else []),
+        (Parameter.KEYWORD_ONLY, args.kwonlyargs),
+        (Parameter.VAR_KEYWORD, [args.kwarg] if args.kwarg else []),
+    )
+    return Signature(
+        Parameter(
+            parameter_name(arg.arg),
+            kind,
+            default=None if arg.arg in optional else Parameter.empty,
+        )
+        for kind, arguments in groups
+        for arg in arguments
+    )
+
+
 def _bind(signature: Signature, call: PythonCallShape) -> tuple[bool, str]:
     # Excess positional values are interchangeable placeholders. Keeping one beyond the number
     # of parameters preserves overflow and variadic binding without allocating caller-sized lists.
     count = min(call.positional_count, len(signature.parameters) + 1)
+    keywords = dict.fromkeys(call.keywords)
+    if any(parameter.kind == Parameter.VAR_KEYWORD for parameter in signature.parameters.values()):
+        # Python accepts a positional-only parameter name in **kwargs. Signature.bind
+        # can reject that name if the positional argument is omitted.
+        for parameter in signature.parameters.values():
+            if parameter.kind == Parameter.POSITIONAL_ONLY:
+                keywords.pop(parameter.name, None)
     try:
-        signature.bind(*([None] * count), **dict.fromkeys(call.keywords))
+        signature.bind(*([None] * count), **keywords)
     except TypeError as error:
         return False, f"Call shape does not bind: {error}."
     return True, "Call shape binds."
+
+
+def _keyword_channel(signature: Signature, call: PythonCallShape, name: str) -> KeywordChannel:
+    if not _bind(signature, call)[0]:
+        return "rejected"
+    parameter = signature.parameters.get(name)
+    return "named" if parameter is not None and parameter.kind in _KEYWORD_KINDS else "kwargs"
+
+
+def python_keyword_witnesses(base: Signature, head: Signature) -> list[PythonKeywordWitness]:
+    """Propose minimal calls for keywords declared by exactly one of two signatures."""
+    witnesses = []
+    named = [
+        [p.name for p in signature.parameters.values() if p.kind in _KEYWORD_KINDS]
+        for signature in (base, head)
+    ]
+    for origin, names, other in ((base, named[0], named[1]), (head, named[1], named[0])):
+        required = [p for p in origin.parameters.values() if p.default is Parameter.empty]
+        positional_count = sum(p.kind == Parameter.POSITIONAL_ONLY for p in required)
+        keywords = tuple(p.name for p in required if p.kind in _KEYWORD_KINDS)
+        for name in names:
+            if name in other:
+                continue
+            call = PythonCallShape(
+                id=f"keyword:{name}",
+                title=f"Call with explicit {name} keyword",
+                positional_count=positional_count,
+                keywords=keywords if name in keywords else (*keywords, name),
+            )
+            witnesses.append(
+                {
+                    "keyword": name,
+                    "base_channel": _keyword_channel(base, call, name),
+                    "head_channel": _keyword_channel(head, call, name),
+                    "shape": call,
+                }
+            )
+    return witnesses
 
 
 def _observe(
