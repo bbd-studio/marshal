@@ -1351,6 +1351,89 @@ def test_selected_array_items_work_without_projection_and_bind_selector_in_repor
     assert 'Candidate original path "/1/body/left/0"' in report.checks[0].head.evidence
 
 
+def test_nested_selections_preserve_envelope_and_original_locations():
+    rule = {"/response/events~1trace": {"path": "/kind", "equals": "result"}}
+    first = {"kind": "result", "value": 1}
+    second = {"kind": "result", "value": 2}
+    log = {"kind": "diagnostic"}
+
+    def payload(items, schema=1):
+        return {"response": {"events/trace": items}, "schema": schema}
+
+    expected = payload([first, second])
+
+    def check(name, actual):
+        return ValueCheck(
+            id=name, title=name, expected=expected, select_items_at=rule,
+            base=ObservedValue(value=payload([log, first, second])),
+            head=ObservedValue(value=actual),
+        )
+
+    result = evidence([
+        check("logs", payload([first, log, second, log])),
+        check("envelope", payload([first, log, second], schema=2)),
+        check("order", payload([log, log, second, first])),
+        check("unclassified", payload([first, {}])),
+        check("missing-array", {"response": {}, "schema": 1}),
+        check("wrong-type", payload(None)),
+    ])
+    assert compare_checks(result.checks)["regressions"] == [
+        "envelope", "order", "unclassified", "missing-array", "wrong-type",
+    ]
+    assert 'First difference at "/schema"' in result.checks[1].head.evidence
+    assert 'Observed original path "/response/events~1trace/2/value"' in result.checks[2].head.evidence
+    assert 'Missing selector field at "/response/events~1trace/1/kind"' in result.checks[3].head.evidence
+    assert 'missing selected array at "/response/events~1trace"' in result.checks[4].head.evidence
+    assert 'must contain an array at "/response/events~1trace"' in result.checks[5].head.evidence
+
+
+def test_nested_selections_compose_with_disjoint_policies_and_bind_definitions():
+    selector = {"path": "/kind", "equals": None}
+    kept = {"kind": None, "event": "done"}
+    noise = {"kind": "log", "message": "trace"}
+    observations = {
+        "rows": [noise, kept], "units": ["b", "a"], "metrics": {"latency": 2.01},
+        "checks": [{"events": [noise]}],
+    }
+    exact = {
+        "rows": [kept], "units": ["a", "b"], "metrics": {"latency": 2.0},
+        "checks": [{"events": []}],
+    }
+    rule = {"/rows": selector, "/checks/0/events": selector}
+
+    def run(revision, expected, selection=rule):
+        return ValueRun(revision=revision, checks=[ValueRunCheck(
+            id="structured", title="structured", definition_sha256="c" * 64, expected=expected,
+            observation=ObservedValue(value=observations), select_items_at=selection,
+            absolute_tolerances_at={"/metrics/latency": 0.02}, unordered_paths=["/units"],
+        )])
+
+    before = run("base", exact)
+    normalized = run("head", {**exact, "rows": [noise, kept]})
+    merged = merge_value_runs("patch", before, normalized)
+    assert merged.checks[0].head.status == "pass"
+    assert not compare_checks(merged.checks)["incomparable"]
+    changed = run("head", exact, {**rule, "/rows": {"path": "/kind", "equals": False}})
+    assert compare_checks(merge_value_runs("patch", before, changed).checks)["incomparable"] == [
+        "structured",
+    ]
+    paths = PathObservations(
+        reference=ObservedValue(value=exact), candidate=ObservedValue(value=observations),
+    )
+    equality = EquivalenceCheck(
+        id="nested-paths", title="nested paths", base=paths, head=paths, select_items_at=rule,
+        absolute_tolerances_at={"/metrics/latency": 0.02}, unordered_paths=["/units"],
+    )
+    assert evidence([equality]).checks[0].head.status == "pass"
+    with pytest.raises(ValueError, match="cannot contain one another"):
+        run("head", exact, {**rule, "/checks": selector})
+    with pytest.raises(ValueError, match="cannot overlap selected arrays"):
+        EquivalenceCheck(
+            id="overlap", title="overlap", base=paths, head=paths,
+            select_items_at=rule, unordered_paths=["/checks"],
+        )
+
+
 def test_candidate_subset_accepts_partial_batches_but_requires_membership_and_multiplicity():
     allowed = [{"id": 1}, {"id": 1}, {"id": 2}]
 

@@ -11,8 +11,8 @@ def test_recorded_functional_benchmark_replays_with_the_current_check_engine():
     current, baseline = (report["totals"][arm] for arm in ("current", "baseline"))
 
     assert all(row["outcomes"]["current"]["correct"] for row in report["cases"])
-    assert current["historical_replays_hit"] == 28
-    assert len(current["historical_issues_hit_in_every_repetition"]) == 14
+    assert current["historical_replays_hit"] == 34
+    assert len(current["historical_issues_hit_in_every_repetition"]) == 17
     assert current["normal_control_alerts"] == current["missed_local_faults"] == []
     assert baseline["historical_replays_hit"] == 8
     assert baseline["missed_historical_replays"]

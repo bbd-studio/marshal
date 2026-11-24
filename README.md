@@ -307,6 +307,11 @@ compare only particular fields of each selected entry. Differences identify thei
 array positions. This works for expected-value checks, path-equivalence checks and independent
 reports.
 
+Use `"select_items_at":{"/response/events":{"path":"/kind","equals":"callback"}}`
+to select entries inside a larger JSON result. The pointers must identify disjoint arrays.
+Marshal compares their selected entries in order and checks the rest of the result with
+the usual rules. Field-level comparison options can apply outside those arrays.
+
 Set `"unordered": true` on an expected-value or path-equivalence check when both outputs
 are arrays whose contract defines membership and occurrence counts. Marshal compares the root
 array by item counts and reports missing and extra items. Nested array order and JSON types

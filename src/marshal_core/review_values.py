@@ -127,6 +127,7 @@ class _ValueCheckIdentity(_CheckIdentity):
     item_fields: list[str] = Field(default_factory=list)
     candidate_subset: bool = False
     select_items: NumericRelationSelector | None = None
+    select_items_at: dict[str, NumericRelationSelector] = Field(default_factory=dict)
 
     @field_validator("absolute_tolerances_at", "relative_tolerances_at")
     @classmethod
@@ -175,8 +176,35 @@ class _ValueCheckIdentity(_CheckIdentity):
             )
         return sorted(pointers)
 
+    @field_validator("select_items_at")
+    @classmethod
+    def validate_selected_paths(cls, rules: dict[str, NumericRelationSelector]):
+        if any(not _is_pointer(pointer) for pointer in rules):
+            raise ValueError("select_items_at must use non-root JSON pointers")
+        locations = sorted(map(_decode_pointer, rules))
+        if any(right[: len(left)] == left for left, right in zip(locations, locations[1:])):
+            raise ValueError("select_items_at paths cannot contain one another")
+        return rules
+
     @model_validator(mode="after")
     def validate_order_mode(self):
+        if self.select_items_at:
+            if (self.unordered or self.candidate_subset or self.select_items is not None
+                    or self.item_fields or self.absolute_tolerance is not None):
+                raise ValueError("select_items_at requires an ordered comparison of the full value")
+            selected = tuple(map(_decode_pointer, self.select_items_at))
+            for path in map(_decode_pointer, self.unordered_paths):
+                if any(item[: len(path)] == path or path[: len(item)] == item for item in selected):
+                    raise ValueError("unordered paths cannot overlap selected arrays")
+            for path in map(_decode_pointer, (
+                self.absolute_tolerances_at.keys() | self.relative_tolerances_at.keys()
+                | set(self.allow_extra_fields_at) | set(self.null_equals_missing_at)
+            )):
+                if any(path[: len(item)] == item for item in selected):
+                    raise ValueError("other field rules cannot apply at or below selected arrays")
+            for path in map(_decode_pointer, self.null_equals_missing_at):
+                if any(item[: len(path)] == path for item in selected):
+                    raise ValueError("null field rules cannot contain selected arrays")
         if self.select_items is not None and (
             self.unordered
             or self.candidate_subset
@@ -255,6 +283,7 @@ class _ExpectedExceptionCheck(_ValueCheckIdentity):
             or self.item_fields
             or self.candidate_subset
             or self.select_items is not None
+            or self.select_items_at
         ):
             raise ValueError("value comparison options do not apply to expected exceptions")
         return self
@@ -626,6 +655,13 @@ def _compare(
     if check.unordered and isinstance(reference, list) and isinstance(candidate, list):
         return _compare_unordered(reference, candidate, right_label)
 
+    left_indices = right_indices = {}
+    if check.select_items_at:
+        try:
+            reference, left_indices = _select_nested_arrays(reference, check.select_items_at, left_label)
+            candidate, right_indices = _select_nested_arrays(candidate, check.select_items_at, right_label)
+        except ValueError as exc:
+            return "fail", str(exc)
     left, right = _canonical(reference), _canonical(candidate)
     tolerance = check.absolute_tolerance
     tolerance_paths = check.absolute_tolerances_at.keys() | check.relative_tolerances_at.keys()
@@ -670,6 +706,8 @@ def _compare(
             evidence += " Required fields match at declared object paths."
         if left != right and nullable:
             evidence += " Null and missing fields compare equally at declared paths."
+        if check.select_items_at:
+            evidence += " Selected arrays match in order."
         return "pass", evidence
 
     path, before, after = difference
@@ -681,6 +719,12 @@ def _compare(
         )
 
     evidence = _difference_evidence(difference, left_label, right_label)
+    for array_path, indices in left_indices.items():
+        if len(path) > len(array_path) and path[: len(array_path)] == array_path:
+            evidence += _selected_item_locations(
+                path, array_path, indices, right_indices[array_path], left_label, right_label,
+            )
+            break
     absolute, relative = tolerances.get(path, (tolerance, None))
     if absolute is not None:
         evidence += f" Absolute tolerance {absolute} applies to matching scalar numeric types."
@@ -720,6 +764,7 @@ def _compare_outcomes(
         check.item_fields
         or check.candidate_subset
         or check.select_items is not None
+        or check.select_items_at
         or not isinstance(expected, ExceptionSpec)
         or not isinstance(observed, RaisedValue)
         or expected.exception_type != observed.exception_type
@@ -826,6 +871,7 @@ def _follow_pointer(value, pointer):
 def _project_array_fields(
     value: JsonValue, pointers: list[str], label: str,
     selector: NumericRelationSelector | None = None,
+    *, array_path: tuple[str, ...] = (),
 ) -> tuple[list[JsonValue], Sequence[int]]:
     if not isinstance(value, list):
         raise ValueError(f"{label} must be an array for item comparison.")
@@ -837,7 +883,7 @@ def _project_array_fields(
         if selector is not None:
             selected = _matches_selector(item, selector)
             if selected is None:
-                raise ValueError(f"{label}. {_missing_selector_evidence((), index, selector)}")
+                raise ValueError(f"{label}. {_missing_selector_evidence(array_path, index, selector)}")
             if not selected:
                 continue
             positions.append(index)
@@ -855,6 +901,52 @@ def _project_array_fields(
             fields[pointer] = member
         projected.append(fields)
     return projected, positions if selector is not None else range(len(projected))
+
+
+def _select_nested_arrays(
+    value: JsonValue, rules: dict[str, NumericRelationSelector], label: str,
+) -> tuple[JsonValue, dict[tuple[str, ...], Sequence[int]]]:
+    remaining = {_decode_pointer(path): rule for path, rule in rules.items()}
+    indices = {}
+
+    def visit(node, path):
+        if not remaining:
+            return node
+        if selector := remaining.pop(path, None):
+            if not isinstance(node, list):
+                location = _preview(json.dumps(_encode_pointer(path)))
+                raise ValueError(f"{label} must contain an array at {location}.")
+            projected, indices[path] = _project_array_fields(
+                node, [], label, selector, array_path=path
+            )
+            return projected
+        if isinstance(node, dict):
+            return {key: visit(child, (*path, key)) for key, child in node.items()}
+        if isinstance(node, list):
+            return [visit(child, (*path, str(index))) for index, child in enumerate(node)]
+        return node
+
+    transformed = visit(value, ())
+    if remaining:
+        location = _preview(json.dumps(_encode_pointer(min(remaining))))
+        raise ValueError(f"{label} missing selected array at {location}.")
+    return transformed, indices
+
+
+def _selected_item_locations(
+    path: tuple[str, ...], array_path: tuple[str, ...],
+    left_indices: Sequence[int], right_indices: Sequence[int], left_label: str, right_label: str,
+) -> str:
+    depth = len(array_path)
+    index = int(path[depth])
+    positions = []
+    for indices, label in ((left_indices, left_label), (right_indices, right_label)):
+        if index < len(indices):
+            original = _encode_pointer((*array_path, str(indices[index]), *path[depth + 1 :]))
+            positions.append(f"{label} original path {_preview(json.dumps(original))}.")
+        else:
+            positions.append(f"{label} has no item at the selected position.")
+    return " " + " ".join(positions)
 
 
 def _compare_array_subset(
@@ -907,15 +999,9 @@ def _compare_arrays(
         path = (position, *_decode_pointer(field), *remainder)
     details = _difference_evidence((path, before, after), left_label, right_label)
     if check.select_items is not None:
-        index = int(path[0])
-        positions = []
-        for indices, label in ((left_indices, left_label), (right_indices, right_label)):
-            if index < len(indices):
-                original = _encode_pointer((str(indices[index]), *path[1:]))
-                positions.append(f"{label} original path {_preview(json.dumps(original))}.")
-            else:
-                positions.append(f"{label} has no item at the selected position.")
-        details = "Selected items. " + details + " " + " ".join(positions)
+        details = "Selected items. " + details + _selected_item_locations(
+            path, (), left_indices, right_indices, left_label, right_label,
+        )
     return "fail", details
 
 
@@ -1229,6 +1315,8 @@ def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity
             value, _ = _project_array_fields(
                 value, check.item_fields, "Expected", check.select_items
             )
+        if check.select_items_at:
+            value, _ = _select_nested_arrays(value, check.select_items_at, "Expected")
         if (check.unordered or check.candidate_subset) and isinstance(value, list):
             value = sorted(value, key=_canonical)
         if check.unordered_paths or check.allow_extra_fields_at or check.null_equals_missing_at:
@@ -1266,6 +1354,9 @@ def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity
         key.append({"candidate_subset": True})
     if check.select_items is not None:
         key.append({"select_items": check.select_items.model_dump()})
+    if check.select_items_at:
+        key.append({"select_items_at": {path: rule.model_dump()
+                                      for path, rule in check.select_items_at.items()}})
     return sha256(_canonical(key).encode()).hexdigest()
 
 
