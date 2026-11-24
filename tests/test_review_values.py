@@ -1603,3 +1603,81 @@ def test_filtered_numeric_relations_match_scalar_types_and_bind_null_selectors()
         changed = merge_value_runs("patch", at_null, run("head", selector))
         assert compare_checks(changed.checks)["incomparable"] == ["selected"]
         assert changed.checks[0].head.status == ("pass" if selector is True else "fail")
+
+
+def test_filtered_counts_detect_missing_duplicate_and_unclassified_records():
+    from marshal_core.review_values import NumericRelationCheck
+
+    usage = {"kind": "usage", "id": 3}
+    body = {"kind": "text"}
+
+    def check(label, rows, *, distinct=False):
+        options = {"distinct": True, "item": "/id"} if distinct else {}
+        return NumericRelationCheck.model_validate(
+            {
+                "id": label,
+                "title": label,
+                "relation": {
+                    "left": {
+                        "count_array": "/events",
+                        "where": {"path": "/kind", "equals": "usage"},
+                        **options,
+                    },
+                    "operator": "==",
+                    "right": "/expected",
+                },
+                "base": {"status": "observed", "value": {"events": [body, usage], "expected": 1}},
+                "head": {"status": "observed", "value": {"events": rows, "expected": 1}},
+            }
+        )
+
+    result = compare_checks(
+        evidence(
+            [
+                check("missing", [body, body]),
+                check("duplicate", [usage, usage]),
+                check("unclassified", [{}, usage]),
+                check("distinct", [body, usage, usage], distinct=True),
+                check("missing-id", [body, {"kind": "usage"}], distinct=True),
+            ]
+        ).checks
+    )
+    assert result["regressions"] == ["missing", "duplicate", "unclassified", "missing-id"]
+    assert "count 0 matching members of 2" in result["comparisons"][0]["head"]["evidence"]
+    assert (
+        'Missing selector field at "/events/0/kind"' in result["comparisons"][2]["head"]["evidence"]
+    )
+    assert (
+        "distinct count 1 from 2 matching members" in result["comparisons"][3]["head"]["evidence"]
+    )
+
+
+def test_filtered_count_selector_changes_definition_in_independent_reports():
+    from marshal_core.review_values import NumericRelation, NumericRelationRunCheck
+
+    def run(rev, selected):
+        return ValueRun(
+            revision=rev,
+            checks=[
+                NumericRelationRunCheck(
+                    id="count",
+                    title="count",
+                    definition_sha256="d" * 64,
+                    relation=NumericRelation(
+                        left={
+                            "count_array": "/events",
+                            "where": {"path": "/kind", "equals": selected},
+                        },
+                        operator="==",
+                        right="/expected",
+                    ),
+                    observation=ObservedValue(value={"events": [{"kind": None}], "expected": 1}),
+                )
+            ],
+        )
+
+    base = run("base", None)
+    assert merge_value_runs("patch", base, run("head", None)).checks[0].head.status == "pass"
+    result = merge_value_runs("patch", base, run("head", False))
+    assert compare_checks(result.checks)["incomparable"] == ["count"]
+    assert result.checks[0].head.status == "fail"

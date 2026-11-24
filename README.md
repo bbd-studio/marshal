@@ -315,6 +315,12 @@ element must have the selected field. Empty arrays count as zero. Compare the le
 against the distinct count to require uniqueness. Distinct counts identify the first
 repeated pair by JSON pointer.
 
+Put a selector inside the count operand, for example
+`{"count_array":"/events","where":{"path":"/kind","equals":"usage"}}`, to count matching records.
+Compare that count with an expected count from the same output to detect missing or repeated
+events. Unrelated records must still have the selector field. A count with no matches is zero.
+If you also select an `item` field or use `distinct`, those checks apply to matching records.
+
 Use `{"extreme":"max","array":"/samples","item":"/bytes"}` to check a peak against a limit.
 Use `"min"` for the lowest value, and omit `item` when the array contains numbers directly.
 Every selected member must be a finite number, and the array must be nonempty. The evidence

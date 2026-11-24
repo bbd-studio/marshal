@@ -260,6 +260,27 @@ class NumericArraySum(BaseModel):
         return _validate_relation_pointer(pointer)
 
 
+class NumericRelationSelector(BaseModel):
+    """Select elements by exact equality to a scalar JSON field."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: str
+    equals: str | int | float | bool | None
+
+    @field_validator("path")
+    @classmethod
+    def validate_pointer(cls, pointer: str) -> str:
+        return _validate_relation_pointer(pointer)
+
+    @field_validator("equals")
+    @classmethod
+    def validate_scalar(cls, value):
+        if isinstance(value, float) and not isfinite(value):
+            raise ValueError("selector value must be finite")
+        return value
+
+
 class NumericArrayCount(BaseModel):
     """Count array members, optionally by distinct JSON value."""
 
@@ -268,6 +289,7 @@ class NumericArrayCount(BaseModel):
     count_array: str
     distinct: bool = False
     item: str = ""
+    where: NumericRelationSelector | None = None
 
     @field_validator("count_array", "item")
     @classmethod
@@ -291,27 +313,6 @@ class NumericArrayExtreme(BaseModel):
 
 
 NumericOperand = str | NumericSum | NumericArraySum | NumericArrayCount | NumericArrayExtreme
-
-
-class NumericRelationSelector(BaseModel):
-    """Select elements by exact equality to a scalar JSON field."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    path: str
-    equals: str | int | float | bool | None
-
-    @field_validator("path")
-    @classmethod
-    def validate_pointer(cls, pointer: str) -> str:
-        return _validate_relation_pointer(pointer)
-
-    @field_validator("equals")
-    @classmethod
-    def validate_scalar(cls, value):
-        if isinstance(value, float) and not isfinite(value):
-            raise ValueError("selector value must be finite")
-        return value
 
 
 class NumericRelation(BaseModel):
@@ -873,7 +874,26 @@ def _relation_value(value):
 def _operand_label(operand: NumericOperand) -> str:
     if isinstance(operand, str):
         return _preview(json.dumps(operand))
+    if isinstance(operand, NumericArrayCount):
+        return _preview(_canonical(operand.model_dump(exclude_none=operand.where is None)))
     return _preview(_canonical(operand.model_dump()))
+
+
+def _matches_selector(item: JsonValue, selector: NumericRelationSelector) -> bool | None:
+    tag = _follow_pointer(item, selector.path)
+    if tag is _MISSING:
+        return None
+    expected = selector.equals
+    if type(tag) is not type(expected):
+        return False
+    return repr(tag) == repr(expected) if isinstance(tag, float) else tag == expected
+
+
+def _missing_selector_evidence(
+    array_path: tuple[str, ...], index: int, selector: NumericRelationSelector
+) -> str:
+    location = _encode_pointer((*array_path, str(index), *_decode_pointer(selector.path)))
+    return f"Missing selector field at {_preview(json.dumps(location))}."
 
 
 def _numeric_array_count(
@@ -882,14 +902,22 @@ def _numeric_array_count(
     array = _follow_pointer(value, operand.count_array)
     if not isinstance(array, list):
         return None, f"expected an array at {operand.count_array!r}, got {_relation_value(array)}"
-    if not operand.distinct and not operand.item:
+    if not operand.distinct and not operand.item and operand.where is None:
         return Fraction(len(array)), f"count {len(array)}"
 
     collection_path = _decode_pointer(operand.count_array)
     item_path = _decode_pointer(operand.item)
     first_indices: dict[str, int] = {}
     duplicate: tuple[int, int] | None = None
+    matched = 0
     for index, item in enumerate(array):
+        if operand.where is not None:
+            selected = _matches_selector(item, operand.where)
+            if selected is None:
+                return None, _missing_selector_evidence(collection_path, index, operand.where)
+            if not selected:
+                continue
+        matched += 1
         member = _follow_pointer(item, operand.item)
         if member is _MISSING:
             location = _encode_pointer((*collection_path, str(index), *item_path))
@@ -905,8 +933,12 @@ def _numeric_array_count(
                 duplicate = (first_index, index)
 
     if not operand.distinct:
-        return Fraction(len(array)), f"count {len(array)}"
-    evidence = f"distinct count {len(first_indices)} from {len(array)} members"
+        detail = f"count {matched}"
+        if operand.where is not None:
+            detail += f" matching members of {len(array)}"
+        return Fraction(matched), detail
+    members = "members" if operand.where is None else "matching members"
+    evidence = f"distinct count {len(first_indices)} from {matched} {members}"
     if duplicate is not None:
         first, second = (
             _preview(json.dumps(_encode_pointer((*collection_path, str(index), *item_path))))
@@ -999,17 +1031,10 @@ def _evaluate_collection(
     matched = 0
     for index, item in enumerate(collection):
         if selector is not None:
-            tag = _follow_pointer(item, selector.path)
-            if tag is _MISSING:
-                location = _encode_pointer(
-                    (*collection_path, str(index), *_decode_pointer(selector.path))
-                )
-                return "fail", f"Missing selector field at {_preview(json.dumps(location))}."
-            if (
-                type(tag) is not type(selector.equals)
-                or tag != selector.equals
-                or (isinstance(tag, float) and repr(tag) != repr(selector.equals))
-            ):
+            selected = _matches_selector(item, selector)
+            if selected is None:
+                return "fail", _missing_selector_evidence(collection_path, index, selector)
+            if not selected:
                 continue
         matched += 1
         status, evidence = _evaluate_relation(item, relation)
@@ -1053,6 +1078,9 @@ def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity
         policy = check.relation.model_dump(exclude_none=True)
         if check.relation.where is not None:
             policy["where"] = check.relation.where.model_dump()
+        for name, operand in (("left", check.relation.left), ("right", check.relation.right)):
+            if isinstance(operand, NumericArrayCount) and operand.where is not None:
+                policy[name]["where"] = operand.where.model_dump()
         identity = [
             "json-numeric-relation-v1",
             seed,
