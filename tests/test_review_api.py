@@ -7,7 +7,9 @@ import pytest
 
 from marshal_core import cli
 from marshal_core.review_api import ChatCompletionsModel, review_patch
-from marshal_core.review_checks import CheckEvidence, compare_checks, junit_check_evidence
+from marshal_core.review_checks import (
+    CheckEvidence, JUnitBaseNotApplicable, compare_checks, junit_check_evidence,
+)
 from marshal_core.review_patch_locations import patch_locations
 from marshal_core.review_patch_units import hunk_units, review_input
 
@@ -171,6 +173,13 @@ def test_executed_checks_preserve_regressions_when_the_provider_fails(monkeypatc
              "head": {**new, "definition_sha256": "b" * 64}},
             {"id": "skipped-head", "title": "Skipped check", "base": old,
              "head": {**new, "status": "skipped"}},
+            {"id": "new-export", "title": "Export drops a row", "head": new,
+             "base": {**old, "status": "not_applicable", "evidence": "no export on base"}},
+            {"id": "new-export-different-definition", "title": "Different export input",
+             "base": {**old, "status": "not_applicable", "evidence": "no export on base"},
+             "head": {**new, "definition_sha256": "b" * 64}},
+            {"id": "same-revision", "title": "Repeated revision", "head": new,
+             "base": {**old, "revision": "head", "status": "not_applicable"}},
         ],
     }
     path = tmp_path / "checks.json"
@@ -180,7 +189,10 @@ def test_executed_checks_preserve_regressions_when_the_provider_fails(monkeypatc
     assert report["status"] == "degraded"
     assert report["findings"] == []
     assert report["checks"]["regressions"] == ["test-value"]
-    assert report["checks"]["incomparable"] == ["changed-input", "skipped-head"]
+    assert report["checks"]["newly_applicable_failures"] == ["new-export"]
+    assert report["checks"]["incomparable"] == [
+        "changed-input", "skipped-head", "new-export-different-definition", "same-revision",
+    ]
 
 
 def test_reject_check_evidence_bound_to_a_different_patch():
@@ -224,7 +236,7 @@ def test_missing_trace_is_distinct_from_reported_empty_trace():
     assert len(result["findings"]) == 1
 
 
-def test_checks_junit_pairs_results_without_treating_missing_cases_as_failures(tmp_path, capsys):
+def test_checks_junit_pairs_results_and_requires_explicit_new_applicability(tmp_path, capsys):
     patch = tmp_path / "change.diff"
     patch.write_text(PATCH)
     old = tmp_path / "base.xml"
@@ -233,22 +245,45 @@ def test_checks_junit_pairs_results_without_treating_missing_cases_as_failures(t
       <testcase classname="bench" name="regression"/>
       <testcase classname="bench" name="removed"/>
       <testcase classname="bench" name="start_error"><error/></testcase>
+      <testcase classname="bench" name="skipped"><skipped/></testcase>
     </testsuite>""")
     new.write_text("""<testsuites xmlns="urn:junit"><testsuite>
       <testcase classname="bench" name="regression"><failure message="lost the first row"/></testcase>
       <testcase classname="bench" name="added"><failure/></testcase>
       <testcase classname="bench" name="start_error"/>
+      <testcase classname="bench" name="new_supported"><failure message="wrong result"/></testcase>
+      <testcase classname="bench" name="skipped"><failure/></testcase>
     </testsuite></testsuites>""")
+    declaration = tmp_path / "applicability.json"
+    declaration.write_text(json.dumps([
+        {"classname": "bench", "name": "new_supported", "reason": "Introduced by the patch"},
+    ]))
     assert cli.main(["checks-junit", str(patch), "--base-report", str(old),
                      "--head-report", str(new), "--base-revision", "base", "--head-revision",
-                     "head", "--definition-sha256", "a" * 64]) == 0
+                     "head", "--definition-sha256", "a" * 64,
+                     "--base-not-applicable", str(declaration)]) == 0
     evidence = CheckEvidence.model_validate_json(capsys.readouterr().out)
     assert evidence.patch_sha256 == sha256(PATCH.encode()).hexdigest()
     statuses = {row["title"]: row["status"] for row in compare_checks(evidence.checks)["comparisons"]}
     assert statuses == {"bench::added": "incomparable", "bench::regression": "regression",
-                        "bench::removed": "incomparable", "bench::start_error": "incomparable"}
+                        "bench::removed": "incomparable", "bench::start_error": "incomparable",
+                        "bench::skipped": "incomparable",
+                        "bench::new_supported": "newly_applicable_failure"}
     regression = next(check for check in evidence.checks if check.title == "bench::regression")
     assert "lost the first row" in regression.head.evidence
+    added = next(check for check in evidence.checks if check.title == "bench::new_supported")
+    assert "Introduced by the patch" in added.base.evidence
+
+
+def test_junit_rejects_applicability_declarations_that_conflict_with_reports():
+    base = b'<testsuite><testcase name="recorded"/><testcase name="error"><error/></testcase></testsuite>'
+    head = b'<testsuite><testcase name="recorded"/><testcase name="error"/></testsuite>'
+    for name, expected in (("recorded", "contradicts"), ("error", "contradicts"), ("typo", "missing head")):
+        with pytest.raises(ValueError, match=expected):
+            junit_check_evidence(PATCH, base, head, base_revision="base", head_revision="head",
+                                 definition_sha256="a" * 64, base_not_applicable=[
+                                     JUnitBaseNotApplicable(name=name, reason="new check"),
+                                 ])
 
 
 def test_junit_duplicate_ids_fail_before_results_are_paired():

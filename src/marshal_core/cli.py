@@ -291,13 +291,19 @@ def cmd_review_api(a) -> int:
 
 
 def cmd_checks_junit(a) -> int:
-    from marshal_core.review_checks import junit_check_evidence
+    from pydantic import TypeAdapter
+    from marshal_core.review_checks import JUnitBaseNotApplicable, junit_check_evidence
 
     diff = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
+    base_not_applicable = ()
+    if a.base_not_applicable:
+        base_not_applicable = TypeAdapter(list[JUnitBaseNotApplicable]).validate_json(
+            Path(a.base_not_applicable).read_bytes(),
+        )
     evidence = junit_check_evidence(
         diff, Path(a.base_report).read_bytes(), Path(a.head_report).read_bytes(),
         base_revision=a.base_revision, head_revision=a.head_revision,
-        definition_sha256=a.definition_sha256,
+        definition_sha256=a.definition_sha256, base_not_applicable=base_not_applicable,
     )
     return _emit(evidence.model_dump())
 
@@ -1017,6 +1023,8 @@ def build_parser() -> argparse.ArgumentParser:
     junit.add_argument("--head-revision", required=True)
     junit.add_argument("--definition-sha256", required=True,
                        help="hash identifying the shared test definitions, inputs and configuration")
+    junit.add_argument("--base-not-applicable",
+                       help="JSON array declaring tests for capabilities unavailable on base")
     junit.set_defaults(func=cmd_checks_junit)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")

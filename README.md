@@ -165,9 +165,13 @@ were returned. The comparisons are model predictions and can guide executable ch
 Use `--checks evidence.json` to include results from tests already run on base and head. The JSON
 contains the diff's `patch_sha256` and a `checks` array. Each comparison has an `id`, a `title`,
 and `base` and `head` observations. Each observation has a `revision`, a `definition_sha256`
-covering the test, inputs and configuration, a `status` of `pass`, `fail`, `skipped` or `error`,
-and an `evidence` reference or summary. A comparable pass on base and failure on head is
+covering the test, inputs and configuration, a `status` of `pass`, `fail`, `skipped`, `error` or
+`not_applicable`, and an `evidence` reference or summary. A comparable pass on base and failure on head is
 reported under `checks.regressions`. The check records stay in the local report.
+
+Use a base status of `not_applicable` when a check covers a capability that is unavailable on
+base. Record the reason in its `evidence`. A matching check that fails on head appears under
+`checks.newly_applicable_failures`.
 
 For CI systems that already produce JUnit XML, `checks-junit` prepares the evidence file.
 Supply a digest for the shared test definition, inputs, environment and configuration.
@@ -181,6 +185,12 @@ python -m marshal_core.cli checks-junit change.diff \
 
 Tests are paired by classname and name. Missing, skipped and setup-error cases are reported as
 incomparable. Run each CI matrix separately if its reports reuse the same test names.
+
+Pass `--base-not-applicable checks.json` to declare checks for capabilities unavailable on base.
+The file contains an array of objects with `classname`, `name` and `reason`. `classname` may be
+omitted if the tests have no classname. The declaration must identify a test in the head report
+that was skipped or absent on base. For example, the file can contain
+`[{"classname":"export","name":"preserves_dates","reason":"CSV export is introduced by this patch"}]`.
 
 Use `plan-test-inputs` to select cases from an explicit JSON field-to-values map for an existing
 functional test. It prioritizes uncovered individual values and then uncovered pairs within the
