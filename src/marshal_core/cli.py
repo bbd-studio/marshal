@@ -342,11 +342,12 @@ def cmd_checks_repeat(a) -> int:
 
 
 def cmd_python_boundaries(a) -> int:
-    from marshal_core.review_python_boundaries import python_numeric_boundaries
+    from marshal_core.review_python_boundaries import python_numeric_boundaries, python_numeric_comparison_pairs
 
     source = sys.stdin.read() if a.source == "-" else Path(a.source).read_text(encoding="utf-8")
     fields = json.loads(Path(a.fields).read_text(encoding="utf-8"))
-    return _emit(python_numeric_boundaries(source, a.function, fields))
+    discover = python_numeric_comparison_pairs if a.comparison_pairs else python_numeric_boundaries
+    return _emit(discover(source, a.function, fields))
 
 
 def cmd_plan_test_inputs(a) -> int:
@@ -1158,6 +1159,8 @@ def build_parser() -> argparse.ArgumentParser:
     python_boundaries.add_argument("source", help="Python source path or - for stdin")
     python_boundaries.add_argument("function", help="function name or qualified method name")
     python_boundaries.add_argument("fields", help="JSON map of test input names to Python expressions")
+    python_boundaries.add_argument("--comparison-pairs", action="store_true",
+                                   help="emit compared field pairs in place of literal cutoffs")
     python_boundaries.set_defaults(func=cmd_python_boundaries)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")

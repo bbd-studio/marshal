@@ -61,3 +61,62 @@ def test_source_cutoff_validation_and_ambiguous_bodies():
         )
         == {}
     )
+
+
+def test_comparison_pairs_accept_chains_lengths_and_attribute_paths(tmp_path, capsys):
+    from marshal_core.review_python_boundaries import python_numeric_comparison_pairs
+
+    code = """
+class Rules:
+    def choose(self, items, low, cap):
+        if low < len(items) <= cap:
+            return True
+        if self.limit > len(items):
+            return True
+        if cap >= len(items):
+            return True
+        if low is not cap:
+            return False
+        if cap - 1 > low:
+            return False
+        return low < low
+"""
+    mapping = {"size": "len(items)", "lo": "low", "ceiling": "cap", "limit": "self.limit"}
+    expected = [["ceiling", "size"], ["limit", "size"], ["lo", "size"]]
+    assert python_numeric_comparison_pairs(code, "Rules.choose", mapping) == expected
+    source, fields = tmp_path / "src.py", tmp_path / "fields.json"
+    source.write_text(code)
+    fields.write_text(json.dumps(mapping))
+    assert (
+        main(["python-boundaries", str(source), "Rules.choose", str(fields), "--comparison-pairs"])
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == expected
+
+
+def test_comparison_pairs_skip_rebound_parameters_and_other_scopes():
+    from marshal_core.review_python_boundaries import python_numeric_comparison_pairs
+
+    source = """
+def choose(amount, capacity, heads, ceiling):
+    if conditional():
+        amount = 0
+    def wrapper():
+        return heads < amount
+    try:
+        pass
+    except RuntimeError as ceiling:
+        return ceiling
+    local = get_limit()
+    return amount < capacity and heads < ceiling and local <= capacity
+"""
+    bindings = {
+        "size": "amount",
+        "capacity": "capacity",
+        "heads": "heads",
+        "ceiling": "ceiling",
+        "runtime_limit": "local",
+    }
+    assert python_numeric_comparison_pairs(source, "choose", bindings) == [
+        ["capacity", "runtime_limit"]
+    ]

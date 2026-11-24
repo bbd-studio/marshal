@@ -407,10 +407,16 @@ Use `python-boundaries source.py PackageClass.method fields.json` to generate th
 a supplied Python function or method. The fields file maps plan field names to names, attribute
 paths, or lengths, such as `{"count":"n","batch_size":"len(items)"}`. This command parses source
 without executing it. It recognizes literal comparisons, truthiness guards, length-related
-presence checks and constant indexing. Runtime thresholds and alias relationships require caller
-input. Pass its JSON output to `--numeric-boundaries`; the planner still needs the test domain
-and any permitted integer ranges. Python callers can use
+presence checks and constant indexing. Pass its JSON output to `--numeric-boundaries`; the
+planner still needs the test domain and any permitted integer ranges. Python callers can use
 `marshal_core.review_python_boundaries.python_numeric_boundaries`.
+
+For a cutoff provided by a second runtime value, bind both expressions and use
+`python-boundaries --comparison-pairs`. Pass the resulting field pairs to
+`plan-test-inputs --comparison-pairs` to prioritize nearby combinations. The extractor compares
+the bound syntax directly, and skips operands rooted in formal parameters that were reassigned
+or deleted in the function. Bind a derived local expression only when your harness can supply it
+or account for how it is derived. Python callers can use `python_numeric_comparison_pairs`.
 
 Use `plan-test-pairs` when two inputs should differ only in one field. The variants file is a JSON
 object such as `{"field":"encoding","reference":"plain","candidate":"alias"}`. Both values must

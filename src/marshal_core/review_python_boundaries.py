@@ -23,7 +23,7 @@ def _parse(source, *, expression=False):
         raise ValueError(f"invalid Python syntax at line {error.lineno}: {error.msg}") from error
 
 
-def _function_body(tree: ast.Module, name: str) -> list[ast.stmt]:
+def _find_function(tree: ast.Module, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
     path = name.split(".")
     if any(not segment.isidentifier() for segment in path):
         raise ValueError("function name must be a dotted Python identifier")
@@ -33,8 +33,9 @@ def _function_body(tree: ast.Module, name: str) -> list[ast.stmt]:
         matches = [node for node in body if isinstance(node, kind) and node.name == segment]
         if len(matches) != 1:
             raise ValueError(f"expected exactly one definition for {name!r}")
-        body = matches[0].body
-    return body
+        target = matches[0]
+        body = target.body
+    return target
 
 
 def _number(node):
@@ -65,18 +66,10 @@ def _truthiness_terms(node):
         yield node
 
 
-def python_numeric_boundaries(
-    source: str, function: str, fields: dict[str, str]
-) -> dict[str, list[int | float]]:
-    """Return cutoff hints for explicit numeric value and sequence length bindings.
-
-    Bindings are names, attribute paths, or len() of either. The function reads
-    simple comparisons, truthiness guards, and constant indexing. The caller
-    supplies the finite test domain and verifies the observed behavior.
-    """
+def _field_bindings(fields):
     if not isinstance(fields, dict) or not fields:
         raise ValueError("fields must be a non-empty map of input names to Python expressions")
-    expressions, lengths = {}, {}
+    expressions, lengths, roots = {}, {}, {}
     for field, expression in fields.items():
         if not isinstance(field, str) or not field.strip() or not isinstance(expression, str):
             raise ValueError("field names and expressions must be non-empty strings")
@@ -96,9 +89,24 @@ def python_numeric_boundaries(
             root = root.value
         if not isinstance(root, ast.Name):
             raise ValueError("field expressions must be names, attributes, or len() of those")
-        expressions.setdefault(ast.unparse(node), []).append(field)
+        expression_key = ast.unparse(node)
+        expressions.setdefault(expression_key, []).append(field)
+        roots[expression_key] = root.id
         if length_binding:
             lengths.setdefault(ast.unparse(target), []).append(field)
+    return expressions, lengths, roots
+
+
+def python_numeric_boundaries(
+    source: str, function: str, fields: dict[str, str]
+) -> dict[str, list[int | float]]:
+    """Return cutoff hints for explicit numeric value and sequence length bindings.
+
+    Bindings are names, attribute paths, or len() of either. The function reads
+    simple comparisons, truthiness guards, and constant indexing. The caller
+    supplies the finite test domain and verifies the observed behavior.
+    """
+    expressions, lengths, _ = _field_bindings(fields)
 
     found: dict[str, dict[int | float, None]] = {}
 
@@ -117,7 +125,7 @@ def python_numeric_boundaries(
         ):
             add(lengths, left, 0)
 
-    for node in _nodes(_function_body(_parse(source), function)):
+    for node in _nodes(_find_function(_parse(source), function).body):
         if isinstance(node, ast.Compare):
             for left, op, right in zip([node.left, *node.comparators], node.ops, node.comparators):
                 boundary(left, op, right)
@@ -131,3 +139,39 @@ def python_numeric_boundaries(
             if type(index) is int:
                 add(lengths, node.value, index if index >= 0 else -index - 1)
     return {field: sorted(found[field]) for field in sorted(found)}
+
+
+def python_numeric_comparison_pairs(
+    source: str, function: str, fields: dict[str, str]
+) -> list[list[str]]:
+    """Find two bound expressions compared directly in the same function."""
+    expressions, _, roots = _field_bindings(fields)
+    target = _find_function(_parse(source), function)
+    nodes = list(_nodes(target.body))
+    args = target.args
+    parameters = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    parameters.update(arg.arg for arg in (args.vararg, args.kwarg) if arg is not None)
+    modified = {
+        node.id
+        for node in nodes
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+    }
+    modified.update(
+        node.name for node in nodes if isinstance(node, ast.ExceptHandler) and node.name
+    )
+    rerouted = parameters & modified
+
+    pairs = set()
+    for node in nodes:
+        if not isinstance(node, ast.Compare):
+            continue
+        for left, op, right in zip([node.left, *node.comparators], node.ops, node.comparators):
+            if not isinstance(op, _NUMERIC_OPERATORS):
+                continue
+            a, b = ast.unparse(left), ast.unparse(right)
+            if a == b or roots.get(a) in rerouted or roots.get(b) in rerouted:
+                continue
+            for reference in expressions.get(a, ()):
+                for candidate in expressions.get(b, ()):
+                    pairs.add(tuple(sorted((reference, candidate))))
+    return [list(pair) for pair in sorted(pairs)]
