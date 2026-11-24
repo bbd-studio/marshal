@@ -300,6 +300,13 @@ Object keys are compared in sorted order. Boolean, integer and decimal observati
 For failures, the report shows the first differing location as a JSON pointer and the values there.
 In an ordered trace, the first pointer segment gives the zero-based step index.
 
+Use `"select_items":{"path":"/kind","equals":"callback"}` when the root array contains
+several types of events. Marshal compares the selected entries in order, including their
+occurrence counts. Every entry needs the selector field. You can also use `item_fields` to
+compare only particular fields of each selected entry. Differences identify their original
+array positions. This works for expected-value checks, path-equivalence checks and independent
+reports.
+
 Set `"unordered": true` on an expected-value or path-equivalence check when both outputs
 are arrays whose contract defines membership and occurrence counts. Marshal compares the root
 array by item counts and reports missing and extra items. Nested array order and JSON types

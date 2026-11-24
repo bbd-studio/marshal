@@ -93,6 +93,29 @@ class _CheckIdentity(BaseModel):
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
+class NumericRelationSelector(BaseModel):
+    """Select elements by exact equality to a scalar JSON field."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: str
+    equals: str | int | float | bool | None
+
+    @field_validator("path")
+    @classmethod
+    def validate_pointer(cls, pointer: str) -> str:
+        if not _is_pointer(pointer, root_allowed=True):
+            raise ValueError("selector path must be a JSON pointer")
+        return pointer
+
+    @field_validator("equals")
+    @classmethod
+    def validate_scalar(cls, value):
+        if isinstance(value, float) and not isfinite(value):
+            raise ValueError("selector value must be finite")
+        return value
+
+
 class _ValueCheckIdentity(_CheckIdentity):
     absolute_tolerance: AbsoluteTolerance = None
     absolute_tolerances_at: dict[str, FieldTolerance] = Field(default_factory=dict)
@@ -103,6 +126,7 @@ class _ValueCheckIdentity(_CheckIdentity):
     null_equals_missing_at: list[str] = Field(default_factory=list)
     item_fields: list[str] = Field(default_factory=list)
     candidate_subset: bool = False
+    select_items: NumericRelationSelector | None = None
 
     @field_validator("absolute_tolerances_at", "relative_tolerances_at")
     @classmethod
@@ -153,6 +177,17 @@ class _ValueCheckIdentity(_CheckIdentity):
 
     @model_validator(mode="after")
     def validate_order_mode(self):
+        if self.select_items is not None and (
+            self.unordered
+            or self.candidate_subset
+            or self.unordered_paths
+            or self.allow_extra_fields_at
+            or self.null_equals_missing_at
+            or self.absolute_tolerance is not None
+            or self.absolute_tolerances_at
+            or self.relative_tolerances_at
+        ):
+            raise ValueError("select_items can only combine with item_fields")
         if self.candidate_subset and self.unordered:
             raise ValueError("candidate_subset already compares items without regard to order")
         if self.candidate_subset and (
@@ -219,6 +254,7 @@ class _ExpectedExceptionCheck(_ValueCheckIdentity):
             or self.null_equals_missing_at
             or self.item_fields
             or self.candidate_subset
+            or self.select_items is not None
         ):
             raise ValueError("value comparison options do not apply to expected exceptions")
         return self
@@ -248,27 +284,6 @@ class NumericSum(BaseModel):
     @classmethod
     def validate_fields(cls, paths: list[str]) -> list[str]:
         return sorted(map(_validate_relation_pointer, paths))
-
-
-class NumericRelationSelector(BaseModel):
-    """Select elements by exact equality to a scalar JSON field."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    path: str
-    equals: str | int | float | bool | None
-
-    @field_validator("path")
-    @classmethod
-    def validate_pointer(cls, pointer: str) -> str:
-        return _validate_relation_pointer(pointer)
-
-    @field_validator("equals")
-    @classmethod
-    def validate_scalar(cls, value):
-        if isinstance(value, float) and not isfinite(value):
-            raise ValueError("selector value must be finite")
-        return value
 
 
 class NumericArraySum(BaseModel):
@@ -606,7 +621,7 @@ def _compare(
     left_label: str,
     right_label: str,
 ) -> tuple[str, str]:
-    if check.item_fields or check.candidate_subset:
+    if check.item_fields or check.candidate_subset or check.select_items is not None:
         return _compare_arrays(reference, candidate, check, left_label, right_label)
     if check.unordered and isinstance(reference, list) and isinstance(candidate, list):
         return _compare_unordered(reference, candidate, right_label)
@@ -704,6 +719,7 @@ def _compare_outcomes(
     if (
         check.item_fields
         or check.candidate_subset
+        or check.select_items is not None
         or not isinstance(expected, ExceptionSpec)
         or not isinstance(observed, RaisedValue)
         or expected.exception_type != observed.exception_type
@@ -807,13 +823,27 @@ def _follow_pointer(value, pointer):
     return value
 
 
-def _project_array_fields(value: JsonValue, pointers: list[str], label: str) -> list[JsonValue]:
+def _project_array_fields(
+    value: JsonValue, pointers: list[str], label: str,
+    selector: NumericRelationSelector | None = None,
+) -> tuple[list[JsonValue], Sequence[int]]:
     if not isinstance(value, list):
         raise ValueError(f"{label} must be an array for item comparison.")
-    if not pointers:
-        return value
+    if not pointers and selector is None:
+        return value, range(len(value))
     projected: list[JsonValue] = []
+    positions = []
     for index, item in enumerate(value):
+        if selector is not None:
+            selected = _matches_selector(item, selector)
+            if selected is None:
+                raise ValueError(f"{label}. {_missing_selector_evidence((), index, selector)}")
+            if not selected:
+                continue
+            positions.append(index)
+        if not pointers:
+            projected.append(item)
+            continue
         fields = {}
         for pointer in pointers:
             member = _follow_pointer(item, pointer)
@@ -824,7 +854,7 @@ def _project_array_fields(value: JsonValue, pointers: list[str], label: str) -> 
                 )
             fields[pointer] = member
         projected.append(fields)
-    return projected
+    return projected, positions if selector is not None else range(len(projected))
 
 
 def _compare_array_subset(
@@ -851,8 +881,12 @@ def _compare_arrays(
     right_label: str,
 ) -> tuple[str, str]:
     try:
-        left = _project_array_fields(reference, check.item_fields, left_label)
-        right = _project_array_fields(candidate, check.item_fields, right_label)
+        left, left_indices = _project_array_fields(
+            reference, check.item_fields, left_label, check.select_items
+        )
+        right, right_indices = _project_array_fields(
+            candidate, check.item_fields, right_label, check.select_items
+        )
     except ValueError as exc:
         return "fail", str(exc)
     if check.candidate_subset:
@@ -861,15 +895,28 @@ def _compare_arrays(
         return _compare_unordered(left, right, f"{right_label} projected")
     difference = _first_difference(left, right)
     if difference is None:
+        if check.select_items is not None:
+            return "pass", f"{right_label} matched all {len(left)} selected array items in order."
         return (
             "pass",
             f"{right_label} matched the selected fields in all {len(left)} array items in order.",
         )
     path, before, after = difference
-    if len(path) >= 2:
+    if check.item_fields and len(path) >= 2:
         position, field, *remainder = path
         path = (position, *_decode_pointer(field), *remainder)
-    return "fail", _difference_evidence((path, before, after), left_label, right_label)
+    details = _difference_evidence((path, before, after), left_label, right_label)
+    if check.select_items is not None:
+        index = int(path[0])
+        positions = []
+        for indices, label in ((left_indices, left_label), (right_indices, right_label)):
+            if index < len(indices):
+                original = _encode_pointer((str(indices[index]), *path[1:]))
+                positions.append(f"{label} original path {_preview(json.dumps(original))}.")
+            else:
+                positions.append(f"{label} has no item at the selected position.")
+        details = "Selected items. " + details + " " + " ".join(positions)
+    return "fail", details
 
 
 def _is_finite_number(value):
@@ -1178,8 +1225,10 @@ def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity
         _validate_tolerance_reference(
             value, check.absolute_tolerances_at.keys() | check.relative_tolerances_at.keys()
         )
-        if check.item_fields or check.candidate_subset:
-            value = _project_array_fields(value, check.item_fields, "Expected")
+        if check.item_fields or check.candidate_subset or check.select_items is not None:
+            value, _ = _project_array_fields(
+                value, check.item_fields, "Expected", check.select_items
+            )
         if (check.unordered or check.candidate_subset) and isinstance(value, list):
             value = sorted(value, key=_canonical)
         if check.unordered_paths or check.allow_extra_fields_at or check.null_equals_missing_at:
@@ -1215,6 +1264,8 @@ def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity
         key.append({"item_fields": check.item_fields})
     if check.candidate_subset:
         key.append({"candidate_subset": True})
+    if check.select_items is not None:
+        key.append({"select_items": check.select_items.model_dump()})
     return sha256(_canonical(key).encode()).hexdigest()
 
 

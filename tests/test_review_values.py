@@ -1283,6 +1283,74 @@ def test_item_field_fingerprint_ignores_unselected_data_only():
     ]
 
 
+def test_selected_array_items_preserve_order_counts_and_original_locations():
+    first = {"kind": "transfer", "result/id": 1}
+    second = {"kind": "transfer", "result/id": 2}
+    log = {"kind": "diagnostic"}
+    contract = [first, second]
+
+    def check(name, rows):
+        return ValueCheck(
+            id=name, title=name, expected=contract,
+            select_items={"path": "/kind", "equals": "transfer"},
+            item_fields=["/result~1id"],
+            base=ObservedValue(value=[log, first, log, second]),
+            head=ObservedValue(value=rows),
+        )
+
+    result = evidence([
+        check("different-logs", [first, second, log]),
+        check("reordered", [log, log, second, first]),
+        check("duplicate", [first, log, second, log, second]),
+        check("lost", [first, log]),
+        check("unclassified", [first, {"result/id": 2}]),
+        check("missing-field", [first, log, {"kind": "transfer"}]),
+    ])
+    assert compare_checks(result.checks)["regressions"] == [
+        "reordered", "duplicate", "lost", "unclassified", "missing-field",
+    ]
+    assert 'Observed original path "/2/result~1id"' in result.checks[1].head.evidence
+    assert 'Observed original path "/4"' in result.checks[2].head.evidence
+    assert "Observed has no item at the selected position" in result.checks[3].head.evidence
+    assert 'Missing selector field at "/1/kind"' in result.checks[4].head.evidence
+    assert 'missing selected field at "/2/result~1id"' in result.checks[5].head.evidence
+
+
+def test_selected_array_items_work_without_projection_and_bind_selector_in_reports():
+    selected = {"kind": None, "body": {"left": [1]}}
+    unrelated = {"kind": False}
+    ignore = {"path": "/kind", "equals": None}
+
+    def run(revision, selector, expected):
+        return ValueRun(revision=revision, checks=[
+            ValueRunCheck(
+                id="stream", title="stream", definition_sha256="b" * 64,
+                expected=expected, select_items=selector,
+                observation=ObservedValue(value=[unrelated, selected]),
+            ),
+        ])
+
+    base = run("base", ignore, [selected])
+    head = run("head", ignore, [unrelated, selected])
+    stable = merge_value_runs("patch", base, head)
+    assert compare_checks(stable.checks)["incomparable"] == []
+    assert stable.checks[0].head.status == "pass"
+    changed = run("head", {**ignore, "equals": False}, [unrelated, selected])
+    assert compare_checks(merge_value_runs("patch", base, changed).checks)["incomparable"] == ["stream"]
+
+    reference = ObservedValue(value=[selected, unrelated])
+    same = PathObservations(reference=reference, candidate=reference)
+    mismatch = PathObservations(reference=reference, candidate=ObservedValue(value=[
+        unrelated, {"kind": None, "body": {"left": [2]}},
+    ]))
+    pair = EquivalenceCheck(
+        id="paths", title="paths", base=same, head=mismatch, select_items=ignore,
+    )
+    report = evidence([pair])
+    assert compare_checks(report.checks)["regressions"] == ["paths"]
+    assert 'Candidate original path "/1/body/left/0"' in report.checks[0].head.evidence
+
+
 def test_candidate_subset_accepts_partial_batches_but_requires_membership_and_multiplicity():
     allowed = [{"id": 1}, {"id": 1}, {"id": 2}]
 
