@@ -64,6 +64,25 @@ class JUnitBaseNotApplicable(BaseModel):
     reason: str = Field(min_length=1)
 
 
+def combine_check_evidence(diff: str, reports: Sequence[CheckEvidence]) -> CheckEvidence:
+    """Combine independent check sources for one patch and revision pair."""
+    digest = sha256(diff.encode()).hexdigest()
+    checks: dict[str, CheckComparison] = {}
+    revisions: tuple[str, str] | None = None
+    for report in reports:
+        if report.patch_sha256 != digest:
+            raise ValueError("the check evidence refers to a different patch")
+        for check in report.checks:
+            pair = check.base.revision, check.head.revision
+            if pair[0] == pair[1] or (revisions is not None and revisions != pair):
+                raise ValueError("combined check evidence must use the same distinct base and head revisions")
+            revisions = pair
+            if check.id in checks and checks[check.id] != check:
+                raise ValueError(f"conflicting combined check ID {check.id!r}")
+            checks.setdefault(check.id, check)
+    return CheckEvidence(patch_sha256=digest, checks=list(checks.values()))
+
+
 def compare_checks(comparisons: list[CheckComparison]) -> dict:
     """Identity covers the check and its inputs, toolchain and configuration."""
     if len({check.id for check in comparisons}) != len(comparisons):

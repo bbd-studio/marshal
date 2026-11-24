@@ -382,3 +382,67 @@ def test_hunk_plan_preserves_a_mode_only_section():
     mode_change = "diff --git a/tool b/tool\nold mode 100644\nnew mode 100755\n"
     limit = len(review_input(PATCH, ""))
     assert hunk_units(PATCH + mode_change, "", limit) == [PATCH, mode_change]
+
+
+def test_review_cli_combines_independent_checks_in_one_model_run(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MARSHAL_API_KEY", "test-key")
+    monkeypatch.setenv("MARSHAL_MODEL", "test-model")
+    monkeypatch.setenv("MARSHAL_API_BASE_URL", "https://review.example/v1")
+    monkeypatch.setattr("sys.stdin", StringIO(PATCH))
+    requests = []
+
+    def respond(url, **kwargs):
+        requests.append(kwargs["json"])
+        assert json.loads(kwargs["json"]["messages"][1]["content"]) == {"patch": PATCH, "related_source": ""}
+        response = reply([])
+        response.request = httpx.Request("POST", url)
+        return response
+
+    monkeypatch.setattr(httpx, "post", respond)
+    first = junit_check_evidence(
+        PATCH, b'<testsuite><testcase name="repeat"/></testsuite>',
+        b'<testsuite><testcase name="repeat"><failure message="wrong count"/></testcase></testsuite>',
+        base_revision="base", head_revision="head", definition_sha256="a" * 64,
+    )
+    retained = first.checks[0].model_copy(update={
+        "id": "existing", "base": first.checks[0].base.model_copy(update={"status": "fail"}),
+    })
+    second = first.model_copy(update={"checks": [first.checks[0], retained]})
+    paths = [tmp_path / "a.json", tmp_path / "b.json"]
+    for path, report in zip(paths, (first, second)):
+        path.write_text(report.model_dump_json())
+
+    assert cli.main(["review-api", "-", "--lens", "correctness", "--checks", str(paths[0]),
+                     "--checks", str(paths[1])]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert len(requests) == 1
+    assert report["checks"]["regressions"] == [first.checks[0].id]
+    assert report["checks"]["persistent_failures"] == ["existing"]
+    assert len(report["checks"]["comparisons"]) == 2
+
+
+@pytest.mark.parametrize("fault, reason", [
+    ("patch", "different patch"),
+    ("revision", "same distinct base and head revisions"),
+    ("same-revision", "same distinct base and head revisions"),
+    ("id", "conflicting combined check ID"),
+])
+def test_invalid_combined_evidence_is_rejected_before_model_calls(fault, reason):
+    evidence = junit_check_evidence(
+        PATCH, b'<testsuite><testcase name="test"/></testsuite>', b'<testsuite><testcase name="test"/></testsuite>',
+        base_revision="base", head_revision="head", definition_sha256="a" * 64,
+    )
+    invalid = evidence.model_copy(deep=True)
+    if fault == "patch":
+        invalid.patch_sha256 = "b" * 64
+    elif fault in ("revision", "same-revision"):
+        invalid.checks[0].head.revision = "base" if fault == "same-revision" else "other"
+    else:
+        invalid.checks[0].head.status = "fail"
+
+    class UnexpectedModel:
+        def complete(self, *args):
+            raise AssertionError("invalid evidence must not reach the model")
+
+    with pytest.raises(ValueError, match=reason):
+        review_patch(PATCH, UnexpectedModel(), checks=[evidence, invalid])

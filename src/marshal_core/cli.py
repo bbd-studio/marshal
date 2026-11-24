@@ -279,7 +279,8 @@ def cmd_review_api(a) -> int:
         return _fail("set MARSHAL_API_KEY and supply a model and API base URL")
     patch = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
     context = Path(a.context).read_text(encoding="utf-8") if a.context else ""
-    checks = CheckEvidence.model_validate_json(Path(a.checks).read_bytes()) if a.checks else None
+    reports = [CheckEvidence.model_validate_json(Path(path).read_bytes()) for path in a.checks or ()]
+    checks = reports[0] if len(reports) == 1 else reports or None
     result = review_patch(
         patch, ChatCompletionsModel(name, base_url, key, disable_thinking=a.disable_thinking),
         context=context, lenses=tuple(a.lens or LENSES), max_input_chars=a.max_input_chars,
@@ -1173,7 +1174,7 @@ def build_parser() -> argparse.ArgumentParser:
     api = sub.add_parser("review-api", help="review a supplied patch with an API-key model")
     api.add_argument("diff", help="unified diff path or - for stdin")
     api.add_argument("--context", help="optional source excerpts")
-    api.add_argument("--checks", help="optional JSON base/head check comparisons")
+    api.add_argument("--checks", action="append", help="JSON base/head check comparisons; may be repeated")
     api.add_argument("--model", help="model ID (defaults to MARSHAL_MODEL)")
     api.add_argument("--base-url", help="Chat Completions base URL (defaults to MARSHAL_API_BASE_URL)")
     api.add_argument("--lens", action="append", choices=tuple(LENSES),

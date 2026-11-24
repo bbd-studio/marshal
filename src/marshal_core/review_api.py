@@ -1,5 +1,6 @@
 """Host-independent, advisory review of supplied functional changes."""
 
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
@@ -11,7 +12,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from marshal_core.review import aggregate_review
-from marshal_core.review_checks import CheckEvidence, compare_checks
+from marshal_core.review_checks import CheckEvidence, combine_check_evidence, compare_checks
 from marshal_core.review_patch_locations import patch_location_status, patch_locations
 from marshal_core.review_patch_units import file_sections, hunk_units, review_input
 
@@ -222,7 +223,8 @@ def _run_lens(model: ReviewModel, lens: str, user: str, max_tokens: int, trace: 
 def review_patch(diff: str, model: ReviewModel, *, context: str = "",
                  lenses: tuple[str, ...] = tuple(LENSES), max_input_chars: int = 95_000,
                  max_output_tokens: int = 4_700, scope: str = "patch", max_calls: int = 12,
-                 checks: CheckEvidence | None = None, trace_edge_cases: bool = False) -> dict:
+                 checks: CheckEvidence | Sequence[CheckEvidence] | None = None,
+                 trace_edge_cases: bool = False) -> dict:
     """Run independent perspectives on a caller-supplied patch and optional source excerpts."""
     if not lenses or len(set(lenses)) != len(lenses) or any(lens not in LENSES for lens in lenses):
         raise ValueError("provide distinct supported review lenses")
@@ -233,6 +235,8 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     if not diff.strip():
         raise ValueError("the patch is empty")
     patch_sha256 = sha256(diff.encode()).hexdigest()
+    if checks is not None and not isinstance(checks, CheckEvidence):
+        checks = combine_check_evidence(diff, checks)
     if checks is not None and checks.patch_sha256 != patch_sha256:
         raise ValueError("the check evidence refers to a different patch")
     check_results = compare_checks(checks.checks) if checks is not None else None

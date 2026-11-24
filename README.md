@@ -169,6 +169,12 @@ covering the test, inputs and configuration, a `status` of `pass`, `fail`, `skip
 `not_applicable`, and an `evidence` reference or summary. A comparable pass on base and failure on head is
 reported under `checks.regressions`. The check records stay in the local report.
 
+Repeat `--checks` to include independent evidence files in one review, or pass a sequence of
+`CheckEvidence` objects to `review_patch`. The files must refer to the same diff and distinct
+base and head revisions. Identical checks with the same ID appear once. Conflicting IDs or
+revision pairs fail before the reviewer API is called. Use `combine_check_evidence` to produce
+a reusable combined JSON report without running a review.
+
 Use a base status of `not_applicable` when a check covers a capability that is unavailable on
 base. Record the reason in its `evidence`. A matching check that fails on head appears under
 `checks.newly_applicable_failures`.
