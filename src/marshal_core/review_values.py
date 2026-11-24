@@ -1,5 +1,6 @@
 """Turn observed JSON values into patch-bound functional check evidence."""
 
+from collections import Counter
 from collections.abc import Sequence
 from fractions import Fraction
 from hashlib import sha256
@@ -35,6 +36,7 @@ class _ValueCheckIdentity(BaseModel):
     id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     absolute_tolerance: AbsoluteTolerance = None
+    unordered: bool = False
 
 
 class ValueCheck(_ValueCheckIdentity):
@@ -150,34 +152,63 @@ def _within_tolerance(reference: JsonValue, candidate: JsonValue, tolerance: flo
     return abs(Fraction(str(reference)) - Fraction(str(candidate))) <= Fraction(str(tolerance))
 
 
+def _multiset(values: list[JsonValue]) -> Counter[str]:
+    return Counter(map(_canonical, values))
+
+
+def _compare_unordered(
+    reference: list[JsonValue], candidate: list[JsonValue], right_label: str
+) -> tuple[str, str]:
+    left, right = _multiset(reference), _multiset(candidate)
+    if left == right:
+        return "pass", f"{right_label} matched all {left.total()} array items by count."
+
+    differences = []
+    for label, items in (("missing", left - right), ("extra", right - left)):
+        if items:
+            first = min(items)
+            differences.append(
+                f"{items.total()} {label} items (first value {_preview(first)}, count {items[first]})."
+            )
+    return "fail", f"{right_label} array has " + " ".join(differences)
+
+
+def _compare(
+    reference: JsonValue,
+    candidate: JsonValue,
+    check: _ValueCheckIdentity,
+    left_label: str,
+    right_label: str,
+) -> tuple[str, str]:
+    if check.unordered and isinstance(reference, list) and isinstance(candidate, list):
+        return _compare_unordered(reference, candidate, right_label)
+
+    left, right = _canonical(reference), _canonical(candidate)
+    tolerance = check.absolute_tolerance
+    approximate = left != right and _within_tolerance(reference, candidate, tolerance)
+    if left == right or approximate:
+        evidence = f"{left_label} {_preview(left)}. {right_label} {_preview(right)}."
+        if approximate:
+            evidence += f" Absolute tolerance {tolerance} satisfied."
+        return "pass", evidence
+
+    evidence = _difference_evidence(reference, candidate, left_label, right_label)
+    if tolerance is not None:
+        evidence += f" Absolute tolerance {tolerance} applies to matching scalar numeric types."
+    return "fail", evidence
+
+
 def _observe(
     observed: ValueObservation,
     expected: JsonValue,
-    expected_json: str,
     revision: str,
     definition: str,
-    tolerance: float | None = None,
+    check: _ValueCheckIdentity,
 ) -> CheckObservation:
     if isinstance(observed, ObservedValue):
-        encoded = _canonical(observed.value)
-        approximate = encoded != expected_json and _within_tolerance(
-            expected, observed.value, tolerance
-        )
-        if encoded == expected_json or approximate:
-            status = "pass"
-            evidence = f"Expected {_preview(expected_json)}. Observed {_preview(encoded)}."
-            if approximate:
-                evidence += f" Absolute tolerance {tolerance} satisfied."
-        else:
-            status = "fail"
-            evidence = _difference_evidence(expected, observed.value, "Expected", "Observed")
-            if tolerance is not None:
-                evidence += (
-                    f" Absolute tolerance {tolerance} applies to matching scalar numeric types."
-                )
+        status, evidence = _compare(expected, observed.value, check, "Expected", "Observed")
     else:
-        status = observed.status
-        evidence = observed.evidence
+        status, evidence = observed.status, observed.evidence
     return CheckObservation(
         revision=revision,
         definition_sha256=definition,
@@ -190,30 +221,13 @@ def _observe_paths(
     paths: PathObservations,
     revision: str,
     definition: str,
-    tolerance: float | None = None,
+    check: _ValueCheckIdentity,
 ) -> CheckObservation:
     reference, candidate = paths.reference, paths.candidate
     if isinstance(reference, ObservedValue) and isinstance(candidate, ObservedValue):
-        reference_value, candidate_value = _canonical(reference.value), _canonical(candidate.value)
-        approximate = reference_value != candidate_value and _within_tolerance(
-            reference.value, candidate.value, tolerance
+        status, evidence = _compare(
+            reference.value, candidate.value, check, "Reference", "Candidate"
         )
-        if reference_value == candidate_value or approximate:
-            status = "pass"
-            evidence = (
-                f"Reference {_preview(reference_value)}. Candidate {_preview(candidate_value)}."
-            )
-            if approximate:
-                evidence += f" Absolute tolerance {tolerance} satisfied."
-        else:
-            status = "fail"
-            evidence = _difference_evidence(
-                reference.value, candidate.value, "Reference", "Candidate"
-            )
-            if tolerance is not None:
-                evidence += (
-                    f" Absolute tolerance {tolerance} applies to matching scalar numeric types."
-                )
     else:
         missing = [
             (name, item)
@@ -232,15 +246,21 @@ def _observe_paths(
 
 
 def _definition(
-    seed: str, identifier: str, expected_json: str | None = None, *, tolerance: float | None = None
+    seed: str, check: ValueCheck | EquivalenceCheck | ValueRunCheck | EquivalenceRunCheck
 ) -> str:
-    key = (
-        ["json-path-equivalence-v1", seed, identifier]
-        if expected_json is None
-        else ["json-value-v1", seed, identifier, expected_json]
-    )
-    if tolerance is not None:
-        key.append({"absolute_tolerance": tolerance})
+    if isinstance(check, (ValueCheck, ValueRunCheck)):
+        expected = (
+            "[" + ",".join(sorted(map(_canonical, check.expected))) + "]"
+            if check.unordered and isinstance(check.expected, list)
+            else _canonical(check.expected)
+        )
+        key = ["json-value-v1", seed, check.id, expected]
+    else:
+        key = ["json-path-equivalence-v1", seed, check.id]
+    if check.absolute_tolerance is not None:
+        key.append({"absolute_tolerance": check.absolute_tolerance})
+    if check.unordered:
+        key.append({"unordered": True})
     return sha256(_canonical(key).encode()).hexdigest()
 
 
@@ -260,20 +280,13 @@ def value_check_evidence(
 
     comparisons = []
     for check in checks:
-        tolerance = check.absolute_tolerance
+        definition = _definition(definition_sha256, check)
         if isinstance(check, EquivalenceCheck):
-            definition = _definition(definition_sha256, check.id, tolerance=tolerance)
-            base = _observe_paths(check.base, base_revision, definition, tolerance)
-            head = _observe_paths(check.head, head_revision, definition, tolerance)
+            base = _observe_paths(check.base, base_revision, definition, check)
+            head = _observe_paths(check.head, head_revision, definition, check)
         else:
-            expected = _canonical(check.expected)
-            definition = _definition(definition_sha256, check.id, expected, tolerance=tolerance)
-            base = _observe(
-                check.base, check.expected, expected, base_revision, definition, tolerance
-            )
-            head = _observe(
-                check.head, check.expected, expected, head_revision, definition, tolerance
-            )
+            base = _observe(check.base, check.expected, base_revision, definition, check)
+            head = _observe(check.head, check.expected, head_revision, definition, check)
         comparisons.append(
             CheckComparison(
                 id=check.id,
@@ -290,25 +303,12 @@ def _run_observations(report: ValueRun) -> dict[str, tuple[str, CheckObservation
     for check in report.checks:
         if check.id in entries:
             raise ValueError(f"duplicate check ID {check.id!r} in revision {report.revision!r}")
+        definition = _definition(check.definition_sha256, check)
         if isinstance(check, EquivalenceRunCheck):
-            definition = _definition(
-                check.definition_sha256, check.id, tolerance=check.absolute_tolerance
-            )
-            observation = _observe_paths(
-                check.paths, report.revision, definition, check.absolute_tolerance
-            )
+            observation = _observe_paths(check.paths, report.revision, definition, check)
         else:
-            expected = _canonical(check.expected)
-            definition = _definition(
-                check.definition_sha256, check.id, expected, tolerance=check.absolute_tolerance
-            )
             observation = _observe(
-                check.observation,
-                check.expected,
-                expected,
-                report.revision,
-                definition,
-                check.absolute_tolerance,
+                check.observation, check.expected, report.revision, definition, check
             )
         entries[check.id] = check.title, observation
     return entries

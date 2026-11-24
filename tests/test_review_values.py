@@ -400,3 +400,84 @@ def test_tolerance_requires_a_positive_finite_number(invalid):
             head=ObservedValue(value=0.0),
             absolute_tolerance=invalid,
         )
+
+
+def test_unordered_arrays_keep_duplicates_nested_order_and_types():
+    checks = [
+        pair("permutation", [2, 1, 1], [2, 1, 1], [1, 2, 1]),
+        pair("counts", [2, 1, 1], [2, 1, 1], [1, 2, 2]),
+        pair("nested-order", [[1, 2], {"a": 1}], [[1, 2], {"a": 1}], [{"a": 1}, [2, 1]]),
+        pair("types", [True, 1], [True, 1], [1.0, 1]),
+        pair("different-root", [], [], {"a": 1}),
+    ]
+    options = {"unordered": True}
+    unordered = evidence([check.model_copy(update=options) for check in checks])
+    assert compare_checks(unordered.checks)["regressions"] == [check.id for check in checks[1:]]
+    assert "matched all 3 array items by count" in unordered.checks[0].head.evidence
+    assert "missing items (first value 1, count 1)" in unordered.checks[1].head.evidence
+    assert "extra items (first value 2, count 1)" in unordered.checks[1].head.evidence
+    assert evidence(checks[:1]).checks[0].head.status == "fail"
+
+
+def test_unordered_independent_reports_bind_item_counts_and_policy():
+    def run(revision, expected, observed, unordered=True):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                ValueRunCheck(
+                    id="members",
+                    title="Members",
+                    definition_sha256="a" * 64,
+                    unordered=unordered,
+                    expected=expected,
+                    observation=ObservedValue(value=observed),
+                )
+            ],
+        )
+
+    old = run("base", [2, 1, 1], [1, 2, 1])
+    new = run("head", [1, 1, 2], [1, 2])
+    match = merge_value_runs("patch", old, new)
+    assert (match.checks[0].base.status, match.checks[0].head.status) == ("pass", "fail")
+    assert compare_checks(match.checks)["regressions"] == ["members"]
+
+    for changed in (
+        run("head", [2, 2, 1], [1, 2, 2]),
+        run("head", [2, 1, 1], [2, 1, 1], unordered=False),
+    ):
+        assert compare_checks(merge_value_runs("patch", old, changed).checks)["incomparable"] == [
+            "members"
+        ]
+
+
+def test_unordered_paths_in_paired_and_independent_reports():
+    both = EquivalenceCheck(
+        id="paths",
+        title="Paths",
+        unordered=True,
+        base=PathObservations(
+            reference=ObservedValue(value=["a", "b"]), candidate=ObservedValue(value=["b", "a"])
+        ),
+        head=PathObservations(
+            reference=ObservedValue(value=["a", "b"]), candidate=ObservedValue(value=["a", "a"])
+        ),
+    )
+
+    def run(revision, paths):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                EquivalenceRunCheck(
+                    id=both.id,
+                    title=both.title,
+                    unordered=True,
+                    definition_sha256="a" * 64,
+                    paths=paths,
+                )
+            ],
+        )
+
+    paired = evidence([both])
+    assert merge_value_runs("patch", run("base", both.base), run("head", both.head)) == paired
+    assert compare_checks(paired.checks)["regressions"] == ["paths"]
+    assert "Candidate array" in paired.checks[0].head.evidence

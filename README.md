@@ -217,14 +217,19 @@ Use `checks-values` for tests that capture return values, output sequences or st
 An expected-value entry declares an `id`, `title`, `expected` and the `base` and `head`
 observations. An observed result uses `{"status":"observed","value":...}`. For an unavailable
 observation, supply a status of `skipped`, `error`, or `not_applicable` with an `evidence` string.
-Results use exact JSON value comparison. Array order and string whitespace are significant.
+By default, results use exact JSON value comparison. Array order and string whitespace are significant.
 Object keys are compared in sorted order. Boolean, integer and decimal observations are distinct.
 For failures, the report shows the first differing location as a JSON pointer and the values there.
 In an ordered trace, the first pointer segment gives the zero-based step index.
 
+Set `"unordered": true` on an expected-value or path-equivalence check when both outputs
+are arrays whose contract defines membership and occurrence counts. Marshal compares the root
+array by item counts and reports missing and extra items. Nested array order and JSON types
+remain significant. For independent `checks-value-runs` artifacts, the same expected items may
+appear in different orders. A change to the comparison mode makes the definitions incomparable.
+
 For a scalar whose contract allows rounding, set a positive `absolute_tolerance` on that check.
-Marshal applies it to two integers or two decimal values. Types, strings, arrays and objects
-continue to use exact comparison. Record the tolerance in both reports when using
+Marshal applies it to two integers or two decimal values. The tolerance applies only to scalar numbers of the same type. Record the tolerance in both reports when using
 `checks-value-runs`. A tolerance change makes the definitions incomparable.
 
 ```bash
