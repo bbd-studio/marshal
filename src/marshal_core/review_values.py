@@ -203,11 +203,26 @@ class NumericArraySum(BaseModel):
         return _validate_relation_pointer(pointer)
 
 
-NumericOperand = str | NumericSum | NumericArraySum
+class NumericArrayCount(BaseModel):
+    """Count array members, optionally by distinct JSON value."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    count_array: str
+    distinct: bool = False
+    item: str = ""
+
+    @field_validator("count_array", "item")
+    @classmethod
+    def validate_pointer(cls, pointer: str) -> str:
+        return _validate_relation_pointer(pointer)
+
+
+NumericOperand = str | NumericSum | NumericArraySum | NumericArrayCount
 
 
 class NumericRelation(BaseModel):
-    """Compare numeric fields or exact sums of numeric fields."""
+    """Compare numeric fields, exact sums, or array counts."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -644,10 +659,52 @@ def _operand_label(operand: NumericOperand) -> str:
     return _preview(_canonical(operand.model_dump()))
 
 
+def _numeric_array_count(
+    value: JsonValue, operand: NumericArrayCount
+) -> tuple[Fraction | None, str]:
+    array = _follow_pointer(value, operand.count_array)
+    if not isinstance(array, list):
+        return None, f"expected an array at {operand.count_array!r}, got {_relation_value(array)}"
+    if not operand.distinct and not operand.item:
+        return Fraction(len(array)), f"count {len(array)}"
+
+    collection_path = _decode_pointer(operand.count_array)
+    item_path = _decode_pointer(operand.item)
+    first_indices: dict[str, int] = {}
+    duplicate: tuple[int, int] | None = None
+    for index, item in enumerate(array):
+        member = _follow_pointer(item, operand.item)
+        if member is _MISSING:
+            location = _encode_pointer((*collection_path, str(index), *item_path))
+            return None, f"missing member at {_preview(json.dumps(location))}"
+        if operand.distinct:
+            try:
+                key = _canonical(member)
+            except ValueError:
+                location = _encode_pointer((*collection_path, str(index), *item_path))
+                return None, f"invalid JSON member at {_preview(json.dumps(location))}"
+            first_index = first_indices.setdefault(key, index)
+            if first_index != index and duplicate is None:
+                duplicate = (first_index, index)
+
+    if not operand.distinct:
+        return Fraction(len(array)), f"count {len(array)}"
+    evidence = f"distinct count {len(first_indices)} from {len(array)} members"
+    if duplicate is not None:
+        first, second = (
+            _preview(json.dumps(_encode_pointer((*collection_path, str(index), *item_path))))
+            for index in duplicate
+        )
+        evidence += f", first repeated value at {first} and {second}"
+    return Fraction(len(first_indices)), evidence
+
+
 def _numeric_operand(value: JsonValue, operand: NumericOperand) -> tuple[Fraction | None, str]:
     if isinstance(operand, str):
         item = _follow_pointer(value, operand)
         return (Fraction(str(item)) if _is_finite_number(item) else None, _relation_value(item))
+    if isinstance(operand, NumericArrayCount):
+        return _numeric_array_count(value, operand)
     if isinstance(operand, NumericSum):
         items = ((path, _follow_pointer(value, path)) for path in operand.sum)
     else:

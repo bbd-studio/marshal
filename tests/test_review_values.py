@@ -1077,3 +1077,68 @@ def test_collection_relation_binds_scoping_without_changing_legacy_definitions()
     assert compare_checks(merge_value_runs("patch", a, run("head", None, one)).checks)[
         "incomparable"
     ] == ["r"]
+
+
+def test_array_counts_check_projected_uniqueness_and_report_duplicate_paths():
+    from marshal_core.review_values import NumericRelation, NumericRelationCheck
+
+    relation = NumericRelation(
+        left={"count_array": "/pool~1items"},
+        operator="==",
+        right={"count_array": "/pool~1items", "item": "/key~0", "distinct": True},
+    )
+
+    def check(name, items):
+        return NumericRelationCheck(
+            id=name,
+            title=name,
+            relation=relation,
+            base=ObservedValue(value={"pool/items": [{"key~": True}, {"key~": 1}]}),
+            head=ObservedValue(value={"pool/items": items}),
+        )
+
+    result = evidence(
+        [
+            check("duplicate", [{"key~": {"b": 2, "a": 1}}, {"key~": {"a": 1, "b": 2}}]),
+            check("missing", [{"key~": None}, {}]),
+            check("empty", []),
+            check("wrong_shape", {}),
+        ]
+    )
+    assert compare_checks(result.checks)["regressions"] == ["duplicate", "missing", "wrong_shape"]
+    assert 'first repeated value at "/pool~1items/0/key~0" and "/pool~1items/1/key~0"' in (
+        result.checks[0].head.evidence
+    )
+    assert 'missing member at "/pool~1items/1/key~0"' in result.checks[1].head.evidence
+    assert "distinct count 0" in result.checks[2].head.evidence
+
+
+def test_array_count_definitions_distinguish_length_from_distinct_count():
+    from marshal_core.review_values import NumericRelation, NumericRelationRunCheck
+
+    def run(revision, distinct):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                NumericRelationRunCheck(
+                    id="count",
+                    title="count",
+                    definition_sha256="b" * 64,
+                    relation=NumericRelation(
+                        for_each="",
+                        left={"count_array": "/items", "distinct": distinct},
+                        operator="==",
+                        right="/expected",
+                    ),
+                    observation=ObservedValue(value=[{"items": [2, 2], "expected": 2}]),
+                )
+            ],
+        )
+
+    base = run("base", False)
+    head = run("head", True)
+    result = merge_value_runs("patch", base, head)
+    assert compare_checks(result.checks)["incomparable"] == ["count"]
+    assert result.checks[0].base.status == "pass"
+    assert result.checks[0].head.status == "fail"
+    assert 'Relation failed at "/0"' in result.checks[0].head.evidence

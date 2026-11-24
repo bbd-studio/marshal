@@ -259,8 +259,14 @@ Either operand may be a sum. Give `{"sum":["/cached","/uncached"]}` to add named
 the array contains numbers directly. An empty array sums to zero. Every stated term must
 resolve to a finite number, and repeating a named path adds that value again.
 
+Use `{"count_array":"/items"}` for the array length or add `"distinct":true` to count
+distinct JSON values. Add `"item":"/id"` to count by a field in each element. Every
+element must have the selected field. Empty arrays count as zero. Compare the length
+against the distinct count to require uniqueness. Distinct counts identify the first
+repeated pair by JSON pointer.
+
 Add `"for_each":"/pools"` inside a relation to check every element of an array. Operand pointers
-then start at each element, including the pointers inside sums. A failure reports the first
+then start at each element, including the pointers inside sums and counts. A failure reports the first
 failing element's JSON pointer. A missing collection or a value of another type fails the check.
 An empty array satisfies the per-element relation.
 
