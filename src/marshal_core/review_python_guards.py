@@ -1,4 +1,4 @@
-"""Suggest bounded input combinations for changes to Python branch guards."""
+"""Suggest bounded input combinations for Python guards and local assignments."""
 
 import ast
 from collections import defaultdict
@@ -27,6 +27,20 @@ def _guard_bodies(source, function):
     return guards
 
 
+def _assignment_values(source, function):
+    assignments = defaultdict(list)
+    for node in _find_function(_parse(source), function).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            target = node.target
+        else:
+            continue
+        if isinstance(target, ast.Name):
+            assignments[target.id].append(node.value)
+    return assignments
+
+
 def _literal(node):
     return isinstance(node, ast.Constant) and (
         node.value is None or type(node.value) in (bool, str)
@@ -45,16 +59,34 @@ def _operand(node, expressions):
     return None
 
 
-def _predicate(node, expressions):
-    if isinstance(node, ast.BoolOp):
-        predicates = [_predicate(value, expressions) for value in node.values]
-        if any(predicate is None for predicate in predicates):
+def _short_circuit(row, operands, stop_on_truthy):
+    for evaluate in operands[:-1]:
+        value = evaluate(row)
+        if bool(value) == stop_on_truthy:
+            return value
+    return operands[-1](row)
+
+
+def _expression(node, expressions):
+    if isinstance(node, ast.IfExp):
+        condition = _expression(node.test, expressions)
+        body = _expression(node.body, expressions)
+        otherwise = _expression(node.orelse, expressions)
+        if condition is None or body is None or otherwise is None:
             return None
-        fields, evaluate = zip(*predicates)
-        combine = all if isinstance(node.op, ast.And) else any
-        return set().union(*fields), lambda row: combine(test(row) for test in evaluate)
+        return (
+            condition[0] | body[0] | otherwise[0],
+            lambda row: body[1](row) if condition[1](row) else otherwise[1](row),
+        )
+    if isinstance(node, ast.BoolOp):
+        terms = [_expression(value, expressions) for value in node.values]
+        if any(term is None for term in terms):
+            return None
+        fields, evaluate = zip(*terms)
+        stop_on_truthy = isinstance(node.op, ast.Or)
+        return set().union(*fields), lambda row: _short_circuit(row, evaluate, stop_on_truthy)
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-        child = _predicate(node.operand, expressions)
+        child = _expression(node.operand, expressions)
         if child is not None:
             fields, evaluate = child
             return fields, lambda row: not evaluate(row)
@@ -74,6 +106,62 @@ def _predicate(node, expressions):
     return _operand(node, expressions)
 
 
+def _changed_inputs(
+    base_source,
+    head_source,
+    function,
+    fields,
+    domain,
+    *,
+    collect,
+    guard,
+    max_combinations,
+):
+    _validate_bounds(domain, 1, max_combinations)
+    values, _ = _index_domain(domain)
+    if prod(map(len, values.values())) > max_combinations:
+        raise ValueError(f"test input domain exceeds max_combinations ({max_combinations})")
+    expressions, _, _ = _field_bindings(fields)
+    if unknown := fields.keys() - domain.keys():
+        raise ValueError(f"input bindings reference unknown fields {sorted(unknown)!r}")
+
+    base = collect(base_source, function)
+    head = collect(head_source, function)
+    targets = {}
+    for identity, after_nodes in head.items():
+        before_nodes = base.get(identity, ())
+        if len(before_nodes) != 1 or len(after_nodes) != 1:
+            continue
+        before, after = before_nodes[0], after_nodes[0]
+        if ast.dump(before) == ast.dump(after):
+            continue
+        a, b = _expression(before, expressions), _expression(after, expressions)
+        if a is None or b is None:
+            continue
+        used = a[0] | b[0]
+        selected = [field for field in values if field in used]
+        if not selected:
+            continue
+        closest = {}
+        for indices in product(*(range(len(values[field])) for field in selected)):
+            row = {field: values[field][index] for field, index in zip(selected, indices)}
+            left, right = a[1](row), b[1](row)
+            if guard:
+                outcome = bool(left), bool(right)
+                if outcome[0] == outcome[1]:
+                    continue
+            else:
+                if _value_key(left) == _value_key(right):
+                    continue
+                outcome = None
+            distance = sum(index != 0 for index in indices)
+            if outcome not in closest or distance < closest[outcome][0]:
+                closest[outcome] = distance, row
+        for _, row in closest.values():
+            targets.setdefault(_value_key(row), row)
+    return list(targets.values())
+
+
 def python_guard_inputs(
     base_source: str,
     head_source: str,
@@ -84,39 +172,35 @@ def python_guard_inputs(
     max_combinations: int = 4096,
 ) -> list[dict[str, object]]:
     """Select a nearby witness in each direction for matched if-guard changes."""
-    _validate_bounds(domain, 1, max_combinations)
-    values, _ = _index_domain(domain)
-    if prod(map(len, values.values())) > max_combinations:
-        raise ValueError(f"test input domain exceeds max_combinations ({max_combinations})")
-    expressions, _, _ = _field_bindings(fields)
-    if unknown := fields.keys() - domain.keys():
-        raise ValueError(f"guard bindings reference unknown fields {sorted(unknown)!r}")
+    return _changed_inputs(
+        base_source,
+        head_source,
+        function,
+        fields,
+        domain,
+        collect=_guard_bodies,
+        guard=True,
+        max_combinations=max_combinations,
+    )
 
-    base = _guard_bodies(base_source, function)
-    head = _guard_bodies(head_source, function)
-    targets = {}
-    for body, after_nodes in head.items():
-        before_nodes = base.get(body, ())
-        if len(before_nodes) != 1 or len(after_nodes) != 1:
-            continue
-        before, after = before_nodes[0], after_nodes[0]
-        if ast.dump(before) == ast.dump(after):
-            continue
-        a, b = _predicate(before, expressions), _predicate(after, expressions)
-        if a is None or b is None:
-            continue
-        used = a[0] | b[0]
-        selected = [field for field in values if field in used]
-        if not selected:
-            continue
-        closest = {}
-        for indices in product(*(range(len(values[field])) for field in selected)):
-            row = {field: values[field][index] for field, index in zip(selected, indices)}
-            left, right = bool(a[1](row)), bool(b[1](row))
-            if left != right:
-                distance = sum(index != 0 for index in indices)
-                if (left, right) not in closest or distance < closest[left, right][0]:
-                    closest[left, right] = distance, row
-        for _, row in closest.values():
-            targets.setdefault(_value_key(row), row)
-    return list(targets.values())
+
+def python_assignment_inputs(
+    base_source: str,
+    head_source: str,
+    function: str,
+    fields: dict[str, str],
+    domain: dict[str, list[object]],
+    *,
+    max_combinations: int = 4096,
+) -> list[dict[str, object]]:
+    """Select a nearby witness per changed assignment to a unique local name."""
+    return _changed_inputs(
+        base_source,
+        head_source,
+        function,
+        fields,
+        domain,
+        collect=_assignment_values,
+        guard=False,
+        max_combinations=max_combinations,
+    )

@@ -484,13 +484,19 @@ order. Keep targets present in the declared test domain and pass the map to
 `plan-test-inputs --isolate-values` to test them with otherwise ordinary inputs. Python callers
 can use `python_string_inputs`.
 
-Use `python-boundaries head.py Class.method fields.json --guard-inputs base.py --guard-domain domain.json`
+Use `python-boundaries head.py Class.method fields.json --guard-inputs base.py --input-domain domain.json`
 to propose combinations where an `if` guard changes truth value. The guarded statements must
 match uniquely in both sources. The checker works with bound truth values, `and`, `or`, `not`,
 equality and identity with `None`, `True` or `False`. It chooses a row near the first declared
 values for each direction of change. Pass the resulting JSON to `plan-test-inputs --priority-cases`.
 These are test inputs. Run the actual callable to establish reachability and behavior. Python
 callers can use `python_guard_inputs` from `marshal_core.review_python_guards`.
+
+Use `--assignment-inputs base.py` with the same domain to compare assigned values. This matches
+unique named assignments directly in the selected function body. It handles nested conditional
+expressions and preserves the operand values returned by `and` and `or`. Bind any external
+symbolic values used by the expression to known domain values, for example an enum constant
+to a one-element domain. Python callers can use `python_assignment_inputs`.
 
 Use `plan-test-pairs` when two inputs should differ only in one field. The variants file is a JSON
 object such as `{"field":"encoding","reference":"plain","candidate":"alias"}`. Both values must
