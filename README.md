@@ -169,6 +169,7 @@ the supplied inputs and per-lens status and token usage. The aggregation groups 
 for triage. A quorum indicates agreement between perspectives. Use behavioral evidence or team
 review to verify the claim. The command exits with status 2 when it returns partial results and
 status 1 when the input or configuration is invalid. Oversize input is reported before a model call.
+Cached input and reasoning token counts are included when the provider reports them.
 
 ## Concept registry & plan gate
 

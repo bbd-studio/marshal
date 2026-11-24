@@ -76,7 +76,9 @@ def test_output_limit_keeps_token_usage():
         assert json.loads(request.content)["enable_thinking"] is False
         return httpx.Response(200, json={
             "choices": [{"finish_reason": "length"}],
-            "usage": {"completion_tokens": 8},
+            "usage": {"completion_tokens": 8,
+                      "prompt_tokens_details": {"cached_tokens": 3},
+                      "completion_tokens_details": {"reasoning_tokens": 7}},
         })
 
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
@@ -85,7 +87,7 @@ def test_output_limit_keeps_token_usage():
         result = review_patch(PATCH, model, lenses=("correctness",), max_output_tokens=8)
     assert result["status"] == "degraded"
     call, = result["calls"]
-    assert call["usage"] == {"completion_tokens": 8}
+    assert call["usage"] == {"completion_tokens": 8, "cached_input_tokens": 3, "reasoning_tokens": 7}
     assert call["error"] == "provider did not complete generation (length)"
 
 
@@ -100,6 +102,18 @@ def test_provider_array_preserves_valid_findings(findings):
     assert result["status"] == "complete"
     assert result["calls"][0]["response_shape"] == "array"
     assert len(result["findings"]) == len(findings)
+
+
+def test_provider_root_cache_count_is_recorded():
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={
+        "choices": [{"finish_reason": "stop", "message": {"content": '{"findings":[]}'}}],
+        "usage": {"prompt_tokens": 12, "prompt_cache_hit_tokens": 8,
+                  "completion_tokens_details": {"reasoning_tokens": None}},
+    }))
+    with httpx.Client(transport=transport) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        result = review_patch(PATCH, model, lenses=("correctness",))
+    assert result["calls"][0]["usage"] == {"prompt_tokens": 12, "cached_input_tokens": 8}
 
 
 def test_file_scope_covers_each_file_and_enforces_planned_call_limit():

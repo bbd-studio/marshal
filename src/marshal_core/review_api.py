@@ -57,6 +57,23 @@ class ReviewModel(Protocol):
     def complete(self, system: str, user: str, max_tokens: int) -> tuple[str, dict]: ...
 
 
+def _usage_metrics(raw: object) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    prompt = raw.get("prompt_tokens_details")
+    completion = raw.get("completion_tokens_details")
+    cached = prompt.get("cached_tokens") if isinstance(prompt, dict) else None
+    if type(cached) is not int or cached < 0:
+        cached = raw.get("prompt_cache_hit_tokens")
+    reasoning = completion.get("reasoning_tokens") if isinstance(completion, dict) else None
+    values = {
+        **{name: raw.get(name) for name in ("prompt_tokens", "completion_tokens", "total_tokens")},
+        "cached_input_tokens": cached,
+        "reasoning_tokens": reasoning,
+    }
+    return {name: value for name, value in values.items() if type(value) is int and value >= 0}
+
+
 class ChatCompletionsModel:
     """Adapter for a provider exposing an OpenAI-compatible chat endpoint."""
 
@@ -98,12 +115,7 @@ class ChatCompletionsModel:
         try:
             data = response.json()
             choice = data["choices"][0]
-            usage = data.get("usage")
-            usage = usage if isinstance(usage, dict) else {}
-            usage = {
-                key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-                if type(usage.get(key)) is int
-            }
+            usage = _usage_metrics(data.get("usage"))
             reason = choice.get("finish_reason")
             if reason != "stop":
                 detail = reason if reason in ("length", "content_filter", "tool_calls") else "unknown"
