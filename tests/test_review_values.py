@@ -7,10 +7,14 @@ from marshal_core.cli import main
 from marshal_core.review_checks import CheckEvidence, compare_checks
 from marshal_core.review_values import (
     EquivalenceCheck,
+    EquivalenceRunCheck,
     ObservedValue,
     PathObservations,
     UnavailableValue,
     ValueCheck,
+    ValueRun,
+    ValueRunCheck,
+    merge_value_runs,
     value_check_evidence,
 )
 
@@ -209,3 +213,112 @@ def test_checks_values_cli_imports_observations_without_model_credentials(
     )
     output = CheckEvidence.model_validate_json(capsys.readouterr().out)
     assert compare_checks(output.checks)["regressions"] == ["legacy", "batch"]
+
+
+def run_value(identifier, expected, value, definition="a" * 64):
+    return ValueRunCheck(
+        id=identifier,
+        title=identifier,
+        expected=expected,
+        definition_sha256=definition,
+        observation=ObservedValue(value=value),
+    )
+
+
+def test_merge_value_runs_preserves_each_definition_and_handles_mixed_check_types():
+    old = ValueRun(
+        revision="base",
+        checks=[
+            run_value("regression", 1, 1),
+            run_value("changed-fixture", 1, 1),
+            run_value("changed-expectation", 1, 1),
+            run_value("changed-kind", None, None),
+        ],
+    )
+    head = ValueRun(
+        revision="head",
+        checks=[
+            run_value("changed-expectation", 2, 1),
+            run_value("changed-fixture", 1, 2, definition="b" * 64),
+            run_value("regression", 1, 2),
+            EquivalenceRunCheck(
+                id="changed-kind",
+                title="Changed check kind",
+                definition_sha256="a" * 64,
+                paths=PathObservations(
+                    reference=ObservedValue(value=None), candidate=ObservedValue(value=0)
+                ),
+            ),
+        ],
+    )
+    merged = merge_value_runs("patch", old, head)
+    compared = compare_checks(merged.checks)
+    assert merged.patch_sha256 == sha256(b"patch").hexdigest()
+    assert compared["regressions"] == ["regression"]
+    assert compared["incomparable"] == ["changed-expectation", "changed-fixture", "changed-kind"]
+    assert merged.checks[-1] == evidence([pair("regression", 1, 1, 2)]).checks[0]
+
+
+def test_merge_missing_report_entries_remains_incomparable():
+    explicit = ValueRunCheck(
+        id="introduced",
+        title="Feature added",
+        definition_sha256="a" * 64,
+        expected=True,
+        observation=UnavailableValue(status="not_applicable", evidence="Feature absent on base"),
+    )
+    before = ValueRun(revision="base", checks=[explicit, run_value("base-only", 1, 1)])
+    after = ValueRun(
+        revision="head",
+        checks=[
+            run_value("introduced", True, False),
+            run_value("head-only", 1, 2),
+        ],
+    )
+    compared = compare_checks(merge_value_runs("patch", before, after).checks)
+    assert compared["newly_applicable_failures"] == ["introduced"]
+    assert compared["incomparable"] == ["base-only", "head-only"]
+    assert compared["regressions"] == []
+
+
+def test_merge_value_runs_rejects_duplicate_ids_and_keeps_same_revision_incomparable():
+    duplicate = ValueRun(
+        revision="base",
+        checks=[
+            run_value("same", 1, 1),
+            run_value(" same ", 1, 1),
+        ],
+    )
+    with pytest.raises(ValueError, match="duplicate check ID"):
+        merge_value_runs("patch", duplicate, ValueRun(revision="head", checks=[]))
+    old = ValueRun(revision="same", checks=[run_value("scope", 1, 1)])
+    head = ValueRun(revision="same", checks=[run_value("scope", 1, 2)])
+    assert compare_checks(merge_value_runs("patch", old, head).checks)["incomparable"] == ["scope"]
+
+
+def test_checks_value_runs_cli(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("MARSHAL_API_KEY", raising=False)
+    patch, base, head = (tmp_path / name for name in ("change.diff", "base.json", "head.json"))
+    patch.write_text("patch", encoding="utf-8")
+    old, new = (
+        ValueRun(revision=rev, checks=[run_value("test", None, None if rev == "base" else 0)])
+        for rev in ("base", "head")
+    )
+    base.write_text(old.model_dump_json(), encoding="utf-8")
+    head.write_text(new.model_dump_json(), encoding="utf-8")
+    assert (
+        main(
+            [
+                "checks-value-runs",
+                str(patch),
+                "--base-report",
+                str(base),
+                "--head-report",
+                str(head),
+            ]
+        )
+        == 0
+    )
+    assert CheckEvidence.model_validate_json(capsys.readouterr().out) == merge_value_runs(
+        "patch", old, new
+    )

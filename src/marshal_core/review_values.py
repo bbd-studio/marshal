@@ -58,6 +58,28 @@ class EquivalenceCheck(_ValueCheckIdentity):
     head: PathObservations
 
 
+class ValueRunCheck(_ValueCheckIdentity):
+    """An expected-value check executed on one revision."""
+
+    definition_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected: JsonValue
+    observation: ValueObservation
+
+
+class EquivalenceRunCheck(_ValueCheckIdentity):
+    """A path comparison executed on one revision."""
+
+    definition_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    paths: PathObservations
+
+
+class ValueRun(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    revision: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    checks: list[ValueRunCheck | EquivalenceRunCheck]
+
+
 def _canonical(value: JsonValue) -> str:
     return json.dumps(
         value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -172,6 +194,15 @@ def _observe_paths(paths: PathObservations, revision: str, definition: str) -> C
     )
 
 
+def _definition(seed: str, identifier: str, expected_json: str | None = None) -> str:
+    key = (
+        ["json-path-equivalence-v1", seed, identifier]
+        if expected_json is None
+        else ["json-value-v1", seed, identifier, expected_json]
+    )
+    return sha256(_canonical(key).encode()).hexdigest()
+
+
 def value_check_evidence(
     diff: str,
     checks: Sequence[ValueCheck | EquivalenceCheck],
@@ -189,16 +220,12 @@ def value_check_evidence(
     comparisons = []
     for check in checks:
         if isinstance(check, EquivalenceCheck):
-            definition = sha256(
-                _canonical(["json-path-equivalence-v1", definition_sha256, check.id]).encode()
-            ).hexdigest()
+            definition = _definition(definition_sha256, check.id)
             base = _observe_paths(check.base, base_revision, definition)
             head = _observe_paths(check.head, head_revision, definition)
         else:
             expected = _canonical(check.expected)
-            definition = sha256(
-                _canonical(["json-value-v1", definition_sha256, check.id, expected]).encode()
-            ).hexdigest()
+            definition = _definition(definition_sha256, check.id, expected)
             base = _observe(check.base, check.expected, expected, base_revision, definition)
             head = _observe(check.head, check.expected, expected, head_revision, definition)
         comparisons.append(
@@ -207,6 +234,56 @@ def value_check_evidence(
                 title=check.title,
                 base=base,
                 head=head,
+            )
+        )
+    return CheckEvidence(patch_sha256=sha256(diff.encode()).hexdigest(), checks=comparisons)
+
+
+def _run_observations(report: ValueRun) -> dict[str, tuple[str, CheckObservation]]:
+    entries = {}
+    for check in report.checks:
+        if check.id in entries:
+            raise ValueError(f"duplicate check ID {check.id!r} in revision {report.revision!r}")
+        if isinstance(check, EquivalenceRunCheck):
+            definition = _definition(check.definition_sha256, check.id)
+            observation = _observe_paths(check.paths, report.revision, definition)
+        else:
+            expected = _canonical(check.expected)
+            definition = _definition(check.definition_sha256, check.id, expected)
+            observation = _observe(
+                check.observation, check.expected, expected, report.revision, definition
+            )
+        entries[check.id] = check.title, observation
+    return entries
+
+
+def merge_value_runs(diff: str, base: ValueRun, head: ValueRun) -> CheckEvidence:
+    """Join separately recorded value checks by ID, preserving each side's definition."""
+    before, after = _run_observations(base), _run_observations(head)
+    comparisons = []
+    for identifier in sorted(before.keys() | after.keys()):
+        old, new = before.get(identifier), after.get(identifier)
+        title, present = new or old
+        comparisons.append(
+            CheckComparison(
+                id=identifier,
+                title=title,
+                base=old[1]
+                if old
+                else CheckObservation(
+                    revision=base.revision,
+                    definition_sha256=present.definition_sha256,
+                    status="skipped",
+                    evidence="Check absent from the base report.",
+                ),
+                head=new[1]
+                if new
+                else CheckObservation(
+                    revision=head.revision,
+                    definition_sha256=present.definition_sha256,
+                    status="skipped",
+                    evidence="Check absent from the head report.",
+                ),
             )
         )
     return CheckEvidence(patch_sha256=sha256(diff.encode()).hexdigest(), checks=comparisons)

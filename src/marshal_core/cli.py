@@ -357,6 +357,15 @@ def cmd_checks_values(a) -> int:
     return _emit(evidence.model_dump())
 
 
+def cmd_checks_value_runs(a) -> int:
+    from marshal_core.review_values import ValueRun, merge_value_runs
+
+    diff = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
+    base, head = (ValueRun.model_validate_json(Path(report).read_bytes())
+                  for report in (a.base_report, a.head_report))
+    return _emit(merge_value_runs(diff, base, head).model_dump())
+
+
 def cmd_review_verify(a) -> int:
     # ③ 对抗式验证二段: 按 skeptic 投票裁决每条发现 (default-to-refute)。
     # --run-id: ⑧ 顺手把每条发现的裁决链落 review trace (不带则行为不变, 纯函数)。
@@ -1074,6 +1083,12 @@ def build_parser() -> argparse.ArgumentParser:
     values.add_argument("--definition-sha256", required=True,
                         help="hash identifying the shared test definitions, inputs and configuration")
     values.set_defaults(func=cmd_checks_values)
+
+    value_runs = sub.add_parser("checks-value-runs", help="join separate base and head value reports")
+    value_runs.add_argument("diff", help="unified diff path or - for stdin")
+    value_runs.add_argument("--base-report", required=True)
+    value_runs.add_argument("--head-report", required=True)
+    value_runs.set_defaults(func=cmd_checks_value_runs)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")
     inputs.add_argument("domain", help="JSON field-to-values map path or - for stdin")

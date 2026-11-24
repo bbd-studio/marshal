@@ -246,6 +246,20 @@ after projecting them to the same output shape.
 The same `checks-values` file can mix path comparisons with expected-value checks. Python callers
 can use `EquivalenceCheck` and `PathObservations` from `marshal_core.review_values`.
 
+If separate jobs record base and head observations, use `checks-value-runs` to join them by check
+ID. Each report is a JSON object with `revision` and `checks`. Each check has `id`, `title` and a
+`definition_sha256` for the probe, inputs and environment from that run. It also has `expected`
+and `observation`, or `paths` for a pair of `reference` and `candidate` observations.
+
+```bash
+python -m marshal_core.cli checks-value-runs change.diff \
+  --base-report base-values.json --head-report head-values.json > evidence.json
+```
+
+Marshal marks changed check definitions and missing observations as incomparable. Record
+`not_applicable` explicitly when the capability is absent. Python callers can use `ValueRun`
+and `merge_value_runs` from `marshal_core.review_values`.
+
 Use `plan-test-inputs` to select cases from an explicit JSON field-to-values map for an existing
 functional test. It prioritizes uncovered individual values and then uncovered pairs within the
 case limit. Field and value order breaks ties. The command runs locally without an API key.
