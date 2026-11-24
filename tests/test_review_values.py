@@ -1760,3 +1760,102 @@ def test_previous_relation_requires_a_collection_and_binds_to_the_rule():
     assert merge_value_runs("patch", base, run("head", True)).checks[0].head.status == "pass"
     drift = merge_value_runs("patch", base, run("head", False))
     assert compare_checks(drift.checks)["incomparable"] == ["range"]
+
+
+def test_grouped_previous_relations_keep_predecessors_for_interleaved_groups():
+    from marshal_core.review_values import NumericRelationCheck
+
+    rows = [
+        {"kind": "event", "request": "a", "rank": 0},
+        {"kind": "event", "request": "b", "rank": 8},
+        {"kind": "info"},
+        {"kind": "event", "request": "a", "rank": 1},
+        {"kind": "event", "request": "b", "rank": 9},
+    ]
+
+    def check(name, records):
+        return NumericRelationCheck.model_validate(
+            {
+                "id": name,
+                "title": name,
+                "relation": {
+                    "for_each": "/events",
+                    "where": {"path": "/kind", "equals": "event"},
+                    "left": "/rank",
+                    "operator": ">=",
+                    "right": "/rank",
+                    "compare_previous": True,
+                    "group_by": "/request",
+                },
+                "base": {"status": "observed", "value": {"events": rows}},
+                "head": {"status": "observed", "value": {"events": records}},
+            }
+        )
+
+    result = compare_checks(
+        evidence(
+            [
+                check("interleaved", rows),
+                check("out-of-order", [*rows[:3], {**rows[3], "rank": -1}, rows[4]]),
+                check("missing-group", [*rows, {"kind": "event", "rank": 10}]),
+                check("object-group", [*rows, {"kind": "event", "rank": 10, "request": {}}]),
+                check(
+                    "typed",
+                    [
+                        {"kind": "event", "rank": 10, "request": 1},
+                        {"kind": "event", "rank": 1, "request": True},
+                        {"kind": "event", "rank": 0, "request": None},
+                    ],
+                ),
+            ]
+        ).checks
+    )
+    assert result["regressions"] == ["out-of-order", "missing-group", "object-group"]
+    assert (
+        'at "/events/3" with previous element "/events/0"'
+        in result["comparisons"][1]["head"]["evidence"]
+    )
+    assert 'scalar group key at "/events/5/request"' in result["comparisons"][2]["head"]["evidence"]
+    assert (
+        "2 consecutive pairs among 4 matching array elements across 2 groups"
+        in (result["comparisons"][0]["head"]["evidence"])
+    )
+    assert "across 3 groups" in result["comparisons"][4]["head"]["evidence"]
+
+
+def test_grouped_previous_policies_bind_to_the_comparison_definition():
+    from marshal_core.review_values import NumericRelation, NumericRelationRunCheck
+
+    with pytest.raises(ValueError, match="group_by requires compare_previous"):
+        NumericRelation(for_each="/events", group_by="/session", left="", operator="==", right="")
+
+    def run(rev, group):
+        return ValueRun(
+            revision=rev,
+            checks=[
+                NumericRelationRunCheck(
+                    id="stream",
+                    title="stream",
+                    definition_sha256="e" * 64,
+                    relation=NumericRelation(
+                        for_each="/events",
+                        compare_previous=True,
+                        group_by=group,
+                        left="/rank",
+                        operator=">=",
+                        right="/rank",
+                    ),
+                    observation=ObservedValue(
+                        value={"events": [{"session": 1, "rank": 4}, {"session": 2, "rank": 1}]}
+                    ),
+                )
+            ],
+        )
+
+    attached = run("base", "/session")
+    assert (
+        merge_value_runs("patch", attached, run("head", "/session")).checks[0].head.status == "pass"
+    )
+    assert compare_checks(merge_value_runs("patch", attached, run("head", None)).checks)[
+        "incomparable"
+    ] == ["stream"]

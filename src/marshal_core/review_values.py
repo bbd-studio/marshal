@@ -326,8 +326,9 @@ class NumericRelation(BaseModel):
     for_each: str | None = None
     where: NumericRelationSelector | None = None
     compare_previous: bool = False
+    group_by: str | None = None
 
-    @field_validator("for_each")
+    @field_validator("for_each", "group_by")
     @classmethod
     def validate_collection(cls, pointer: str | None) -> str | None:
         return _validate_relation_pointer(pointer) if pointer is not None else None
@@ -338,6 +339,8 @@ class NumericRelation(BaseModel):
             raise ValueError("numeric relation where requires for_each")
         if self.compare_previous and self.for_each is None:
             raise ValueError("numeric relation compare_previous requires for_each")
+        if self.group_by is not None and not self.compare_previous:
+            raise ValueError("numeric relation group_by requires compare_previous")
         return self
 
     @field_validator("left", "right")
@@ -1034,7 +1037,9 @@ def _evaluate_collection(
     collection_path = _decode_pointer(pointer)
     selector = relation.where
     matched = 0
-    previous: tuple[int, JsonValue] | None = None
+    previous: dict[str, tuple[int, JsonValue]] = {}
+    group_by = relation.group_by
+    group_path = _decode_pointer(group_by) if group_by is not None else ()
     for index, item in enumerate(collection):
         if selector is not None:
             selected = _matches_selector(item, selector)
@@ -1046,8 +1051,20 @@ def _evaluate_collection(
         right_value = item
         previous_index = None
         if relation.compare_previous:
-            prior = previous
-            previous = index, item
+            group_key = ""
+            if group_by is not None:
+                group = _follow_pointer(item, group_by)
+                if not (
+                    group is None or isinstance(group, (bool, str)) or _is_finite_number(group)
+                ):
+                    location = _encode_pointer((*collection_path, str(index), *group_path))
+                    return (
+                        "fail",
+                        f"Expected a scalar group key at {_preview(json.dumps(location))}.",
+                    )
+                group_key = _canonical(group)
+            prior = previous.get(group_key)
+            previous[group_key] = index, item
             if prior is None:
                 continue
             previous_index, right_value = prior
@@ -1062,10 +1079,11 @@ def _evaluate_collection(
                 )
             return "fail", f"Relation failed at {_preview(json.dumps(location))}. {evidence}"
     if relation.compare_previous:
+        grouped = f" across {len(previous)} groups" if group_by is not None else ""
         return (
             "pass",
-            f"Relation held for {max(0, matched - 1)} consecutive pairs among {matched} "
-            f"matching array elements at {_preview(json.dumps(pointer))}.",
+            f"Relation held for {matched - len(previous)} consecutive pairs among {matched} "
+            f"matching array elements{grouped} at {_preview(json.dumps(pointer))}.",
         )
     if selector is not None:
         return (

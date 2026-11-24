@@ -342,6 +342,10 @@ left operand with the previous matching element's right operand. For example, us
 for both operands and `">="` to check nondecreasing order across a stream. Fewer than two matches
 produce no pairs. A failure identifies both array elements.
 
+Add `"group_by":"/request_id"` with `compare_previous` to compare records within each group
+when streams interleave. Matching elements must contain a scalar JSON group key. Each group
+has its own predecessor, and a failure reports the original array positions.
+
 When the tested operation raises, record
 `{"status":"raised","exception_type":"ValueError","message":"optional text"}`.
 For a check that expects an exception, provide `expected_exception` in place of `expected`.
