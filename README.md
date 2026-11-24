@@ -667,6 +667,12 @@ planner evaluates no application code. Run the actual callable to check earlier
 returns and other runtime dependencies. Python callers can use
 `python_guard_path_inputs`.
 
+Use `--changed-branch-inputs base.py` when the statements inside a branch change
+and its enclosing conditions stay the same. The planner matches unique
+`if`/ `else` paths and proposes a nearby declared input for each changed body.
+Execute those inputs on both revisions to verify the resulting behavior.
+Python callers can use `python_changed_branch_inputs`.
+
 Use `--assignment-inputs base.py` with the same domain to compare assigned values. This matches
 unique named assignments directly in the selected function body. It handles nested conditional
 expressions and preserves the operand values returned by `and` and `or`. Bind any external

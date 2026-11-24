@@ -99,6 +99,43 @@ def rewrite(self, key):
     ]
 
 
+def test_changed_branch_inputs_reach_nested_code_and_else_edits(tmp_path, capsys):
+    from marshal_core.review_python_guards import python_changed_branch_inputs, python_guard_path_inputs
+
+    base = '''
+def process(images):
+    if images is not None:
+        if len(images) > 0:
+            return "old"
+    else:
+        return "missing"
+    return "skip"
+'''
+    head = base.replace('"old"', '"new"').replace('"missing"', '"still missing"')
+    fields = {"images": "images"}
+    domain = {"images": [[], None, ["pixel"]]}
+    expected = [{"images": ["pixel"]}, {"images": None}]
+    assert python_guard_path_inputs(base, head, "process", fields, domain) == []
+    assert python_changed_branch_inputs(base, head, "process", fields, domain) == expected
+    a, b, bindings, data = (tmp_path / name for name in ("base.py", "head.py", "fields.json", "domain.json"))
+    for file, content in ((a, base), (b, head), (bindings, json.dumps(fields)), (data, json.dumps(domain))):
+        file.write_text(content)
+    assert main(["python-boundaries", str(b), "process", str(bindings),
+                 "--changed-branch-inputs", str(a), "--input-domain", str(data)]) == 0
+    assert json.loads(capsys.readouterr().out) == expected
+
+
+def test_changed_branch_inputs_omit_ambiguous_and_unbound_paths():
+    from marshal_core.review_python_guards import python_changed_branch_inputs
+
+    base = 'def run(x):\n    if x:\n        print("first")\n    if x:\n        return "old"\n'
+    head = base.replace('"old"', '"new"')
+    assert python_changed_branch_inputs(base, head, "run", {"x": "x"}, {"x": [False, True]}) == []
+    base = base.replace("if x:\n        print", "if x and external():\n        print")
+    head = base.replace('"first"', '"second"')
+    assert python_changed_branch_inputs(base, head, "run", {"x": "x"}, {"x": [False, True]}) == []
+
+
 def test_guard_inputs_cover_both_directions_and_guard_against_ambiguous_bodies():
     base = 'def choose(mode, tag):\n    if tag is not None and mode == "legacy": return 1\n'
     head = 'def choose(mode, tag):\n    if tag is not None and mode == "new": return 1\n'

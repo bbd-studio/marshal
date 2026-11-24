@@ -360,18 +360,21 @@ def cmd_python_boundaries(a) -> int:
 
     source = sys.stdin.read() if a.source == "-" else Path(a.source).read_text(encoding="utf-8")
     fields = json.loads(Path(a.fields).read_text(encoding="utf-8"))
-    if a.guard_inputs or a.guard_path_inputs or a.assignment_inputs:
+    if a.guard_inputs or a.guard_path_inputs or a.changed_branch_inputs or a.assignment_inputs:
         from marshal_core.review_python_guards import (
-            python_assignment_inputs, python_guard_inputs, python_guard_path_inputs,
+            python_assignment_inputs, python_changed_branch_inputs, python_guard_inputs,
+            python_guard_path_inputs,
         )
 
         if not a.input_domain:
             raise ValueError("differential input discovery requires --input-domain")
-        base = Path(a.guard_inputs or a.guard_path_inputs or a.assignment_inputs).read_text(encoding="utf-8")
+        base_path = a.guard_inputs or a.guard_path_inputs or a.changed_branch_inputs or a.assignment_inputs
+        base = Path(base_path).read_text(encoding="utf-8")
         domain = json.loads(Path(a.input_domain).read_text(encoding="utf-8"))
         discover = (
             python_guard_inputs if a.guard_inputs else
-            python_guard_path_inputs if a.guard_path_inputs else python_assignment_inputs
+            python_guard_path_inputs if a.guard_path_inputs else
+            python_changed_branch_inputs if a.changed_branch_inputs else python_assignment_inputs
         )
         return _emit(discover(base, source, a.function, fields, domain))
     if a.falsy_inputs:
@@ -1287,6 +1290,8 @@ def build_parser() -> argparse.ArgumentParser:
                                   help="emit test combinations where matching if guards changed")
     source_hint_mode.add_argument("--guard-path-inputs", metavar="BASE_SOURCE",
                                   help="emit changes in guard outcomes under enclosing if/else conditions")
+    source_hint_mode.add_argument("--changed-branch-inputs", metavar="BASE_SOURCE",
+                                  help="emit inputs for changed statements under stable if/else conditions")
     source_hint_mode.add_argument("--assignment-inputs", metavar="BASE_SOURCE",
                                   help="emit test combinations where matching local assignments changed")
     python_boundaries.add_argument("--input-domain", "--guard-domain",

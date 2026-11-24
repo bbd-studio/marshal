@@ -17,6 +17,7 @@ from marshal_core.review_test_inputs import _index_domain, _validate_bounds, _va
 
 _COMPARISONS = {
     ast.Eq: operator.eq, ast.NotEq: operator.ne,
+    ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge,
     ast.In: lambda member, collection: member in collection,
     ast.NotIn: lambda member, collection: member not in collection,
 }
@@ -48,6 +49,30 @@ def _guard_paths(source, function):
 
     visit(_find_function(_parse(source), function).body, ())
     return guards
+
+
+def _branch_effects(source, function):
+    branches = defaultdict(list)
+
+    def visit(body, enclosing):
+        for node in body:
+            if not isinstance(node, ast.If):
+                continue
+            for statements, test in (
+                (node.body, node.test),
+                (node.orelse, ast.UnaryOp(op=ast.Not(), operand=node.test)),
+            ):
+                if not statements:
+                    continue
+                path = (*enclosing, test)
+                key = tuple(ast.dump(term) for term in path)
+                direct = tuple(ast.dump(stmt) for stmt in statements if not isinstance(stmt, ast.If))
+                effective = ast.BoolOp(op=ast.And(), values=list(path)) if enclosing else test
+                branches[key].append((direct, effective))
+                visit(statements, path)
+
+    visit(_find_function(_parse(source), function).body, ())
+    return branches
 
 
 def _assignment_values(source, function):
@@ -112,6 +137,10 @@ def _expression(node, expressions):
             lambda row: "".join(str(term[1](row)) for term in terms),
         )
     if isinstance(node, ast.Call) and not node.keywords:
+        if isinstance(node.func, ast.Name) and node.func.id == "len" and len(node.args) == 1:
+            value = _operand(node.args[0], expressions)
+            if value is not None:
+                return value[0], lambda row: len(value[1](row))
         if (isinstance(node.func, ast.Name) and node.func.id == "isinstance"
                 and len(node.args) == 2 and isinstance(node.args[1], ast.Name)
                 and node.args[1].id in _TYPES):
@@ -157,7 +186,7 @@ def _expression(node, expressions):
             _literal(item) and type(item.value) is not str for item in (left, right)
         ):
             compare = _IDENTITY.get(operation)
-        a, b = _operand(left, expressions), _operand(right, expressions)
+        a, b = _expression(left, expressions), _expression(right, expressions)
         if compare is not None and a is not None and b is not None:
             return a[0] | b[0], lambda row: compare(a[1](row), b[1](row))
         return None
@@ -175,13 +204,9 @@ def _changed_inputs(
     guard,
     max_combinations,
 ):
-    _validate_bounds(domain, 1, max_combinations)
-    values, _ = _index_domain(domain)
-    if prod(map(len, values.values())) > max_combinations:
-        raise ValueError(f"test input domain exceeds max_combinations ({max_combinations})")
-    expressions, _, _ = _field_bindings(fields, allow_zero_arg_calls=collect is _guard_paths)
-    if unknown := fields.keys() - domain.keys():
-        raise ValueError(f"input bindings reference unknown fields {sorted(unknown)!r}")
+    values, expressions = _planning_domain(
+        fields, domain, max_combinations, allow_calls=collect is _guard_paths,
+    )
 
     base = collect(base_source, function)
     head = collect(head_source, function)
@@ -201,8 +226,7 @@ def _changed_inputs(
         if not selected:
             continue
         closest = {}
-        for indices in product(*(range(len(values[field])) for field in selected)):
-            row = {field: values[field][index] for field, index in zip(selected, indices)}
+        for distance, row in _candidate_rows(values, selected):
             try:
                 left, right = a[1](row), b[1](row)
             except (TypeError, ValueError, AttributeError):
@@ -215,12 +239,28 @@ def _changed_inputs(
                 if _value_key(left) == _value_key(right):
                     continue
                 outcome = None
-            distance = sum(index != 0 for index in indices)
             if outcome not in closest or distance < closest[outcome][0]:
                 closest[outcome] = distance, row
         for _, row in closest.values():
             targets.setdefault(_value_key(row), row)
     return list(targets.values())
+
+
+def _planning_domain(fields, domain, max_combinations, *, allow_calls):
+    _validate_bounds(domain, 1, max_combinations)
+    values, _ = _index_domain(domain)
+    if prod(map(len, values.values())) > max_combinations:
+        raise ValueError(f"test input domain exceeds max_combinations ({max_combinations})")
+    expressions, _, _ = _field_bindings(fields, allow_zero_arg_calls=allow_calls)
+    if unknown := fields.keys() - domain.keys():
+        raise ValueError(f"input bindings reference unknown fields {sorted(unknown)!r}")
+    return values, expressions
+
+
+def _candidate_rows(values, selected):
+    for indices in product(*(range(len(values[field])) for field in selected)):
+        row = {field: values[field][index] for field, index in zip(selected, indices)}
+        yield sum(index != 0 for index in indices), row
 
 
 def python_guard_inputs(
@@ -259,6 +299,45 @@ def python_guard_path_inputs(
         base_source, head_source, function, fields, domain,
         collect=_guard_paths, guard=True, max_combinations=max_combinations,
     )
+
+
+def python_changed_branch_inputs(
+    base_source: str,
+    head_source: str,
+    function: str,
+    fields: dict[str, str],
+    domain: dict[str, list[object]],
+    *,
+    max_combinations: int = 4096,
+) -> list[dict[str, object]]:
+    """Select inputs satisfying stable branch conditions around changed statements."""
+    values, expressions = _planning_domain(fields, domain, max_combinations, allow_calls=True)
+    prior = _branch_effects(base_source, function)
+    updated = _branch_effects(head_source, function)
+    results = {}
+    for path, branches in updated.items():
+        if len(branches) != 1 or len(prior.get(path, ())) != 1:
+            continue
+        (body, guard), = branches
+        if body == prior[path][0][0]:
+            continue
+        expression = _expression(guard, expressions)
+        if expression is None or not expression[0]:
+            continue
+        selected = [field for field in values if field in expression[0]]
+        closest = None
+        for distance, row in _candidate_rows(values, selected):
+            if closest is not None and distance >= closest[0]:
+                continue
+            try:
+                applies = bool(expression[1](row))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if applies:
+                closest = distance, row
+        if closest is not None:
+            results.setdefault(_value_key(closest[1]), closest[1])
+    return list(results.values())
 
 
 def python_assignment_inputs(
