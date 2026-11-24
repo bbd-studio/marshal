@@ -235,6 +235,13 @@ in the reference, and pointers must be distinct and disjoint. Use either `unorde
 root-array `unordered` option. Independent reports normalize the declared arrays in expected values
 before comparing check definitions.
 
+Use `"allow_extra_fields_at": ["", "/response"]` for an additive JSON object contract.
+The empty pointer selects the root. At each specified object, the observation must retain
+every reference key and match its value under the check's comparison rules. Other objects
+still compare exactly. The same rule works for a path-equivalence check, with the permission
+applying to extra fields on the candidate side. Object rules can contain a declared unordered
+array, and cannot target objects inside an unordered array.
+
 When the tested operation raises, record
 `{"status":"raised","exception_type":"ValueError","message":"optional text"}`.
 For a check that expects an exception, provide `expected_exception` in place of `expected`.

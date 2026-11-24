@@ -685,3 +685,62 @@ def test_expected_exception_runs_bind_definition_and_round_trip():
         ],
     )
     assert compare_checks(merge_value_runs("patch", before, normal).checks)["incomparable"] == ["r"]
+
+
+def test_extra_fields_are_allowed_only_at_declared_object_paths():
+    required = {"response": {"id": "one", "stats": {"count": 7}}}
+    benign = {"response": {"id": "one", "stats": {"count": 7}, "latency": 0}, "trace": "new"}
+    variations = {
+        "compatible": benign,
+        "missing": {"response": {"stats": {"count": 7}, "latency": 0}},
+        "changed-type": {"response": {"id": "one", "stats": {"count": 7.0}}},
+        "changed-value": {"response": {"id": "two", "stats": {"count": 7}}},
+        "different-object": {"response": False},
+        "strict-child": {"response": {"id": "one", "stats": {"count": 7, "extra": 0}}},
+    }
+    items = [
+        pair(name, required, required, observed).model_copy(
+            update={"allow_extra_fields_at": ["", "/response"]}
+        )
+        for name, observed in variations.items()
+    ]
+    report = evidence(items)
+    assert compare_checks(report.checks)["regressions"] == list(variations)[1:]
+    assert "Required fields match" in report.checks[0].head.evidence
+    assert 'First difference at "/response/id"' in report.checks[1].head.evidence
+    assert "<missing>" in report.checks[1].head.evidence
+
+
+def test_extra_fields_coexist_with_unordered_child_and_bind_the_policy():
+    def run(revision, value, permissions):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                ValueRunCheck(
+                    id="r",
+                    title="r",
+                    definition_sha256="a" * 64,
+                    expected={"ids": [1, 2]},
+                    observation=ObservedValue(value=value),
+                    unordered_paths=["/ids"],
+                    allow_extra_fields_at=permissions,
+                )
+            ],
+        )
+
+    before = run("base", {"ids": [1, 2]}, [""])
+    head = run("head", {"ids": [2, 1], "debug": True}, [""])
+    assert merge_value_runs("patch", before, head).checks[0].head.status == "pass"
+    stricter = run("head", {"ids": [2, 1], "debug": True}, [])
+    assert compare_checks(merge_value_runs("patch", before, stricter).checks)["incomparable"] == [
+        "r"
+    ]
+
+    raw = before.checks[0].model_dump()
+    with pytest.raises(ValueError, match="cannot apply at or below an unordered array"):
+        ValueRunCheck.model_validate({**raw, "allow_extra_fields_at": ["/ids/0"]})
+    with pytest.raises(ValueError, match="distinct pointers"):
+        ValueRunCheck.model_validate({**raw, "allow_extra_fields_at": ["", ""]})
+    wrong = run("head", {"ids": [1, 2]}, ["/typo"])
+    with pytest.raises(ValueError, match="must identify a reference object"):
+        merge_value_runs("patch", before, wrong)
