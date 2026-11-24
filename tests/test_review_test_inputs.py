@@ -741,6 +741,48 @@ def test_priority_cases_keep_joint_values_and_find_nearest_eligible_context():
         plan_test_inputs(domain, priority_cases=[{"cache": 1}])
 
 
+def test_continue_test_inputs_selects_untried_unverified_targets(tmp_path, capsys):
+    from marshal_core.review_test_inputs import continue_priority_inputs
+    from marshal_core.cli import main
+
+    domain = {"right": [False, True], "left": [False, True], "size": [0, 1]}
+    targets = [{"left": True}, {"right": True}]
+    nominal = {"right": False, "left": False, "size": 0}
+    packed = {"right": True, "left": True, "size": 0}
+    observations = [{"input": nominal, "verified": []}, {"input": packed, "verified": [0]}]
+    selected = {"right": True, "left": False, "size": 0}
+    result = {"cases": [selected], "unverified_priority_cases": [1],
+              "unavailable_priority_cases": []}
+    assert continue_priority_inputs(domain, priority_cases=targets, observations=observations) == result
+    paths = [tmp_path / name for name in ("domain.json", "targets.json", "observations.json")]
+    for path, value in zip(paths, (domain, targets, observations), strict=True):
+        path.write_text(json.dumps(value))
+    assert main(["continue-test-inputs", str(paths[0]), "--priority-cases", str(paths[1]),
+                 "--observations", str(paths[2])]) == 0
+    assert json.loads(capsys.readouterr().out) == result
+
+    observations.append({"input": selected, "verified": [1]})
+    assert continue_priority_inputs(domain, priority_cases=targets, observations=observations) == {
+        "cases": [], "unverified_priority_cases": [], "unavailable_priority_cases": [],
+    }
+
+
+def test_continue_test_inputs_rejects_mismatched_feedback_and_reports_exhaustion():
+    from marshal_core.review_test_inputs import continue_priority_inputs
+
+    domain = {"value": [False, 0, 1]}
+    targets = [{"value": 0}, {"value": 1}]
+    observations = [{"input": {"value": False}, "verified": [0]}]
+    with pytest.raises(ValueError, match="does not match verified priority case 0"):
+        continue_priority_inputs(domain, priority_cases=targets, observations=observations)
+    result = continue_priority_inputs(
+        domain, priority_cases=targets, observations=[{"input": {"value": 0}, "verified": []}],
+        exclude=[{"value": 1}],
+    )
+    assert result == {"cases": [], "unverified_priority_cases": [0, 1],
+                      "unavailable_priority_cases": [0, 1]}
+
+
 def test_pack_priority_cases_keeps_nominal_and_respects_exclusions():
     from marshal_core.review_test_inputs import plan_test_input_pairs
 

@@ -56,6 +56,74 @@ def _matches(row, rule) -> bool:
     return all(row[field] == index for field, index in rule)
 
 
+def continue_priority_inputs(
+    domain: dict[str, list[object]], *,
+    priority_cases: Sequence[dict[str, object]],
+    observations: Sequence[dict],
+    limit: int = 1,
+    max_combinations: int = 4096,
+    exclude: Sequence[dict[str, object]] = (),
+) -> dict:
+    """Suggest untried inputs for targets that execution has not verified."""
+    _validate_bounds(domain, limit, max_combinations)
+    fields, indices = _index_domain(domain)
+    if prod(map(len, fields.values())) > max_combinations:
+        raise ValueError(f"test input domain exceeds max_combinations ({max_combinations})")
+    axes = {field: index for index, field in enumerate(fields)}
+    targets = _case_rules(priority_cases, indices, axes, kind="priority case")
+    exclusions = _case_rules(exclude, indices, axes, kind="exclusion")
+    if not isinstance(observations, (list, tuple)):
+        raise ValueError("observations must be an array")
+    verified = set()
+    tried = set()
+    for event in observations:
+        if not isinstance(event, dict) or event.keys() != {"input", "verified"}:
+            raise ValueError("each observation requires input and verified fields")
+        case, claims = event["input"], event["verified"]
+        if not isinstance(case, dict) or case.keys() != fields.keys():
+            raise ValueError("each observed input must contain every domain field")
+        assignments, = _case_rules([case], indices, axes, kind="observed input")
+        row = tuple(value for _, value in sorted(assignments))
+        if not isinstance(claims, list):
+            raise ValueError("observation verified must be an array of priority case indices")
+        for index in claims:
+            if type(index) is not int or not 0 <= index < len(targets):
+                raise ValueError("verified priority case index is outside the target list")
+            if not _matches(row, targets[index]):
+                raise ValueError(f"observed input does not match verified priority case {index}")
+            verified.add(index)
+        tried.add(row)
+
+    pending = set(range(len(targets))) - verified
+    candidates = []
+    if pending:
+        for row in product(*(range(len(options)) for options in fields.values())):
+            if row in tried or _excluded(row, exclusions):
+                continue
+            covered = {index for index in pending if _matches(row, targets[index])}
+            if covered:
+                repeated = sum(_matches(row, targets[index]) for index in verified)
+                distance = sum(index != 0 for index in row)
+                candidates.append((row, covered, repeated, distance))
+    unavailable = pending - {index for _, covered, _, _ in candidates for index in covered}
+    planned = []
+    outstanding = pending.copy()
+    for _ in range(limit):
+        if not outstanding or not candidates:
+            break
+        winner = max(range(len(candidates)), key=lambda i: (
+            len(candidates[i][1] & outstanding), -candidates[i][2], -candidates[i][3],
+        ))
+        row, covered, _, _ = candidates.pop(winner)
+        if not covered & outstanding:
+            break
+        outstanding.difference_update(covered)
+        planned.append({name: deepcopy(options[index])
+                        for (name, options), index in zip(fields.items(), row, strict=True)})
+    return {"cases": planned, "unverified_priority_cases": sorted(pending),
+            "unavailable_priority_cases": sorted(unavailable)}
+
+
 def _excluded(row, rules) -> bool:
     return any(_matches(row, rule) for rule in rules)
 

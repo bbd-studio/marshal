@@ -665,6 +665,14 @@ budget. The nominal input stays first. Each additional priority input covers
 the most outstanding cases available at that step. Use exclusions for inputs
 where one condition hides another.
 
+After executing a plan, use `continue-test-inputs domain.json --priority-cases targets.json
+--observations observed.json` to choose additional inputs. Each observation contains the
+complete `input` and a `verified` array of zero-based target indices verified by that
+execution. The command skips tried inputs and favors unresolved targets, breaking ties
+by avoiding previously verified targets and then keeping nominal values. It reports
+unverified targets and those with no untried eligible input. Planned cases only become
+verified after execution.
+
 Use `--guard-path-inputs base.py` with the same domain to account for enclosing
 `if` and `else` conditions. This can also find a guard whose body and own test
 stay the same but whose enclosing conditions change. Bind each condition to

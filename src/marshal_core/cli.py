@@ -428,6 +428,19 @@ def cmd_python_mapping_null_variants(a) -> int:
     ))
 
 
+def cmd_continue_test_inputs(a) -> int:
+    from marshal_core.review_test_inputs import continue_priority_inputs
+
+    source = sys.stdin.read() if a.domain == "-" else Path(a.domain).read_text(encoding="utf-8")
+    targets = json.loads(Path(a.priority_cases).read_text(encoding="utf-8"))
+    observations = json.loads(Path(a.observations).read_text(encoding="utf-8"))
+    exclusions = json.loads(Path(a.exclude).read_text(encoding="utf-8")) if a.exclude else ()
+    return _emit(continue_priority_inputs(
+        json.loads(source), priority_cases=targets, observations=observations,
+        limit=a.limit, max_combinations=a.max_combinations, exclude=exclusions,
+    ))
+
+
 def cmd_python_default_variants(a) -> int:
     from marshal_core.review_python_boundaries import python_default_variants
 
@@ -1356,6 +1369,17 @@ def build_parser() -> argparse.ArgumentParser:
     inputs.add_argument("--numeric-boundaries", help="JSON map of numeric field cutoffs")
     inputs.add_argument("--integer-boundary-ranges", help="JSON map of inclusive integer ranges for generating cutoff neighbors")
     inputs.set_defaults(func=cmd_plan_test_inputs)
+
+    continuation = sub.add_parser("continue-test-inputs",
+                                  help="choose untried inputs for unverified priority cases")
+    continuation.add_argument("domain", help="JSON field-to-values map path or - for stdin")
+    continuation.add_argument("--priority-cases", required=True)
+    continuation.add_argument("--observations", required=True,
+                              help="JSON array of executed inputs and verified target indices")
+    continuation.add_argument("--exclude", help="JSON array of field combinations to exclude")
+    continuation.add_argument("--limit", type=int, default=1)
+    continuation.add_argument("--max-combinations", type=int, default=4096)
+    continuation.set_defaults(func=cmd_continue_test_inputs)
 
     pair_inputs = sub.add_parser("plan-test-pairs", help="select matched inputs for two field variants")
     pair_inputs.add_argument("domain", help="JSON field-to-values map path or - for stdin")
