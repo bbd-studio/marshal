@@ -349,6 +349,16 @@ def cmd_python_boundaries(a) -> int:
 
     source = sys.stdin.read() if a.source == "-" else Path(a.source).read_text(encoding="utf-8")
     fields = json.loads(Path(a.fields).read_text(encoding="utf-8"))
+    if a.guard_inputs:
+        from marshal_core.review_python_guards import python_guard_inputs
+
+        if not a.guard_domain:
+            raise ValueError("--guard-inputs requires --guard-domain")
+        base = Path(a.guard_inputs).read_text(encoding="utf-8")
+        domain = json.loads(Path(a.guard_domain).read_text(encoding="utf-8"))
+        return _emit(python_guard_inputs(base, source, a.function, fields, domain))
+    if a.guard_domain:
+        raise ValueError("--guard-domain requires --guard-inputs")
     discover = python_numeric_boundaries
     if a.comparison_pairs:
         discover = python_numeric_comparison_pairs
@@ -1184,6 +1194,9 @@ def build_parser() -> argparse.ArgumentParser:
                                   help="emit null targets from a function or class declaration")
     source_hint_mode.add_argument("--string-inputs", action="store_true",
                                   help="emit strings from comparisons and literal membership tests")
+    source_hint_mode.add_argument("--guard-inputs", metavar="BASE_SOURCE",
+                                  help="emit test combinations where matching if guards changed")
+    python_boundaries.add_argument("--guard-domain", help="finite input-domain JSON for guard comparisons")
     python_boundaries.set_defaults(func=cmd_python_boundaries)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")

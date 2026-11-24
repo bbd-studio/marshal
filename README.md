@@ -456,7 +456,8 @@ limit to the expanded grid. This works for both individual and paired test plans
 
 Use `python-boundaries source.py PackageClass.method fields.json` to generate threshold hints from
 a supplied Python function or method. The fields file maps plan field names to names, attribute
-paths, literal string-key subscripts, literal-key `get()` or `pop()` calls, or their lengths, such as
+paths, literal string-key subscripts, literal-key `get()`, `pop()` or `getattr()` calls, or their
+lengths, such as
 `{"count":"n","batch_size":"len(items)","tokens":"usage.get('completion_tokens')"}`. This command
 parses source without executing it. It recognizes literal comparisons, truthiness guards,
 nonfinal operands in `or` fallbacks, length-related presence checks and constant indexing.
@@ -482,6 +483,14 @@ membership tests on literal lists, tuples and sets. Values are emitted in first-
 order. Keep targets present in the declared test domain and pass the map to
 `plan-test-inputs --isolate-values` to test them with otherwise ordinary inputs. Python callers
 can use `python_string_inputs`.
+
+Use `python-boundaries head.py Class.method fields.json --guard-inputs base.py --guard-domain domain.json`
+to propose combinations where an `if` guard changes truth value. The guarded statements must
+match uniquely in both sources. The checker works with bound truth values, `and`, `or`, `not`,
+equality and identity with `None`, `True` or `False`. It chooses a row near the first declared
+values for each direction of change. Pass the resulting JSON to `plan-test-inputs --priority-cases`.
+These are test inputs. Run the actual callable to establish reachability and behavior. Python
+callers can use `python_guard_inputs` from `marshal_core.review_python_guards`.
 
 Use `plan-test-pairs` when two inputs should differ only in one field. The variants file is a JSON
 object such as `{"field":"encoding","reference":"plain","candidate":"alias"}`. Both values must

@@ -73,6 +73,17 @@ def _truthiness_terms(node):
 def _field_root(target):
     if (
         isinstance(target, ast.Call)
+        and isinstance(target.func, ast.Name)
+        and target.func.id == "getattr"
+        and len(target.args) in (2, 3)
+        and not target.keywords
+        and isinstance(target.args[1], ast.Constant)
+        and isinstance(target.args[1].value, str)
+        and (len(target.args) == 2 or isinstance(target.args[2], ast.Constant))
+    ):
+        target = target.args[0]
+    if (
+        isinstance(target, ast.Call)
         and isinstance(target.func, ast.Attribute)
         and target.func.attr in {"get", "pop"}
         and 1 <= len(target.args) <= 2
