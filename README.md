@@ -659,6 +659,12 @@ values for each direction of change. Pass the resulting JSON to `plan-test-input
 These are test inputs. Run the actual callable to establish reachability and behavior. Python
 callers can use `python_guard_inputs` from `marshal_core.review_python_guards`.
 
+Use `--pack-priority-cases` with `--priority-cases` on `plan-test-inputs` or
+`plan-test-pairs` to cover more compatible target combinations within the same
+budget. The nominal input stays first. Each additional priority input covers
+the most outstanding cases available at that step. Use exclusions for inputs
+where one condition hides another.
+
 Use `--guard-path-inputs base.py` with the same domain to account for enclosing
 `if` and `else` conditions. This can also find a guard whose body and own test
 stay the same but whose enclosing conditions change. Bind each condition to

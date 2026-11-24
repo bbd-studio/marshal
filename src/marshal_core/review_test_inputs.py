@@ -272,6 +272,7 @@ def plan_test_inputs(
     isolate_values: dict[str, list[object]] | None = None,
     exclude: Sequence[dict[str, object]] = (),
     priority_cases: Sequence[dict[str, object]] = (),
+    pack_priority_cases: bool = False,
     priority_groups: Sequence[Sequence[str]] = (),
     comparison_pairs: Sequence[Sequence[str]] = (),
     numeric_boundaries: dict[str, list[int | float]] | None = None,
@@ -283,6 +284,7 @@ def plan_test_inputs(
     When isolate_nulls is set, give declared null variants priority over the other variants.
     Each exclusion removes combinations matching all of its field values.
     Priority cases try declared value combinations before single-field variants.
+    Packed priority cases favor rows covering the most outstanding cases at once.
     Priority groups give extra weight to numeric endpoints and then to untested group combinations.
     Comparison pairs favor the nearest eligible numeric values in each ordering.
     Numeric boundaries apply that rule to a field and a fixed cutoff.
@@ -371,18 +373,34 @@ def plan_test_inputs(
     budget = min(limit, combinations_count)
     take(max(range(len(remaining)), key=lambda i: score(remaining[i])))
     nominal = selected[0]
-    for target in targets:
-        if len(selected) == budget:
-            break
-        if any(_matches(row, target) for row in selected):
-            continue
-        closest = min(
-            (i for i, row in enumerate(remaining) if _matches(row, target)),
-            key=lambda i: sum(a != b for a, b in zip(remaining[i], nominal)),
-            default=None,
-        )
-        if closest is not None:
-            take(closest)
+    if pack_priority_cases:
+        pending = set(tuple(sorted(rule)) for rule in targets if not _matches(nominal, rule))
+
+        def priority_score(index):
+            row = remaining[index]
+            return (sum(_matches(row, rule) for rule in pending),
+                    -sum(a != b for a, b in zip(row, nominal)))
+
+        while pending and len(selected) < budget:
+            winner = max(range(len(remaining)), key=priority_score)
+            covered = {rule for rule in pending if _matches(remaining[winner], rule)}
+            if not covered:
+                break
+            take(winner)
+            pending.difference_update(covered)
+    else:
+        for target in targets:
+            if len(selected) == budget:
+                break
+            if any(_matches(row, target) for row in selected):
+                continue
+            closest = min(
+                (i for i, row in enumerate(remaining) if _matches(row, target)),
+                key=lambda i: sum(a != b for a, b in zip(remaining[i], nominal)),
+                default=None,
+            )
+            if closest is not None:
+                take(closest)
     focused = selected[1:]
 
     for axis, value in isolation:
@@ -437,6 +455,7 @@ def plan_test_input_pairs(
     max_combinations: int = 4096,
     isolate_values: dict[str, list[object]] | None = None,
     priority_cases: Sequence[dict[str, object]] = (),
+    pack_priority_cases: bool = False,
     numeric_boundaries: dict[str, list[int | float]] | None = None,
     comparison_pairs: Sequence[Sequence[str]] = (),
     integer_boundary_ranges: dict[str, list[int]] | None = None,
@@ -453,6 +472,7 @@ def plan_test_input_pairs(
         max_combinations=max_combinations,
         isolate_values=isolate_values,
         priority_cases=priority_cases,
+        pack_priority_cases=pack_priority_cases,
         numeric_boundaries=numeric_boundaries,
         comparison_pairs=comparison_pairs,
         integer_boundary_ranges=integer_boundary_ranges,
@@ -470,6 +490,7 @@ def plan_test_input_variants(
     max_combinations: int = 4096,
     isolate_values: dict[str, list[object]] | None = None,
     priority_cases: Sequence[dict[str, object]] = (),
+    pack_priority_cases: bool = False,
     numeric_boundaries: dict[str, list[int | float]] | None = None,
     comparison_pairs: Sequence[Sequence[str]] = (),
     integer_boundary_ranges: dict[str, list[int]] | None = None,
@@ -539,6 +560,7 @@ def plan_test_input_variants(
             max_combinations=max_combinations,
             isolate_values=isolate_values,
             priority_cases=priority_cases,
+            pack_priority_cases=pack_priority_cases,
             numeric_boundaries=numeric_boundaries,
             comparison_pairs=comparisons,
             exclude=context_exclusions,

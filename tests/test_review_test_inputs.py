@@ -741,6 +741,30 @@ def test_priority_cases_keep_joint_values_and_find_nearest_eligible_context():
         plan_test_inputs(domain, priority_cases=[{"cache": 1}])
 
 
+def test_pack_priority_cases_keeps_nominal_and_respects_exclusions():
+    from marshal_core.review_test_inputs import plan_test_input_pairs
+
+    domain = {"right": [False, True], "left": [False, True], "operation": ["one", "two"]}
+    targets = [{"left": True}, {"right": True}, {"left": True}]
+    ordinary = plan_test_inputs(domain, limit=2, priority_cases=targets)["cases"]
+    packed = plan_test_inputs(domain, limit=2, priority_cases=targets, pack_priority_cases=True)["cases"]
+    nominal = {"right": False, "left": False, "operation": "one"}
+    assert ordinary == [nominal, {**nominal, "left": True}]
+    assert packed == [nominal, {**nominal, "left": True, "right": True}]
+    excluded = plan_test_inputs(
+        domain, limit=3, priority_cases=targets, pack_priority_cases=True,
+        exclude=[{"left": True, "right": True}],
+    )
+    assert excluded["cases"] == [nominal, {**nominal, "left": True}, {**nominal, "right": True}]
+    paired = plan_test_input_pairs(
+        domain, field="operation", reference="one", candidate="two", limit=2,
+        priority_cases=targets, pack_priority_cases=True,
+    )
+    assert paired["pairs"] == [
+        {"reference": row, "candidate": {**row, "operation": "two"}} for row in packed
+    ]
+
+
 def test_priority_cases_precede_null_isolation_without_stealing_the_normal_case():
     domain = {"mode": ["auto", "manual"], "window": [True, False], "label": ["x", None]}
     result = plan_test_inputs(
