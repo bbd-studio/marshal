@@ -183,6 +183,10 @@ covering the test, inputs and configuration, a `status` of `pass`, `fail`, `skip
 `not_applicable`, and an `evidence` reference or summary. A comparable pass on base and failure on head is
 reported under `checks.regressions`. The check records stay in the local report.
 When also supplying execution observations, use the same base and head revisions in both inputs.
+An observation can include a `check_id` from `--checks` when the check exercised the same
+fixture. Marshal sends its comparable base/head statuses and change classification alongside
+that row. It uses the statuses to ask the model to distinguish a repaired failure from a
+failure on head. The check's evidence text stays in the local report.
 
 Repeat `--checks` to include independent evidence files in one review, or pass a sequence of
 `CheckEvidence` objects to `review_patch`. The files must refer to the same diff and distinct

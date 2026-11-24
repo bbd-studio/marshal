@@ -50,6 +50,12 @@ OBSERVATION_CONTEXT = (
     "These are raw observations from specific fixtures. Use the patch to "
     "explain the behavior and report supported regressions.\n"
 )
+OBSERVATION_CHECK_POLICY = (
+    "Use its status for that fixture only. Report a finding only for behavior that still "
+    "fails on head. If the local check is fixed or head passes, do not report that failure "
+    "as a finding. You may report an independent failure with a different trigger if the "
+    "patch supports it.\n"
+)
 
 
 class ReviewObservation(BaseModel):
@@ -61,6 +67,7 @@ class ReviewObservation(BaseModel):
     base: JsonValue
     head: JsonValue
     paths: list[str] = Field(default_factory=list)
+    check_id: str | None = Field(default=None, min_length=1)
 
     @field_validator("paths")
     @classmethod
@@ -73,10 +80,12 @@ class ReviewObservation(BaseModel):
         return paths
 
     @model_serializer(mode="wrap")
-    def omit_empty_paths(self, handler):
+    def omit_unused_metadata(self, handler):
         row = handler(self)
         if not self.paths:
             row.pop("paths", None)
+        if self.check_id is None:
+            row.pop("check_id", None)
         return row
 
 
@@ -382,14 +391,31 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
             raise ValueError("review observations and checks must use the same base and head revisions")
         data = observations.model_dump()
         payload = json.dumps(data, sort_keys=True, allow_nan=False)
+        comparisons = {
+            check["id"]: check for check in check_results["comparisons"]
+        } if check_results is not None else {}
+        linked_rows = 0
         for row in data["observations"]:
             paths = set(row.pop("paths", []))
+            if (check_id := row.pop("check_id", None)) is not None:
+                check = comparisons.get(check_id)
+                if check is None:
+                    raise ValueError(f"observation check ID {check_id!r} is absent from the evidence")
+                if check["status"] == "incomparable":
+                    raise ValueError(f"observation check ID {check_id!r} is incomparable")
+                row["local_check"] = {
+                    "base": check["base"]["status"], "head": check["head"]["status"],
+                    "comparison": check["status"],
+                }
+                linked_rows += 1
             observation_rows.append((paths, row))
         observation_metadata = {
             "sha256": sha256(payload.encode()).hexdigest(),
             "base_revision": revisions[0], "head_revision": revisions[1],
             "count": len(observations.observations),
         }
+        if linked_rows:
+            observation_metadata["linked_check_rows"] = linked_rows
     tagged = {path for paths, _ in observation_rows for path in paths}
     if tagged and (unknown := tagged - patch_file_paths(diff)):
         raise ValueError(f"observation paths are absent from the patch: {', '.join(sorted(unknown))}")
@@ -397,7 +423,14 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     def render_context(rows):
         if not rows:
             return context
-        text = OBSERVATION_CONTEXT + json.dumps(rows, allow_nan=False)
+        policy = ""
+        linked = sum("local_check" in row for row in rows)
+        if linked:
+            intro = "A local contract check is attached to each observation. " if linked == len(rows) else (
+                "Some observations include a local contract check. "
+            )
+            policy = intro + OBSERVATION_CHECK_POLICY
+        text = OBSERVATION_CONTEXT + policy + json.dumps(rows, allow_nan=False)
         return f"{context}\n\n{text}" if context else text
 
     def rows_for_patch(patch):

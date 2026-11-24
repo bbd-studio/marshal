@@ -7,7 +7,8 @@ import pytest
 
 from marshal_core import cli
 from marshal_core.review_api import (
-    OBSERVATION_CONTEXT, ChatCompletionsModel, ReviewObservations, review_patch,
+    OBSERVATION_CHECK_POLICY, OBSERVATION_CONTEXT, ChatCompletionsModel,
+    ReviewObservations, review_patch,
 )
 from marshal_core.review_checks import (
     CheckEvidence, JUnitBaseNotApplicable, compare_checks, junit_check_evidence,
@@ -144,6 +145,73 @@ def test_review_observation_conflicts_fail_before_calling_provider():
     observations.observations[0].paths = ["missing.py"]
     with pytest.raises(ValueError, match="absent from the patch: missing.py"):
         review_patch(PATCH, NoCalls(), observations=observations)
+
+
+def test_review_cli_links_only_local_statuses_to_the_matching_observation(
+    tmp_path, monkeypatch, capsys,
+):
+    monkeypatch.setenv("MARSHAL_API_KEY", "test-key")
+    monkeypatch.setenv("MARSHAL_MODEL", "test-model")
+    monkeypatch.setenv("MARSHAL_API_BASE_URL", "https://review.example/v1")
+    patch = tmp_path / "change.diff"
+    patch.write_text(PATCH)
+    prior = b"<testsuite><testcase name='check'><failure message='local trace'/></testcase></testsuite>"
+    current = b"<testsuite><testcase name='check'/></testsuite>"
+    checks = junit_check_evidence(
+        PATCH, prior, current, base_revision="old", head_revision="new", definition_sha256="a" * 64,
+    )
+    check_file = tmp_path / "checks.json"
+    check_file.write_text(checks.model_dump_json())
+    records = tmp_path / "observations.json"
+    row = {"input": {"size": 0}, "base": {"raised": "ValueError"}, "head": {"returned": 2}}
+    unlinked = {"input": {"size": 3}, "base": 1, "head": 1}
+    observations = ReviewObservations(
+        patch_sha256=checks.patch_sha256, base_revision="old", head_revision="new",
+        observations=[{**row, "check_id": checks.checks[0].id}, unlinked],
+    )
+    records.write_text(observations.model_dump_json())
+
+    def post(url, **kwargs):
+        request = json.loads(kwargs["json"]["messages"][1]["content"])
+        header = (OBSERVATION_CONTEXT + "Some observations include a local contract check. "
+                  + OBSERVATION_CHECK_POLICY)
+        body = [{**row, "local_check": {"base": "fail", "head": "pass", "comparison": "fixed"}},
+                unlinked]
+        assert request["related_source"] == header + json.dumps(body)
+        response = reply([])
+        response.request = httpx.Request("POST", url)
+        return response
+
+    monkeypatch.setattr(httpx, "post", post)
+    cmd = ["review-api", str(patch), "--observations", str(records),
+           "--checks", str(check_file), "--lens", "correctness"]
+    assert cli.main(cmd) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["checks"]["comparisons"][0]["status"] == "fixed"
+    assert "local trace" in result["checks"]["comparisons"][0]["base"]["evidence"]
+    assert result["observations"]["linked_check_rows"] == 1
+
+
+def test_review_rejects_unknown_and_incomparable_observation_links_before_provider():
+    class NoCalls:
+        def complete(self, *args):
+            pytest.fail("provider must not be called")
+
+    skipped = b"<testsuite><testcase name='check'><skipped/></testcase></testsuite>"
+    passed = b"<testsuite><testcase name='check'/></testsuite>"
+    checks = junit_check_evidence(
+        PATCH, skipped, passed, base_revision="old", head_revision="new",
+        definition_sha256="b" * 64,
+    )
+    observed = ReviewObservations(
+        patch_sha256=checks.patch_sha256, base_revision="old", head_revision="new",
+        observations=[{"input": {}, "base": None, "head": 3, "check_id": "unknown"}],
+    )
+    with pytest.raises(ValueError, match="check ID 'unknown' is absent"):
+        review_patch(PATCH, NoCalls(), checks=checks, observations=observed)
+    observed.observations[0].check_id = checks.checks[0].id
+    with pytest.raises(ValueError, match="is incomparable"):
+        review_patch(PATCH, NoCalls(), checks=checks, observations=observed)
 
 
 def test_file_scope_routes_observations_by_paths_including_renames_and_deletions():
