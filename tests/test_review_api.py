@@ -7,7 +7,7 @@ import pytest
 
 from marshal_core import cli
 from marshal_core.review_api import ChatCompletionsModel, review_patch
-from marshal_core.review_checks import CheckEvidence
+from marshal_core.review_checks import CheckEvidence, compare_checks, junit_check_evidence
 
 
 PATCH = "diff --git a/demo.py b/demo.py\n--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
@@ -220,3 +220,37 @@ def test_missing_trace_is_distinct_from_reported_empty_trace():
         result = review_patch(PATCH, model, lenses=("edge-cases",), trace_edge_cases=True)
     assert result["calls"][0]["behavior_trace"] == {"status": "missing", "entries": []}
     assert len(result["findings"]) == 1
+
+
+def test_checks_junit_pairs_results_without_treating_missing_cases_as_failures(tmp_path, capsys):
+    patch = tmp_path / "change.diff"
+    patch.write_text(PATCH)
+    old = tmp_path / "base.xml"
+    new = tmp_path / "head.xml"
+    old.write_text("""<testsuite>
+      <testcase classname="bench" name="regression"/>
+      <testcase classname="bench" name="removed"/>
+      <testcase classname="bench" name="start_error"><error/></testcase>
+    </testsuite>""")
+    new.write_text("""<testsuites xmlns="urn:junit"><testsuite>
+      <testcase classname="bench" name="regression"><failure message="lost the first row"/></testcase>
+      <testcase classname="bench" name="added"><failure/></testcase>
+      <testcase classname="bench" name="start_error"/>
+    </testsuite></testsuites>""")
+    assert cli.main(["checks-junit", str(patch), "--base-report", str(old),
+                     "--head-report", str(new), "--base-revision", "base", "--head-revision",
+                     "head", "--definition-sha256", "a" * 64]) == 0
+    evidence = CheckEvidence.model_validate_json(capsys.readouterr().out)
+    assert evidence.patch_sha256 == sha256(PATCH.encode()).hexdigest()
+    statuses = {row["title"]: row["status"] for row in compare_checks(evidence.checks)["comparisons"]}
+    assert statuses == {"bench::added": "incomparable", "bench::regression": "regression",
+                        "bench::removed": "incomparable", "bench::start_error": "incomparable"}
+    regression = next(check for check in evidence.checks if check.title == "bench::regression")
+    assert "lost the first row" in regression.head.evidence
+
+
+def test_junit_duplicate_ids_fail_before_results_are_paired():
+    xml = b'<testsuite><testcase name="same"/><testcase name="same"/></testsuite>'
+    with pytest.raises(ValueError, match="duplicate JUnit"):
+        junit_check_evidence(PATCH, xml, xml, base_revision="base", head_revision="head",
+                             definition_sha256="a" * 64)

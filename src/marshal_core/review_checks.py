@@ -1,6 +1,9 @@
 """Record regression evidence from the same check on base and head."""
 
+from hashlib import sha256
+import json
 from typing import Literal
+from xml.etree import ElementTree
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -52,3 +55,59 @@ def compare_checks(comparisons: list[CheckComparison]) -> dict:
         "regressions": [result["id"] for result in results if result["status"] == "regression"],
         "incomparable": [result["id"] for result in results if result["status"] == "incomparable"],
     }
+
+
+def _xml_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _junit_cases(report: bytes) -> dict[tuple[str, str], tuple[str, str]]:
+    try:
+        root = ElementTree.fromstring(report)
+    except ElementTree.ParseError as error:
+        raise ValueError("invalid JUnit XML") from error
+    if _xml_name(root.tag) not in {"testsuites", "testsuite"}:
+        raise ValueError("expected a JUnit testsuites or testsuite root")
+    results = {}
+    for element in root.iter():
+        if _xml_name(element.tag) != "testcase":
+            continue
+        name = element.get("name", "").strip()
+        classname = element.get("classname", "").strip()
+        if not name:
+            raise ValueError("JUnit test cases need a name")
+        identity = (classname, name)
+        if identity in results:
+            raise ValueError(f"duplicate JUnit test case {classname}::{name}")
+        children = {_xml_name(child.tag): child for child in element}
+        outcome, status = next(((kind, status) for kind, status in (
+            ("error", "error"), ("failure", "fail"), ("skipped", "skipped"),
+        ) if kind in children), (None, "pass"))
+        message = children[outcome].get("message", "").strip()[:400] if outcome else ""
+        results[identity] = (status, message)
+    return results
+
+
+def junit_check_evidence(
+    diff: str, base_report: bytes, head_report: bytes, *, base_revision: str,
+    head_revision: str, definition_sha256: str,
+) -> CheckEvidence:
+    """Pair reports from the same test definitions and environment."""
+    base, head = _junit_cases(base_report), _junit_cases(head_report)
+    base_digest, head_digest = (sha256(report).hexdigest() for report in (base_report, head_report))
+
+    def observation(identity, cases, revision, digest):
+        status, message = cases.get(identity, ("skipped", "test case absent from report"))
+        evidence = f"JUnit report sha256 {digest}. Status {status}."
+        if message:
+            evidence = f"{evidence} {message}"
+        return CheckObservation(revision=revision, definition_sha256=definition_sha256,
+                                status=status, evidence=evidence)
+
+    checks = [CheckComparison(
+        id=json.dumps(identity, ensure_ascii=False, separators=(",", ":")),
+        title="::".join(part for part in identity if part),
+        base=observation(identity, base, base_revision, base_digest),
+        head=observation(identity, head, head_revision, head_digest),
+    ) for identity in sorted(base.keys() | head.keys())]
+    return CheckEvidence(patch_sha256=sha256(diff.encode()).hexdigest(), checks=checks)

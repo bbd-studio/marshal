@@ -164,6 +164,19 @@ covering the test, inputs and configuration, a `status` of `pass`, `fail`, `skip
 and an `evidence` reference or summary. A comparable pass on base and failure on head is
 reported under `checks.regressions`. The check records stay in the local report.
 
+For CI systems that already produce JUnit XML, `checks-junit` prepares the evidence file.
+Supply a digest for the shared test definition, inputs, environment and configuration.
+
+```bash
+python -m marshal_core.cli checks-junit change.diff \
+  --base-report base.xml --head-report head.xml \
+  --base-revision "$BASE_SHA" --head-revision "$HEAD_SHA" \
+  --definition-sha256 "$TEST_DEFINITION_SHA" > evidence.json
+```
+
+Tests are paired by classname and name. Missing, skipped and setup-error cases are reported as
+incomparable. Run each CI matrix separately if its reports reuse the same test names.
+
 The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
 the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates
 for triage. A quorum indicates agreement between perspectives. Use behavioral evidence or team

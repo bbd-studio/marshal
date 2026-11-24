@@ -290,6 +290,18 @@ def cmd_review_api(a) -> int:
     return 0 if result["status"] == "complete" else 2
 
 
+def cmd_checks_junit(a) -> int:
+    from marshal_core.review_checks import junit_check_evidence
+
+    diff = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
+    evidence = junit_check_evidence(
+        diff, Path(a.base_report).read_bytes(), Path(a.head_report).read_bytes(),
+        base_revision=a.base_revision, head_revision=a.head_revision,
+        definition_sha256=a.definition_sha256,
+    )
+    return _emit(evidence.model_dump())
+
+
 def cmd_review_verify(a) -> int:
     # ③ 对抗式验证二段: 按 skeptic 投票裁决每条发现 (default-to-refute)。
     # --run-id: ⑧ 顺手把每条发现的裁决链落 review trace (不带则行为不变, 纯函数)。
@@ -986,6 +998,16 @@ def build_parser() -> argparse.ArgumentParser:
     api.add_argument("--trace-edge-cases", action="store_true",
                      help="ask the edge-case lens for explicit base/head behavior comparisons")
     api.set_defaults(func=cmd_review_api)
+
+    junit = sub.add_parser("checks-junit", help="build patch-bound evidence from paired JUnit reports")
+    junit.add_argument("diff", help="unified diff path or - for stdin")
+    junit.add_argument("--base-report", required=True)
+    junit.add_argument("--head-report", required=True)
+    junit.add_argument("--base-revision", required=True)
+    junit.add_argument("--head-revision", required=True)
+    junit.add_argument("--definition-sha256", required=True,
+                       help="hash identifying the shared test definitions, inputs and configuration")
+    junit.set_defaults(func=cmd_checks_junit)
 
     rv = sub.add_parser("review-verify")
     rv.add_argument("--votes-json", dest="votes_json", required=True)
