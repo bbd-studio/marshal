@@ -307,6 +307,12 @@ after projecting them to the same output shape.
 The same `checks-values` file can mix path comparisons with expected-value checks. Python callers
 can use `EquivalenceCheck` and `PathObservations` from `marshal_core.review_values`.
 
+Use `"item_fields":["/id","/payload/name"]` on an expected-value or path-equivalence check to
+compare selected fields in each element of a root array. Every selected field must exist on both
+sides. By default order matters, and the first difference reports its path in the original array.
+With `"unordered":true`, each item's selected fields are compared together by count, so repeated
+items and associations between fields still matter.
+
 If separate jobs record base and head observations, use `checks-value-runs` to join them by check
 ID. Each report is a JSON object with `revision` and `checks`. Each check has `id`, `title` and a
 `definition_sha256` for the probe, inputs and environment from that run. It also has `expected`

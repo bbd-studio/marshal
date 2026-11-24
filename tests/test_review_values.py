@@ -1142,3 +1142,89 @@ def test_array_count_definitions_distinguish_length_from_distinct_count():
     assert result.checks[0].base.status == "pass"
     assert result.checks[0].head.status == "fail"
     assert 'Relation failed at "/0"' in result.checks[0].head.evidence
+
+
+def test_item_fields_compare_records_by_selected_paths_and_preserve_pairings():
+    reference = [
+        {"id": "a", "stats/v": {"name~": "first"}, "metadata": "expected"},
+        {"id": "b", "stats/v": {"name~": "second"}},
+    ]
+    actual = [
+        {"id": "a", "stats/v": {"name~": "first"}},
+        {"id": "b", "stats/v": {"name~": "second"}, "metadata": "actual"},
+    ]
+
+    def check(name, items, *, unordered=False):
+        return ValueCheck(
+            id=name,
+            title=name,
+            item_fields=["/id", "/stats~1v/name~0"],
+            unordered=unordered,
+            expected=reference,
+            base=ObservedValue(value=actual),
+            head=ObservedValue(value=items),
+        )
+
+    result = evidence(
+        [
+            check("ordered", actual[::-1]),
+            check("unordered", actual[::-1], unordered=True),
+            check(
+                "crossed",
+                [
+                    {"id": "a", "stats/v": actual[1]["stats/v"]},
+                    {"id": "b", "stats/v": actual[0]["stats/v"]},
+                ],
+                unordered=True,
+            ),
+            check("missing", [actual[0], {"id": "b", "stats/v": {}}]),
+            check("duplicate", [actual[0], actual[0]], unordered=True),
+        ]
+    )
+    assert set(compare_checks(result.checks)["regressions"]) == {
+        "crossed",
+        "duplicate",
+        "missing",
+        "ordered",
+    }
+    assert 'First difference at "/0/id"' in result.checks[0].head.evidence
+    assert 'missing selected field at "/1/stats~1v/name~0"' in result.checks[3].head.evidence
+
+    observed = ObservedValue(value=actual)
+    raised = {"status": "raised", "exception_type": "ValueError"}
+    both_raise = EquivalenceCheck.model_validate(
+        {
+            "id": "paths",
+            "title": "paths",
+            "item_fields": ["/id"],
+            "base": PathObservations(reference=observed, candidate=observed),
+            "head": {"reference": raised, "candidate": raised},
+        }
+    )
+    assert compare_checks(evidence([both_raise]).checks)["regressions"] == ["paths"]
+
+
+def test_item_field_fingerprint_ignores_unselected_data_only():
+    def run(revision, fields, note):
+        sample = [{"id": "a", "note": note, "other": "constant"}]
+        return ValueRun(
+            revision=revision,
+            checks=[
+                ValueRunCheck(
+                    id="fields",
+                    title="fields",
+                    definition_sha256="a" * 64,
+                    item_fields=fields,
+                    expected=sample,
+                    observation=ObservedValue(value=sample),
+                )
+            ],
+        )
+
+    before = run("base", ["/id", "/other"], "base")
+    after = run("head", ["/other", "/id"], "head")
+    assert compare_checks(merge_value_runs("patch", before, after).checks)["incomparable"] == []
+    changed = run("head", ["/id", "/note"], "head")
+    assert compare_checks(merge_value_runs("patch", before, changed).checks)["incomparable"] == [
+        "fields"
+    ]

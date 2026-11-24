@@ -87,6 +87,16 @@ class _ValueCheckIdentity(_CheckIdentity):
     unordered_paths: list[str] = Field(default_factory=list)
     allow_extra_fields_at: list[str] = Field(default_factory=list)
     null_equals_missing_at: list[str] = Field(default_factory=list)
+    item_fields: list[str] = Field(default_factory=list)
+
+    @field_validator("item_fields")
+    @classmethod
+    def validate_item_fields(cls, pointers: list[str]) -> list[str]:
+        if any(not _is_pointer(pointer) for pointer in pointers):
+            raise ValueError("item_fields must contain non-root JSON pointers")
+        if len(pointers) != len(set(pointers)):
+            raise ValueError("item_fields must contain distinct pointers")
+        return sorted(pointers)
 
     @field_validator("unordered_paths")
     @classmethod
@@ -121,6 +131,13 @@ class _ValueCheckIdentity(_CheckIdentity):
 
     @model_validator(mode="after")
     def validate_order_mode(self):
+        if self.item_fields and (
+            self.unordered_paths
+            or self.allow_extra_fields_at
+            or self.null_equals_missing_at
+            or self.absolute_tolerance is not None
+        ):
+            raise ValueError("item_fields only combines with root unordered comparison")
         if self.unordered and self.unordered_paths:
             raise ValueError("use unordered or unordered_paths")
         array_paths = [()] if self.unordered else list(map(_decode_pointer, self.unordered_paths))
@@ -158,6 +175,7 @@ class _ExpectedExceptionCheck(_ValueCheckIdentity):
             or self.unordered_paths
             or self.allow_extra_fields_at
             or self.null_equals_missing_at
+            or self.item_fields
         ):
             raise ValueError("value comparison options do not apply to expected exceptions")
         return self
@@ -475,6 +493,8 @@ def _compare(
     left_label: str,
     right_label: str,
 ) -> tuple[str, str]:
+    if check.item_fields:
+        return _compare_array_fields(reference, candidate, check, left_label, right_label)
     if check.unordered and isinstance(reference, list) and isinstance(candidate, list):
         return _compare_unordered(reference, candidate, right_label)
 
@@ -548,7 +568,8 @@ def _compare_outcomes(
         return _compare(expected, observed.value, check, left_label, right_label)
     observed_outcome = observed if isinstance(observed, RaisedValue) else observed.value
     matches = (
-        isinstance(expected, ExceptionSpec)
+        not check.item_fields
+        and isinstance(expected, ExceptionSpec)
         and isinstance(observed, RaisedValue)
         and expected.exception_type == observed.exception_type
         and (
@@ -639,6 +660,53 @@ def _follow_pointer(value, pointer):
             return _MISSING
         value = value[index]
     return value
+
+
+def _project_array_fields(
+    value: JsonValue, pointers: list[str], label: str
+) -> list[dict[str, JsonValue]]:
+    if not isinstance(value, list):
+        raise ValueError(f"{label} must be an array to compare selected item fields.")
+    projected = []
+    for index, item in enumerate(value):
+        fields = {}
+        for pointer in pointers:
+            member = _follow_pointer(item, pointer)
+            if member is _MISSING:
+                location = _encode_pointer((str(index), *_decode_pointer(pointer)))
+                raise ValueError(
+                    f"{label} missing selected field at {_preview(json.dumps(location))}."
+                )
+            fields[pointer] = member
+        projected.append(fields)
+    return projected
+
+
+def _compare_array_fields(
+    reference: JsonValue,
+    candidate: JsonValue,
+    check: _ValueCheckIdentity,
+    left_label: str,
+    right_label: str,
+) -> tuple[str, str]:
+    try:
+        left = _project_array_fields(reference, check.item_fields, left_label)
+        right = _project_array_fields(candidate, check.item_fields, right_label)
+    except ValueError as exc:
+        return "fail", str(exc)
+    if check.unordered:
+        return _compare_unordered(left, right, f"{right_label} projected")
+    difference = _first_difference(left, right)
+    if difference is None:
+        return (
+            "pass",
+            f"{right_label} matched the selected fields in all {len(left)} array items in order.",
+        )
+    path, before, after = difference
+    if len(path) >= 2:
+        position, field, *remainder = path
+        path = (position, *_decode_pointer(field), *remainder)
+    return "fail", _difference_evidence((path, before, after), left_label, right_label)
 
 
 def _is_finite_number(value):
@@ -787,6 +855,8 @@ def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity
         return sha256(_canonical(identity).encode()).hexdigest()
     if isinstance(check, (ValueCheck, ValueRunCheck)):
         value = check.expected
+        if check.item_fields:
+            value = _project_array_fields(value, check.item_fields, "Expected")
         if check.unordered and isinstance(value, list):
             value = sorted(value, key=_canonical)
         if check.unordered_paths or check.allow_extra_fields_at or check.null_equals_missing_at:
@@ -812,6 +882,8 @@ def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity
         key.append({"allow_extra_fields_at": check.allow_extra_fields_at})
     if check.null_equals_missing_at:
         key.append({"null_equals_missing_at": check.null_equals_missing_at})
+    if check.item_fields:
+        key.append({"item_fields": check.item_fields})
     return sha256(_canonical(key).encode()).hexdigest()
 
 
