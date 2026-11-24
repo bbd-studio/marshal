@@ -1,6 +1,6 @@
 """Turn observed JSON values into patch-bound functional check evidence."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from fractions import Fraction
 from hashlib import sha256
@@ -81,6 +81,7 @@ class _ValueCheckIdentity(BaseModel):
     unordered: bool = False
     unordered_paths: list[str] = Field(default_factory=list)
     allow_extra_fields_at: list[str] = Field(default_factory=list)
+    null_equals_missing_at: list[str] = Field(default_factory=list)
 
     @field_validator("unordered_paths")
     @classmethod
@@ -101,14 +102,35 @@ class _ValueCheckIdentity(BaseModel):
             raise ValueError("allow_extra_fields_at must contain distinct pointers")
         return sorted(pointers)
 
+    @field_validator("null_equals_missing_at")
+    @classmethod
+    def validate_null_paths(cls, pointers: list[str]) -> list[str]:
+        if any(not _is_pointer(pointer) for pointer in pointers):
+            raise ValueError("null_equals_missing_at must contain non-root JSON pointers")
+        ordered = sorted(map(_decode_pointer, pointers))
+        if any(right[: len(left)] == left for left, right in zip(ordered, ordered[1:])):
+            raise ValueError(
+                "null_equals_missing_at paths must be distinct and cannot contain one another"
+            )
+        return sorted(pointers)
+
     @model_validator(mode="after")
     def validate_order_mode(self):
         if self.unordered and self.unordered_paths:
             raise ValueError("use unordered or unordered_paths")
         array_paths = [()] if self.unordered else list(map(_decode_pointer, self.unordered_paths))
-        for object_path in map(_decode_pointer, self.allow_extra_fields_at):
+        object_paths = list(map(_decode_pointer, self.allow_extra_fields_at))
+        for object_path in object_paths:
             if any(object_path[: len(array)] == array for array in array_paths):
                 raise ValueError("object field rules cannot apply at or below an unordered array")
+        for nullable in map(_decode_pointer, self.null_equals_missing_at):
+            if any(
+                nullable[: len(array)] == array or array[: len(nullable)] == nullable
+                for array in array_paths
+            ):
+                raise ValueError("null field rules cannot overlap unordered array paths")
+            if any(path[: len(nullable)] == nullable for path in object_paths):
+                raise ValueError("object subset rules cannot apply at or below a null field path")
         return self
 
 
@@ -130,6 +152,7 @@ class _ExpectedExceptionCheck(_ValueCheckIdentity):
             or self.unordered
             or self.unordered_paths
             or self.allow_extra_fields_at
+            or self.null_equals_missing_at
         ):
             raise ValueError("value comparison options do not apply to expected exceptions")
         return self
@@ -203,7 +226,12 @@ _MISSING = object()
 
 
 def _first_difference(
-    reference, candidate, path=(), unordered_paths=frozenset(), object_subset_paths=frozenset()
+    reference,
+    candidate,
+    path=(),
+    unordered_paths=frozenset(),
+    object_subset_paths=frozenset(),
+    nullable_fields=None,
 ):
     if type(reference) is not type(candidate):
         return path, reference, candidate
@@ -211,13 +239,22 @@ def _first_difference(
         keys = (
             reference.keys() if path in object_subset_paths else reference.keys() | candidate.keys()
         )
+        optional = nullable_fields.get(path, ()) if nullable_fields else ()
+        if optional:
+            keys = keys | optional
         for key in sorted(keys):
+            left, right = reference.get(key, _MISSING), candidate.get(key, _MISSING)
+            if key in optional and (
+                (left is None and right is _MISSING) or (left is _MISSING and right is None)
+            ):
+                continue
             difference = _first_difference(
-                reference.get(key, _MISSING),
-                candidate.get(key, _MISSING),
+                left,
+                right,
                 (*path, key),
                 unordered_paths,
                 object_subset_paths,
+                nullable_fields,
             )
             if difference is not None:
                 return difference
@@ -230,7 +267,12 @@ def _first_difference(
             )
         for index, (left, right) in enumerate(zip(reference, candidate)):
             difference = _first_difference(
-                left, right, (*path, str(index)), unordered_paths, object_subset_paths
+                left,
+                right,
+                (*path, str(index)),
+                unordered_paths,
+                object_subset_paths,
+                nullable_fields,
             )
             if difference is not None:
                 return difference
@@ -294,25 +336,32 @@ def _normalize_reference(
     value: JsonValue,
     unordered_paths: frozenset[tuple[str, ...]],
     object_subset_paths: frozenset[tuple[str, ...]],
+    nullable_paths: frozenset[tuple[str, ...]],
 ) -> JsonValue:
-    remaining = dict.fromkeys(unordered_paths, "array") | dict.fromkeys(
-        object_subset_paths, "object"
+    remaining = (
+        dict.fromkeys(unordered_paths, "unordered path")
+        | dict.fromkeys(object_subset_paths, "object subset path")
+        | dict.fromkeys((path[:-1] for path in nullable_paths), "null field parent")
     )
 
-    def invalid(path, kind):
-        label = "unordered path" if kind == "array" else "object subset path"
+    def invalid(path, label):
+        kind = "array" if label == "unordered path" else "object"
         return ValueError(f"{label} {_encode_pointer(path)!r} must identify a reference {kind}")
 
     def visit(node, path):
         kind = remaining.pop(path, None)
-        if kind == "array":
+        if kind == "unordered path":
             if not isinstance(node, list):
                 raise invalid(path, kind)
             return sorted(node, key=_canonical)
-        if kind == "object" and not isinstance(node, dict):
+        if kind is not None and not isinstance(node, dict):
             raise invalid(path, kind)
         if isinstance(node, dict):
-            return {key: visit(child, (*path, key)) for key, child in node.items()}
+            return {
+                key: visit(child, (*path, key))
+                for key, child in node.items()
+                if child is not None or (*path, key) not in nullable_paths
+            }
         if isinstance(node, list):
             return [visit(child, (*path, str(index))) for index, child in enumerate(node)]
         return node
@@ -339,11 +388,19 @@ def _compare(
     approximate = left != right and _within_tolerance(reference, candidate, tolerance)
     locations = frozenset(map(_decode_pointer, check.unordered_paths))
     object_subsets = frozenset(map(_decode_pointer, check.allow_extra_fields_at))
-    if locations or object_subsets:
-        _normalize_reference(reference, locations, object_subsets)
+    nullable = frozenset(map(_decode_pointer, check.null_equals_missing_at))
+    if locations or object_subsets or nullable:
+        _normalize_reference(reference, locations, object_subsets, nullable)
+    nullable_fields = defaultdict(set)
+    for path in nullable:
+        nullable_fields[path[:-1]].add(path[-1])
     difference = (
         _first_difference(
-            reference, candidate, unordered_paths=locations, object_subset_paths=object_subsets
+            reference,
+            candidate,
+            unordered_paths=locations,
+            object_subset_paths=object_subsets,
+            nullable_fields=nullable_fields,
         )
         if left != right
         else None
@@ -356,6 +413,8 @@ def _compare(
             evidence += " Declared arrays match by item count."
         if left != right and object_subsets:
             evidence += " Required fields match at declared object paths."
+        if left != right and nullable:
+            evidence += " Null and missing fields compare equally at declared paths."
         return "pass", evidence
 
     path, before, after = difference
@@ -462,11 +521,12 @@ def _definition(seed: str, check: _ValueCheckIdentity) -> str:
         value = check.expected
         if check.unordered and isinstance(value, list):
             value = sorted(value, key=_canonical)
-        if check.unordered_paths or check.allow_extra_fields_at:
+        if check.unordered_paths or check.allow_extra_fields_at or check.null_equals_missing_at:
             value = _normalize_reference(
                 value,
                 frozenset(map(_decode_pointer, check.unordered_paths)),
                 frozenset(map(_decode_pointer, check.allow_extra_fields_at)),
+                frozenset(map(_decode_pointer, check.null_equals_missing_at)),
             )
         key = ["json-value-v1", seed, check.id, _canonical(value)]
     elif isinstance(check, _ExpectedExceptionCheck):
@@ -482,6 +542,8 @@ def _definition(seed: str, check: _ValueCheckIdentity) -> str:
         key.append({"unordered_paths": check.unordered_paths})
     if check.allow_extra_fields_at:
         key.append({"allow_extra_fields_at": check.allow_extra_fields_at})
+    if check.null_equals_missing_at:
+        key.append({"null_equals_missing_at": check.null_equals_missing_at})
     return sha256(_canonical(key).encode()).hexdigest()
 
 

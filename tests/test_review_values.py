@@ -744,3 +744,77 @@ def test_extra_fields_coexist_with_unordered_child_and_bind_the_policy():
     wrong = run("head", {"ids": [1, 2]}, ["/typo"])
     with pytest.raises(ValueError, match="must identify a reference object"):
         merge_value_runs("patch", before, wrong)
+
+
+def test_null_equals_missing_is_scoped_to_optional_object_fields():
+    old = {"choice": {"finish_reason": None, "logprobs": None}}
+    cases = [
+        ("benign", {"choice": {"finish_reason": None}}),
+        ("required-null", {"choice": {}}),
+        ("non-null", {"choice": {"finish_reason": None, "logprobs": False}}),
+        ("missing-parent", {}),
+    ]
+    checks = [
+        pair(name, old, old, new).model_copy(
+            update={"null_equals_missing_at": ["/choice/logprobs"]}
+        )
+        for name, new in cases
+    ]
+    result = evidence(checks)
+    assert compare_checks(result.checks)["regressions"] == [
+        "required-null",
+        "non-null",
+        "missing-parent",
+    ]
+    assert 'First difference at "/choice/finish_reason"' in result.checks[1].head.evidence
+
+
+def test_null_policy_is_not_bypassed_by_extra_fields():
+    expected = {"data": {"id": 12}}
+    check = pair("compat", expected, expected, {"data": {"id": 12, "trace": 7}})
+    check = check.model_copy(
+        update={"null_equals_missing_at": ["/data/trace"], "allow_extra_fields_at": ["/data"]}
+    )
+    assert compare_checks(evidence([check]).checks)["regressions"] == ["compat"]
+
+
+def test_independent_null_expectations_bind_the_same_definition():
+    def run(revision, expected, observed, pointers):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                ValueRunCheck(
+                    id="r",
+                    title="r",
+                    definition_sha256="a" * 64,
+                    expected=expected,
+                    observation=ObservedValue(value=observed),
+                    null_equals_missing_at=pointers,
+                )
+            ],
+        )
+
+    options = ["/output/optional"]
+    plain = {"output": {"id": 1}}
+    nullable = {"output": {"id": 1, "optional": None}}
+    before = run("base", plain, nullable, options)
+    after = run("head", nullable, plain, options)
+    merged = merge_value_runs("patch", before, after)
+    assert merged.checks[0].base.definition_sha256 == merged.checks[0].head.definition_sha256
+    assert merged.checks[0].base.status == merged.checks[0].head.status == "pass"
+    assert compare_checks(merge_value_runs("patch", before, run("head", plain, plain, [])).checks)[
+        "incomparable"
+    ] == ["r"]
+
+    invalid = run("head", {"output": [1]}, {"output": [1]}, ["/output/0"])
+    with pytest.raises(ValueError, match="must identify a reference object"):
+        merge_value_runs("patch", before, invalid)
+    record = before.checks[0].model_dump()
+    with pytest.raises(ValueError, match="cannot overlap unordered array paths"):
+        ValueRunCheck.model_validate(
+            {
+                **record,
+                "null_equals_missing_at": ["/output/2/optional"],
+                "unordered_paths": ["/output"],
+            }
+        )

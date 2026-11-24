@@ -242,6 +242,11 @@ still compare exactly. The same rule works for a path-equivalence check, with th
 applying to extra fields on the candidate side. Object rules can contain a declared unordered
 array, and cannot target objects inside an unordered array.
 
+Use `"null_equals_missing_at": ["/choice/logprobs"]` when a specific object field can be absent
+or explicitly null. The reference parent must be an object. Values other than null still compare
+normally, and absence is compared strictly at every unlisted field. This option also works for
+path equivalence and independent reports. It cannot overlap an unordered array rule.
+
 When the tested operation raises, record
 `{"status":"raised","exception_type":"ValueError","message":"optional text"}`.
 For a check that expects an exception, provide `expected_exception` in place of `expected`.
