@@ -318,6 +318,19 @@ def cmd_plan_test_inputs(a) -> int:
     ))
 
 
+def cmd_checks_values(a) -> int:
+    from pydantic import TypeAdapter
+    from marshal_core.review_values import ValueCheck, value_check_evidence
+
+    diff = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
+    checks = TypeAdapter(list[ValueCheck]).validate_json(Path(a.observations).read_bytes())
+    evidence = value_check_evidence(
+        diff, checks, base_revision=a.base_revision, head_revision=a.head_revision,
+        definition_sha256=a.definition_sha256,
+    )
+    return _emit(evidence.model_dump())
+
+
 def cmd_review_verify(a) -> int:
     # ③ 对抗式验证二段: 按 skeptic 投票裁决每条发现 (default-to-refute)。
     # --run-id: ⑧ 顺手把每条发现的裁决链落 review trace (不带则行为不变, 纯函数)。
@@ -1026,6 +1039,15 @@ def build_parser() -> argparse.ArgumentParser:
     junit.add_argument("--base-not-applicable",
                        help="JSON array declaring tests for capabilities unavailable on base")
     junit.set_defaults(func=cmd_checks_junit)
+
+    values = sub.add_parser("checks-values", help="compare observed JSON values against expected values")
+    values.add_argument("diff", help="unified diff path or - for stdin")
+    values.add_argument("observations", help="JSON array of expected values and base/head observations")
+    values.add_argument("--base-revision", required=True)
+    values.add_argument("--head-revision", required=True)
+    values.add_argument("--definition-sha256", required=True,
+                        help="hash identifying the shared test definitions, inputs and configuration")
+    values.set_defaults(func=cmd_checks_values)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")
     inputs.add_argument("domain", help="JSON field-to-values map path or - for stdin")

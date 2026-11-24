@@ -213,6 +213,23 @@ evidence = python_call_evidence(
 )
 ```
 
+Use `checks-values` for tests that capture return values, output sequences or structured settings.
+Each entry in the JSON array declares an `id`, `title`, `expected` and the `base` and `head`
+observations. An observed result uses `{"status":"observed","value":...}`. For an unavailable
+observation, supply a status of `skipped`, `error`, or `not_applicable` with an `evidence` string.
+Results use exact JSON value comparison. Array order and string whitespace are significant.
+Object keys are compared in sorted order. Boolean, integer and decimal observations are distinct.
+
+```bash
+python -m marshal_core.cli checks-values change.diff observations.json \
+  --base-revision "$BASE_SHA" --head-revision "$HEAD_SHA" \
+  --definition-sha256 "$TEST_DEFINITION_SHA" > evidence.json
+```
+
+Supply a digest for the shared probe definitions, inputs and environment. The report also binds
+each comparison to its expected value. Python callers can construct `ValueCheck` objects and pass
+them to `marshal_core.review_values.value_check_evidence`.
+
 Use `plan-test-inputs` to select cases from an explicit JSON field-to-values map for an existing
 functional test. It prioritizes uncovered individual values and then uncovered pairs within the
 case limit. Field and value order breaks ties. The command runs locally without an API key.
