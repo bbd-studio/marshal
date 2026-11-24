@@ -5,9 +5,18 @@ from collections.abc import Sequence
 from fractions import Fraction
 from hashlib import sha256
 import json
+import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from marshal_core.review_checks import CheckComparison, CheckEvidence, CheckObservation
 
@@ -30,6 +39,14 @@ ValueObservation = Annotated[ObservedValue | UnavailableValue, Field(discriminat
 AbsoluteTolerance = Annotated[float | None, Field(gt=0, allow_inf_nan=False)]
 
 
+def _decode_pointer(pointer: str) -> tuple[str, ...]:
+    return tuple(part.replace("~1", "/").replace("~0", "~") for part in pointer[1:].split("/"))
+
+
+def _encode_pointer(path: tuple[str, ...]) -> str:
+    return "".join("/" + part.replace("~", "~0").replace("/", "~1") for part in path)
+
+
 class _ValueCheckIdentity(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -37,6 +54,25 @@ class _ValueCheckIdentity(BaseModel):
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     absolute_tolerance: AbsoluteTolerance = None
     unordered: bool = False
+    unordered_paths: list[str] = Field(default_factory=list)
+
+    @field_validator("unordered_paths")
+    @classmethod
+    def validate_unordered_paths(cls, pointers: list[str]) -> list[str]:
+        if any(
+            not pointer.startswith("/") or re.search(r"~(?![01])", pointer) for pointer in pointers
+        ):
+            raise ValueError("unordered_paths must contain non-root JSON pointers")
+        ordered_paths = sorted(map(_decode_pointer, pointers))
+        if any(right[: len(left)] == left for left, right in zip(ordered_paths, ordered_paths[1:])):
+            raise ValueError("unordered_paths must be distinct and cannot contain one another")
+        return sorted(pointers)
+
+    @model_validator(mode="after")
+    def validate_order_mode(self):
+        if self.unordered and self.unordered_paths:
+            raise ValueError("use unordered or unordered_paths")
+        return self
 
 
 class ValueCheck(_ValueCheckIdentity):
@@ -100,7 +136,7 @@ def _preview(encoded: str) -> str:
 _MISSING = object()
 
 
-def _first_difference(reference, candidate, path=()):
+def _first_difference(reference, candidate, path=(), unordered_paths=frozenset()):
     if type(reference) is not type(candidate):
         return path, reference, candidate
     if isinstance(reference, dict):
@@ -109,12 +145,19 @@ def _first_difference(reference, candidate, path=()):
                 reference.get(key, _MISSING),
                 candidate.get(key, _MISSING),
                 (*path, key),
+                unordered_paths,
             )
             if difference is not None:
                 return difference
     elif isinstance(reference, list):
+        if path in unordered_paths:
+            return (
+                None
+                if _multiset(reference) == _multiset(candidate)
+                else (path, reference, candidate)
+            )
         for index, (left, right) in enumerate(zip(reference, candidate)):
-            difference = _first_difference(left, right, (*path, str(index)))
+            difference = _first_difference(left, right, (*path, str(index)), unordered_paths)
             if difference is not None:
                 return difference
         if len(reference) != len(candidate):
@@ -129,9 +172,9 @@ def _first_difference(reference, candidate, path=()):
     return None
 
 
-def _difference_evidence(reference, candidate, left_label: str, right_label: str) -> str:
-    path, left, right = _first_difference(reference, candidate)
-    pointer = "".join("/" + part.replace("~", "~0").replace("/", "~1") for part in path)
+def _difference_evidence(difference, left_label: str, right_label: str) -> str:
+    path, left, right = difference
+    pointer = _encode_pointer(path)
 
     def preview(value):
         return "<missing>" if value is _MISSING else _preview(_canonical(value))
@@ -173,6 +216,30 @@ def _compare_unordered(
     return "fail", f"{right_label} array has " + " ".join(differences)
 
 
+def _normalize_unordered(value: JsonValue, selected: frozenset[tuple[str, ...]]) -> JsonValue:
+    remaining = set(selected)
+
+    def visit(node, path):
+        if path in remaining:
+            if not isinstance(node, list):
+                raise ValueError(
+                    f"unordered path {_encode_pointer(path)!r} must identify a reference array"
+                )
+            remaining.remove(path)
+            return sorted(node, key=_canonical)
+        if isinstance(node, dict):
+            return {key: visit(child, (*path, key)) for key, child in node.items()}
+        if isinstance(node, list):
+            return [visit(child, (*path, str(index))) for index, child in enumerate(node)]
+        return node
+
+    normalized = visit(value, ())
+    if remaining:
+        pointer = _encode_pointer(min(remaining))
+        raise ValueError(f"unordered path {pointer!r} must identify a reference array")
+    return normalized
+
+
 def _compare(
     reference: JsonValue,
     candidate: JsonValue,
@@ -186,13 +253,31 @@ def _compare(
     left, right = _canonical(reference), _canonical(candidate)
     tolerance = check.absolute_tolerance
     approximate = left != right and _within_tolerance(reference, candidate, tolerance)
-    if left == right or approximate:
+    locations = frozenset(map(_decode_pointer, check.unordered_paths))
+    if locations:
+        _normalize_unordered(reference, locations)
+    difference = (
+        _first_difference(reference, candidate, unordered_paths=locations)
+        if left != right
+        else None
+    )
+    if left == right or approximate or difference is None:
         evidence = f"{left_label} {_preview(left)}. {right_label} {_preview(right)}."
         if approximate:
             evidence += f" Absolute tolerance {tolerance} satisfied."
+        elif left != right and locations:
+            evidence += " Declared arrays match by item count."
         return "pass", evidence
 
-    evidence = _difference_evidence(reference, candidate, left_label, right_label)
+    path, before, after = difference
+    if path in locations and isinstance(before, list) and isinstance(after, list):
+        _, details = _compare_unordered(before, after, right_label)
+        return (
+            "fail",
+            f"First difference at {_preview(json.dumps(_encode_pointer(path)))}. {details}",
+        )
+
+    evidence = _difference_evidence(difference, left_label, right_label)
     if tolerance is not None:
         evidence += f" Absolute tolerance {tolerance} applies to matching scalar numeric types."
     return "fail", evidence
@@ -249,18 +334,22 @@ def _definition(
     seed: str, check: ValueCheck | EquivalenceCheck | ValueRunCheck | EquivalenceRunCheck
 ) -> str:
     if isinstance(check, (ValueCheck, ValueRunCheck)):
-        expected = (
-            "[" + ",".join(sorted(map(_canonical, check.expected))) + "]"
-            if check.unordered and isinstance(check.expected, list)
-            else _canonical(check.expected)
-        )
-        key = ["json-value-v1", seed, check.id, expected]
+        value = check.expected
+        if check.unordered and isinstance(value, list):
+            value = sorted(value, key=_canonical)
+        if check.unordered_paths:
+            value = _normalize_unordered(
+                value, frozenset(map(_decode_pointer, check.unordered_paths))
+            )
+        key = ["json-value-v1", seed, check.id, _canonical(value)]
     else:
         key = ["json-path-equivalence-v1", seed, check.id]
     if check.absolute_tolerance is not None:
         key.append({"absolute_tolerance": check.absolute_tolerance})
     if check.unordered:
         key.append({"unordered": True})
+    if check.unordered_paths:
+        key.append({"unordered_paths": check.unordered_paths})
     return sha256(_canonical(key).encode()).hexdigest()
 
 

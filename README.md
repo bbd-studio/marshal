@@ -228,6 +228,13 @@ array by item counts and reports missing and extra items. Nested array order and
 remain significant. For independent `checks-value-runs` artifacts, the same expected items may
 appear in different orders. A change to the comparison mode makes the definitions incomparable.
 
+For structured values, set `"unordered_paths": ["/events/0/model_ids"]` to compare the named
+nested array by item counts while preserving order everywhere else, including the event sequence.
+Use JSON Pointer escaping (`~1` for slash and `~0` for tilde). Each pointer must identify an array
+in the reference, and pointers must be distinct and disjoint. Use either `unordered_paths` or the
+root-array `unordered` option. Independent reports normalize the declared arrays in expected values
+before comparing check definitions.
+
 For a scalar whose contract allows rounding, set a positive `absolute_tolerance` on that check.
 Marshal applies it to two integers or two decimal values. The tolerance applies only to scalar numbers of the same type. Record the tolerance in both reports when using
 `checks-value-runs`. A tolerance change makes the definitions incomparable.

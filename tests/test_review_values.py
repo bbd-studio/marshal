@@ -481,3 +481,83 @@ def test_unordered_paths_in_paired_and_independent_reports():
     assert merge_value_runs("patch", run("base", both.base), run("head", both.head)) == paired
     assert compare_checks(paired.checks)["regressions"] == ["paths"]
     assert "Candidate array" in paired.checks[0].head.evidence
+
+
+def test_nested_unordered_preserves_event_order_and_duplicate_counts():
+    expected = {"events": [{"type": "start", "a/b~c": [1, True, 1]}, {"type": "done"}]}
+    allowed = ["/events/0/a~1b~0c"]
+    reordered = {"events": [{"type": "start", "a/b~c": [True, 1, 1]}, {"type": "done"}]}
+    missing = {"events": [{"type": "start", "a/b~c": [True, 1]}, {"type": "done"}]}
+    changed = {"events": [{"type": "done", "a/b~c": [True, 1, 1]}, {"type": "start"}]}
+    controls = [
+        pair("same", expected, expected, reordered),
+        pair("missing", expected, expected, missing),
+        pair("sequence", expected, expected, changed),
+    ]
+    result = evidence([row.model_copy(update={"unordered_paths": allowed}) for row in controls])
+    assert compare_checks(result.checks)["regressions"] == ["missing", "sequence"]
+    assert 'First difference at "/events/0/a~1b~0c".' in result.checks[1].head.evidence
+    assert "missing items (first value 1, count 1)" in result.checks[1].head.evidence
+    assert 'First difference at "/events/0/type".' in result.checks[2].head.evidence
+
+
+def test_nested_unordered_normalizes_expected_hash_and_preserves_policy():
+    def run(revision, data, paths):
+        return ValueRun(
+            revision=revision,
+            checks=[
+                ValueRunCheck(
+                    id="model",
+                    title="model",
+                    definition_sha256="a" * 64,
+                    unordered_paths=paths,
+                    expected=data,
+                    observation=ObservedValue(value=data),
+                )
+            ],
+        )
+
+    one = run("base", {"ids": [1, 2], "tags": ["a", "b"]}, ["/tags", "/ids"])
+    two = run("head", {"ids": [2, 1], "tags": ["b", "a"]}, ["/ids", "/tags"])
+    both = merge_value_runs("patch", one, two)
+    assert both.checks[0].base.definition_sha256 == both.checks[0].head.definition_sha256
+    different = run("head", {"ids": [2, 1], "tags": ["b", "a"]}, ["/ids"])
+    assert compare_checks(merge_value_runs("patch", one, different).checks)["incomparable"] == [
+        "model"
+    ]
+
+
+def test_nested_unordered_rejects_invalid_paths_and_checks_equivalence():
+    def paths(reference, candidate):
+        return PathObservations(
+            reference=ObservedValue(value=reference), candidate=ObservedValue(value=candidate)
+        )
+
+    good = paths({"items": [[1, 2], [3]]}, {"items": [[3], [1, 2]]})
+    bad = paths({"items": [[1, 2], [3]]}, {"items": [[3], [2, 1]]})
+    f = EquivalenceCheck(id="paths", title="paths", unordered_paths=["/items"], base=good, head=bad)
+    assert compare_checks(evidence([f]).checks)["regressions"] == ["paths"]
+
+    for invalid in ("", "items", "/items/~2bad"):
+        with pytest.raises(ValueError, match="non-root JSON pointers"):
+            EquivalenceCheck(
+                id="paths", title="paths", unordered_paths=[invalid], base=good, head=bad
+            )
+    with pytest.raises(ValueError, match="cannot contain one another"):
+        EquivalenceCheck(
+            id="paths", title="paths", unordered_paths=["/items", "/items/0"], base=good, head=bad
+        )
+    with pytest.raises(ValueError, match="use unordered or unordered_paths"):
+        EquivalenceCheck(
+            id="paths",
+            title="paths",
+            unordered=True,
+            unordered_paths=["/items"],
+            base=good,
+            head=bad,
+        )
+    for nonexistent in ("/typo", "/items/0/0", "/items/03"):
+        with pytest.raises(ValueError, match="must identify a reference array"):
+            evidence([f.model_copy(update={"unordered_paths": [nonexistent]})])
+    different = f.model_copy(update={"head": paths({"items": []}, {"items": None})})
+    assert compare_checks(evidence([different]).checks)["regressions"] == ["paths"]
