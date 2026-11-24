@@ -390,6 +390,12 @@ on each side of equality and an equal pair when available. It then favors other 
 before group and pair coverage. Null and nonnumeric values remain available as ordinary inputs.
 Use `comparison_pairs=` in Python. Exclusions apply before the nearest pairs are calculated.
 
+Use `--numeric-boundaries thresholds.json` for fixed cutoffs such as `{"count":[26]}`.
+The planner favors the closest eligible values below and above each cutoff and the exact value
+when present in the domain. It selects only declared values and honors exclusions and the case
+limit. This option also works with `plan-test-pairs` for shared context fields. Use
+`numeric_boundaries=` in Python.
+
 Use `plan-test-pairs` when two inputs should differ only in one field. The variants file is a JSON
 object such as `{"field":"encoding","reference":"plain","candidate":"alias"}`. Both values must
 be in the field's domain. Each pair uses the same values for every other field, and the planner

@@ -393,3 +393,62 @@ def test_isolation_counts_the_selected_boundary_and_then_continues_covering_valu
     ]
     assert result["individual_values_covered"] == 5
     assert result["pairs_covered"] == 3
+
+
+def test_numeric_boundaries_choose_nearest_eligible_values_on_each_side(tmp_path, capsys):
+    domain = {"count": [2, 4, 6, 9, 10, 11, 12], "mode": ["fixed"]}
+    path = tmp_path / "domain.json"
+    targets = tmp_path / "boundaries.json"
+    exclusions = tmp_path / "exclude.json"
+    path.write_text(json.dumps(domain))
+    targets.write_text(json.dumps({"count": [10]}))
+    exclusions.write_text(json.dumps([{"count": 11}]))
+    assert (
+        main(
+            [
+                "plan-test-inputs",
+                str(path),
+                "--limit",
+                "4",
+                "--numeric-boundaries",
+                str(targets),
+                "--exclude",
+                str(exclusions),
+            ]
+        )
+        == 0
+    )
+    plan = json.loads(capsys.readouterr().out)
+    assert [case["count"] for case in plan["cases"]] == [2, 10, 12, 9]
+    assert plan["candidate_combinations"] == 6
+    assert [case["count"] for case in plan_test_inputs(domain, limit=4)["cases"]] == [2, 4, 6, 9]
+
+
+def test_numeric_boundaries_work_for_matched_contexts_without_crossing_exclusions():
+    result = plan_test_input_pairs(
+        {"path": ["new", "legacy"], "length": [1, 3, 8, 9, 10, 11, 12]},
+        field="path",
+        reference="new",
+        candidate="legacy",
+        numeric_boundaries={"length": [9.5]},
+        exclude=[{"path": "legacy", "length": 10}],
+        limit=3,
+    )
+    assert [pair["reference"]["length"] for pair in result["pairs"]] == [1, 11, 9]
+    assert [pair["candidate"]["length"] for pair in result["pairs"]] == [1, 11, 9]
+    assert result["input_executions"] == 6
+
+    with pytest.raises(ValueError, match="unknown field"):
+        plan_test_input_pairs(
+            {"path": ["new", "legacy"]},
+            field="path",
+            reference="new",
+            candidate="legacy",
+            numeric_boundaries={"path": [0]},
+        )
+
+
+@pytest.mark.parametrize("cutoff", [True, None, "4", float("nan"), float("inf")])
+def test_numeric_boundary_requires_finite_real_numbers(cutoff):
+    with pytest.raises(ValueError, match="thresholds must be finite numbers"):
+        plan_test_inputs({"count": [0, 1]}, numeric_boundaries={"count": [cutoff]})

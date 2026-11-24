@@ -95,6 +95,29 @@ def _numeric_endpoints(varying):
     return endpoints
 
 
+def _numeric_boundaries(boundaries, values_by_field):
+    if boundaries is None:
+        return []
+    if not isinstance(boundaries, dict):
+        raise ValueError("numeric_boundaries must be a field-to-numbers object")
+    comparisons = []
+    for field, numbers in boundaries.items():
+        if field not in values_by_field:
+            raise ValueError(f"numeric boundary references unknown field {field!r}")
+        if not isinstance(numbers, list) or not numbers:
+            raise ValueError("each numeric boundary field must have a non-empty number list")
+        if not any(type(value) in (int, float) for value in values_by_field[field]):
+            raise ValueError(f"numeric boundary field {field!r} must contain numeric domain values")
+        if any(type(number) not in (int, float) for number in numbers):
+            raise ValueError("numeric boundary thresholds must be finite numbers")
+        try:
+            targets = dict.fromkeys(Fraction(str(number)) for number in numbers)
+        except ValueError as error:
+            raise ValueError("numeric boundary thresholds must be finite numbers") from error
+        comparisons.extend((field, target) for target in targets)
+    return comparisons
+
+
 def _comparison_points(rows, pairs, field_indices, values_by_field):
     if not pairs:
         return {}
@@ -103,7 +126,7 @@ def _comparison_points(rows, pairs, field_indices, values_by_field):
             Fraction(str(value)) if type(value) in (int, float) else None
             for value in values_by_field[field]
         ]
-        for field in {field for pair in pairs for field in pair}
+        for field in {part for pair in pairs for part in pair if isinstance(part, str)}
     }
 
     def number(row, field):
@@ -115,7 +138,8 @@ def _comparison_points(rows, pairs, field_indices, values_by_field):
     for row in rows:
         distances = {}
         for index, (left, right) in enumerate(pairs):
-            a, b = number(row, left), number(row, right)
+            a = number(row, left)
+            b = number(row, right) if isinstance(right, str) else right
             if a is None or b is None:
                 continue
             difference = a - b
@@ -192,6 +216,7 @@ def plan_test_inputs(
     exclude: Sequence[dict[str, object]] = (),
     priority_groups: Sequence[Sequence[str]] = (),
     comparison_pairs: Sequence[Sequence[str]] = (),
+    numeric_boundaries: dict[str, list[int | float]] | None = None,
 ) -> TestInputPlan:
     """Cover unseen field values, then unseen pairs, from an ordered finite JSON domain.
 
@@ -200,6 +225,7 @@ def plan_test_inputs(
     Each exclusion removes combinations matching all of its field values.
     Priority groups give extra weight to numeric endpoints and then to untested group combinations.
     Comparison pairs favor the nearest eligible numeric values in each ordering.
+    Numeric boundaries apply that rule to a field and a fixed cutoff.
     The field and value order breaks ties. The function only selects data for the caller's tests.
     """
     _validate_bounds(domain, limit, max_combinations)
@@ -221,6 +247,7 @@ def plan_test_inputs(
         for group in _field_groups(priority_groups, domain.keys())
     ]
     comparisons = _field_groups(comparison_pairs, domain.keys(), exactly_two=True)
+    comparisons += _numeric_boundaries(numeric_boundaries, values_by_field)
     endpoints = _numeric_endpoints(varying) if priority_axes else {}
     remaining = [
         row
@@ -329,6 +356,7 @@ def plan_test_input_pairs(
     limit: int = 3,
     max_combinations: int = 4096,
     isolate_values: dict[str, list[object]] | None = None,
+    numeric_boundaries: dict[str, list[int | float]] | None = None,
     exclude: Sequence[dict[str, object]] = (),
 ) -> TestInputPairPlan:
     """Select common contexts for two declared variants of one field."""
@@ -341,6 +369,7 @@ def plan_test_input_pairs(
         limit=limit,
         max_combinations=max_combinations,
         isolate_values=isolate_values,
+        numeric_boundaries=numeric_boundaries,
         exclude=exclude,
     )
 
@@ -353,6 +382,7 @@ def plan_test_input_variants(
     limit: int = 3,
     max_combinations: int = 4096,
     isolate_values: dict[str, list[object]] | None = None,
+    numeric_boundaries: dict[str, list[int | float]] | None = None,
     exclude: Sequence[dict[str, object]] = (),
 ) -> TestInputPairPlan:
     """Select shared contexts for two coordinated sets of field values."""
@@ -410,12 +440,14 @@ def plan_test_input_variants(
             limit=limit,
             max_combinations=max_combinations,
             isolate_values=isolate_values,
+            numeric_boundaries=numeric_boundaries,
             exclude=context_exclusions,
         )
         selected = plan["cases"]
         candidate_contexts = plan["candidate_combinations"]
     else:
         _isolation_points(isolate_values, {}, {})
+        _numeric_boundaries(numeric_boundaries, {})
         selected, candidate_contexts = [{}], 1
 
     def with_variant(context, fixed):
