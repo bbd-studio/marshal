@@ -441,6 +441,14 @@ def cmd_continue_test_inputs(a) -> int:
     ))
 
 
+def cmd_fixture_feedback(a) -> int:
+    from marshal_core.review_value_fixtures import ValueFixtureSet, build_value_fixture_feedback
+
+    diff = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
+    fixtures = ValueFixtureSet.model_validate_json(Path(a.fixtures).read_bytes())
+    return _emit(build_value_fixture_feedback(diff, fixtures))
+
+
 def cmd_python_default_variants(a) -> int:
     from marshal_core.review_python_boundaries import python_default_variants
 
@@ -1380,6 +1388,12 @@ def build_parser() -> argparse.ArgumentParser:
     continuation.add_argument("--limit", type=int, default=1)
     continuation.add_argument("--max-combinations", type=int, default=4096)
     continuation.set_defaults(func=cmd_continue_test_inputs)
+
+    fixture_feedback = sub.add_parser("fixture-feedback",
+                                      help="derive execution feedback from paired value fixtures")
+    fixture_feedback.add_argument("diff", help="unified diff path or - for stdin")
+    fixture_feedback.add_argument("fixtures", help="patch-bound value fixture file")
+    fixture_feedback.set_defaults(func=cmd_fixture_feedback)
 
     pair_inputs = sub.add_parser("plan-test-pairs", help="select matched inputs for two field variants")
     pair_inputs.add_argument("domain", help="JSON field-to-values map path or - for stdin")

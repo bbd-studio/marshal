@@ -269,6 +269,45 @@ def test_review_cli_uses_same_fixture_for_observation_and_local_check(tmp_path, 
     assert "value fixtures refer to a different patch" in capsys.readouterr().out
 
 
+def test_fixture_feedback_uses_results_instead_of_matching_inputs(tmp_path, capsys):
+    patch, path, feedback = [tmp_path / name for name in (
+        "change.diff", "fixtures.json", "feedback.json",
+    )]
+    patch.write_text(PATCH)
+    both = {"left": True, "right": True}
+    retry = {"left": False, "right": True}
+
+    def record(check_id, input_row, target, expected, base, head, when="head_pass"):
+        return {"input": input_row, "verify": {"priority_case": target, "when": when}, "check": {
+            "id": check_id, "title": check_id, "expected": expected,
+            "base": {"status": "observed", "value": base}, "head": head,
+        }}
+
+    path.write_text(json.dumps({
+        "patch_sha256": sha256(PATCH.encode()).hexdigest(), "base_revision": "old",
+        "head_revision": "new", "definition_sha256": "c" * 64, "fixtures": [
+            record("left-hit", both, 0, "left", "allowed",
+                   {"status": "observed", "value": "left"}, when="fixed"),
+            record("right-masked", both, 1, "right", "allowed",
+                   {"status": "observed", "value": "left"}),
+            record("retry", retry, 1, "right", "allowed",
+                   {"status": "error", "evidence": "runner unavailable"}),
+        ],
+    }))
+    assert cli.main(["fixture-feedback", str(patch), str(path)]) == 0
+    output = capsys.readouterr().out
+    assert json.loads(output) == [{"input": both, "verified": [0]}]
+    feedback.write_text(output)
+    domain, targets = tmp_path / "domain.json", tmp_path / "targets.json"
+    domain.write_text(json.dumps({"left": [False, True], "right": [False, True]}))
+    targets.write_text(json.dumps([{"left": True}, {"right": True}]))
+    assert cli.main(["continue-test-inputs", str(domain), "--priority-cases", str(targets),
+                     "--observations", str(feedback)]) == 0
+    planned = json.loads(capsys.readouterr().out)
+    assert planned["cases"] == [retry]
+    assert planned["unverified_priority_cases"] == [1]
+
+
 def test_file_scope_routes_observations_by_paths_including_renames_and_deletions():
     rename = (
         "diff --git a/old name.py b/new name.py\n"

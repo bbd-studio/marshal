@@ -673,6 +673,13 @@ by avoiding previously verified targets and then keeping nominal values. It repo
 unverified targets and those with no untried eligible input. Planned cases only become
 verified after execution.
 
+Use `fixture-feedback change.diff fixtures.json` to produce that observation
+file from paired value fixtures. Add `"verify":{"priority_case":0,"when":"head_pass"}`
+to a fixture alongside its `check` for the output that would verify the target. Conditions include
+`head_pass`, `base_pass`, `fixed`, `regression` and `newly_applicable_failure`.
+Checks on the same input share a feedback row. A failed check leaves its target
+unverified, and an input with only incomparable checks stays available for retry.
+
 Use `--guard-path-inputs base.py` with the same domain to account for enclosing
 `if` and `else` conditions. This can also find a guard whose body and own test
 stay the same but whose enclosing conditions change. Bind each condition to

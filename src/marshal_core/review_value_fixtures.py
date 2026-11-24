@@ -1,6 +1,8 @@
 """Build a review's local checks and model observations from one fixture file."""
 
 from hashlib import sha256
+import json
+from typing import Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
@@ -19,6 +21,20 @@ from marshal_core.review_values import (
 )
 
 
+class FixtureVerification(BaseModel):
+    """A planning target and the outcome that verifies it."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    priority_case: int = Field(ge=0)
+    when: Literal["fixed", "regression", "head_pass", "base_pass", "newly_applicable_failure"]
+
+
+class FixtureFeedback(TypedDict):
+    input: dict[str, JsonValue]
+    verified: list[int]
+
+
 class ValueFixture(BaseModel):
     """Recorded input and the typed check for that input."""
 
@@ -27,6 +43,7 @@ class ValueFixture(BaseModel):
     input: JsonValue
     check: ValueCheck | ExceptionCheck | EquivalenceCheck | NumericRelationCheck
     paths: list[str] = Field(default_factory=list)
+    verify: FixtureVerification | None = None
 
 
 class ValueFixtureSet(BaseModel):
@@ -63,17 +80,45 @@ def _observed_payload(observation: ValueObservation | PathObservations) -> JsonV
     return observation.model_dump()
 
 
-def build_value_fixture_evidence(
-    diff: str, fixtures: ValueFixtureSet,
-) -> tuple[CheckEvidence, ReviewObservations | None]:
-    """Evaluate one source of outcomes and link its usable rows for model review."""
+def _evaluate_fixture_checks(diff: str, fixtures: ValueFixtureSet) -> CheckEvidence:
     if sha256(diff.encode()).hexdigest() != fixtures.patch_sha256:
         raise ValueError("the value fixtures refer to a different patch")
-    evidence = value_check_evidence(
+    return value_check_evidence(
         diff, [fixture.check for fixture in fixtures.fixtures],
         base_revision=fixtures.base_revision, head_revision=fixtures.head_revision,
         definition_sha256=fixtures.definition_sha256,
     )
+
+
+def build_value_fixture_feedback(diff: str, fixtures: ValueFixtureSet) -> list[FixtureFeedback]:
+    """Record tried inputs and verify only claims supported by comparable checks."""
+    checks = _evaluate_fixture_checks(diff, fixtures)
+    comparisons = compare_checks(checks.checks)["comparisons"]
+    cases: dict[str, tuple[dict[str, JsonValue], set[int]]] = {}
+    for fixture, comparison in zip(fixtures.fixtures, comparisons, strict=True):
+        if comparison["status"] == "incomparable":
+            continue
+        if not isinstance(fixture.input, dict):
+            raise ValueError("fixture feedback requires object inputs")
+        key = json.dumps(fixture.input, sort_keys=True, allow_nan=False)
+        _, verified = cases.setdefault(key, (fixture.input, set()))
+        claim = fixture.verify
+        if claim is None:
+            continue
+        observed = {
+            "head_pass": comparison["head"]["status"] == "pass",
+            "base_pass": comparison["base"]["status"] == "pass",
+        }.get(claim.when, comparison["status"] == claim.when)
+        if observed:
+            verified.add(claim.priority_case)
+    return [{"input": inputs, "verified": sorted(verified)} for inputs, verified in cases.values()]
+
+
+def build_value_fixture_evidence(
+    diff: str, fixtures: ValueFixtureSet,
+) -> tuple[CheckEvidence, ReviewObservations | None]:
+    """Evaluate one source of outcomes and link its usable rows for model review."""
+    evidence = _evaluate_fixture_checks(diff, fixtures)
     incomparable = set(compare_checks(evidence.checks)["incomparable"])
     rows = [
         ReviewObservation(
