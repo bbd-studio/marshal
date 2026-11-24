@@ -322,3 +322,81 @@ def test_checks_value_runs_cli(tmp_path, capsys, monkeypatch):
     assert CheckEvidence.model_validate_json(capsys.readouterr().out) == merge_value_runs(
         "patch", old, new
     )
+
+
+def test_tolerance_is_explicit_and_preserves_types_and_exact_structures():
+    def tolerated(identifier, expected, candidate, tolerance):
+        return ValueCheck(
+            id=identifier,
+            title=identifier,
+            expected=expected,
+            base=ObservedValue(value=expected),
+            head=ObservedValue(value=candidate),
+            absolute_tolerance=tolerance,
+        )
+
+    tests = [
+        tolerated("rounding", 0.3, 0.1 + 0.2, 1e-12),
+        tolerated("outside", 0.4, 0.5, 1e-12),
+        tolerated("numeric-type", 1, 1.0, 1e-12),
+        tolerated("boolean", 1, True, 1e-12),
+        tolerated("nested-is-exact", [0.3], [0.1 + 0.2], 1e-12),
+        tolerated("large-integer", 2**53 + 1, 2**53 + 2, 0.5),
+    ]
+    result = evidence(tests)
+    assert compare_checks(result.checks)["regressions"] == [item.id for item in tests[1:]]
+    assert "Absolute tolerance" in result.checks[0].head.evidence
+    assert evidence([pair("rounding", 0.3, 0.3, 0.1 + 0.2)]).checks[0].head.status == "fail"
+    edge = tolerated("inclusive-bound", 0.2, 0.3, 0.1)
+    assert evidence([edge]).checks[0].head.status == "pass"
+
+
+def test_tolerance_works_with_path_equivalence_and_single_revision_artifacts():
+    def paths(value):
+        return PathObservations(
+            reference=ObservedValue(value=0.3), candidate=ObservedValue(value=value)
+        )
+
+    both = EquivalenceCheck(
+        id="float", title="Float", absolute_tolerance=1e-12, base=paths(0.3), head=paths(0.1 + 0.2)
+    )
+    old = EquivalenceRunCheck(
+        id="float",
+        title="Float",
+        absolute_tolerance=1e-12,
+        definition_sha256="a" * 64,
+        paths=both.base,
+    )
+    new = EquivalenceRunCheck(
+        id="float",
+        title="Float",
+        absolute_tolerance=1e-12,
+        definition_sha256="a" * 64,
+        paths=both.head,
+    )
+
+    def run(revision, row):
+        return ValueRun(revision=revision, checks=[row])
+
+    paired = evidence([both])
+    assert paired.checks[0].head.status == "pass"
+    assert merge_value_runs("patch", run("base", old), run("head", new)) == paired
+
+    strict = EquivalenceRunCheck(
+        id="float", title="Float", definition_sha256="a" * 64, paths=both.head
+    )
+    joined = merge_value_runs("patch", run("base", old), run("head", strict))
+    assert compare_checks(joined.checks)["incomparable"] == ["float"]
+
+
+@pytest.mark.parametrize("invalid", [0.0, -1.0, float("nan"), float("inf"), True])
+def test_tolerance_requires_a_positive_finite_number(invalid):
+    with pytest.raises(ValueError):
+        ValueCheck(
+            id="bad",
+            title="Bad tolerance",
+            expected=0.0,
+            base=ObservedValue(value=0.0),
+            head=ObservedValue(value=0.0),
+            absolute_tolerance=invalid,
+        )

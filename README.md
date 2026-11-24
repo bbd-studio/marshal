@@ -222,6 +222,11 @@ Object keys are compared in sorted order. Boolean, integer and decimal observati
 For failures, the report shows the first differing location as a JSON pointer and the values there.
 In an ordered trace, the first pointer segment gives the zero-based step index.
 
+For a scalar whose contract allows rounding, set a positive `absolute_tolerance` on that check.
+Marshal applies it to two integers or two decimal values. Types, strings, arrays and objects
+continue to use exact comparison. Record the tolerance in both reports when using
+`checks-value-runs`. A tolerance change makes the definitions incomparable.
+
 ```bash
 python -m marshal_core.cli checks-values change.diff observations.json \
   --base-revision "$BASE_SHA" --head-revision "$HEAD_SHA" \
