@@ -61,27 +61,33 @@ def _repeat_check(
         definition = sha256(
             f"marshal-check-repeat-v1\n{min_confirmations}\n{example.base.definition_sha256}".encode()
         ).hexdigest()
+
+        def confirmed(side):
+            observation = getattr(example, side)
+            stable = all(getattr(trial, side).outcome == observation.outcome for trial in paired)
+            evidence = f"{summary} {observation.evidence}"
+            if not stable:
+                evidence += " Application outcomes differ across comparable observations."
+            return observation.model_copy(
+                update={
+                    "definition_sha256": definition,
+                    "evidence": evidence,
+                    "outcome": observation.outcome if stable else None,
+                }
+            )
+
         return CheckComparison(
             id=first.id,
             title=first.title,
-            base=example.base.model_copy(
-                update={
-                    "definition_sha256": definition,
-                    "evidence": f"{summary} {example.base.evidence}",
-                }
-            ),
-            head=example.head.model_copy(
-                update={
-                    "definition_sha256": definition,
-                    "evidence": f"{summary} {example.head.evidence}",
-                }
-            ),
+            base=confirmed("base"),
+            head=confirmed("head"),
         )
+    skipped = {"status": "skipped", "evidence": f"{summary} {reason}", "outcome": None}
     return CheckComparison(
         id=first.id,
         title=first.title,
-        base=first.base.model_copy(update={"status": "skipped", "evidence": f"{summary} {reason}"}),
-        head=first.head.model_copy(update={"status": "skipped", "evidence": f"{summary} {reason}"}),
+        base=first.base.model_copy(update=skipped),
+        head=first.head.model_copy(update=skipped),
     )
 
 
@@ -183,11 +189,12 @@ def merge_check_repetitions(
                 f"{reason} ({count})" for reason, count in sorted(unverified[identifier].items())
             )
             evidence = f"Condition could not be verified in {len(trials)} reports. {reasons}."
+            skipped = {"status": "skipped", "evidence": evidence, "outcome": None}
             comparison = CheckComparison(
                 id=first.id,
                 title=first.title,
-                base=first.base.model_copy(update={"status": "skipped", "evidence": evidence}),
-                head=first.head.model_copy(update={"status": "skipped", "evidence": evidence}),
+                base=first.base.model_copy(update=skipped),
+                head=first.head.model_copy(update=skipped),
             )
         else:
             report_count = len(trials) if recorded_conditions is not None else report_counts[label]

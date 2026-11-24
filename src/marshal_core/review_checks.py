@@ -3,10 +3,24 @@
 from collections.abc import Sequence
 from hashlib import sha256
 import json
-from typing import Literal
+from typing import Annotated, Literal
 from xml.etree import ElementTree
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
+
+
+class ReturnedOutcome(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    kind: Literal["returned"] = "returned"
+
+
+class RaisedOutcome(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    kind: Literal["raised"] = "raised"
+    exception_type: str = Field(min_length=1)
+
+
+ApplicationOutcome = Annotated[ReturnedOutcome | RaisedOutcome, Field(discriminator="kind")]
 
 
 class CheckObservation(BaseModel):
@@ -16,6 +30,14 @@ class CheckObservation(BaseModel):
     definition_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     status: Literal["pass", "fail", "skipped", "error", "not_applicable"]
     evidence: str = Field(min_length=1)
+    outcome: ApplicationOutcome | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_unknown_outcome(self, handler):
+        data = handler(self)
+        if self.outcome is None:
+            data.pop("outcome", None)
+        return data
 
 
 class CheckComparison(BaseModel):
@@ -48,6 +70,7 @@ def compare_checks(comparisons: list[CheckComparison]) -> dict:
         raise ValueError("check comparison IDs must be distinct")
     results = []
     persistent_failures = []
+    outcome_changes = []
     for check in comparisons:
         base, head = check.base, check.head
         status = "unchanged"
@@ -64,6 +87,13 @@ def compare_checks(comparisons: list[CheckComparison]) -> dict:
             status = "fixed"
         elif base.status == "fail" and head.status == "fail":
             persistent_failures.append(check.id)
+        if (
+            status not in {"incomparable", "newly_applicable_failure"}
+            and base.outcome is not None
+            and head.outcome is not None
+            and base.outcome != head.outcome
+        ):
+            outcome_changes.append(check.id)
         results.append({**check.model_dump(), "status": status})
     return {
         "comparisons": results,
@@ -71,6 +101,7 @@ def compare_checks(comparisons: list[CheckComparison]) -> dict:
         "newly_applicable_failures": [result["id"] for result in results
                                       if result["status"] == "newly_applicable_failure"],
         "persistent_failures": persistent_failures,
+        "outcome_changes": outcome_changes,
         "incomparable": [result["id"] for result in results if result["status"] == "incomparable"],
     }
 

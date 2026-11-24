@@ -9,6 +9,8 @@ from marshal_core.review_checks import (
     CheckComparison,
     CheckEvidence,
     CheckObservation,
+    RaisedOutcome,
+    ReturnedOutcome,
     compare_checks,
 )
 
@@ -106,6 +108,29 @@ def test_repeated_persistent_failures_need_matching_comparable_outcomes():
     assert result["persistent_failures"] == ["persistent"]
     assert result["regressions"] == []
     assert result["incomparable"] == ["intermittent", "single"]
+
+
+def test_repeat_summary_preserves_only_stable_application_outcomes():
+    def with_outcome(name, head):
+        pair = check(name, "fail", "fail")
+        pair.base.outcome = ReturnedOutcome()
+        pair.head.outcome = head
+        return pair
+
+    raised = RaisedOutcome(exception_type="ValueError")
+    one = report(with_outcome("stable", raised), with_outcome("type-changes", raised))
+    two = report(
+        with_outcome("stable", raised),
+        with_outcome("type-changes", RaisedOutcome(exception_type="TypeError")),
+    )
+    joined = merge_check_repetitions(PATCH, [one, two])
+    result = compare_checks(joined.checks)
+    assert result["outcome_changes"] == ["stable"]
+    assert result["persistent_failures"] == ["stable", "type-changes"]
+    changing = joined.checks[1].head
+    assert changing.outcome is None
+    assert "Application outcomes differ" in changing.evidence
+    assert "outcome" not in changing.model_dump()
 
 
 def test_repeats_validate_provenance_and_count():

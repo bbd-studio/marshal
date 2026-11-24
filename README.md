@@ -178,6 +178,12 @@ The list describes the check outcome across the patch. Use each side's evidence 
 whether the failure has the same cause. Use `checks-repeat` or `checks-value-trials` first when
 you want to require repeat observations.
 
+For expected-value, expected-exception and numeric relation checks, `checks.outcome_changes`
+lists comparable checks that switch between returning and raising or change exception type.
+Each side records its outcome kind and, for an exception, its type. Exception messages remain
+in the evidence. A changed outcome can accompany a repair, a regression or a persistent
+failure. Repeated reports retain the outcome kind and type when the comparable observations agree.
+
 For CI systems that already produce JUnit XML, `checks-junit` prepares the evidence file.
 Supply a digest for the shared test definition, inputs, environment and configuration.
 

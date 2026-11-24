@@ -170,7 +170,9 @@ def test_executed_checks_preserve_regressions_when_the_provider_fails(monkeypatc
         "checks": [
             {"id": "test-value", "title": "Value mismatch", "base": old, "head": new},
             {"id": "existing", "title": "Existing failure",
-             "base": {**old, "status": "fail", "evidence": "expected 1, got 3"}, "head": new},
+             "base": {**old, "status": "fail", "evidence": "raised TypeError",
+                      "outcome": {"kind": "raised", "exception_type": "TypeError"}},
+             "head": {**new, "outcome": {"kind": "returned"}}},
             {"id": "existing-mismatched", "title": "Different failing test",
              "base": {**old, "status": "fail"}, "head": {**new, "definition_sha256": "b" * 64}},
             {"id": "changed-input", "title": "Different configuration", "base": old,
@@ -195,6 +197,7 @@ def test_executed_checks_preserve_regressions_when_the_provider_fails(monkeypatc
     assert report["checks"]["regressions"] == ["test-value"]
     assert report["checks"]["newly_applicable_failures"] == ["new-export"]
     assert report["checks"]["persistent_failures"] == ["existing"]
+    assert report["checks"]["outcome_changes"] == ["existing"]
     assert report["checks"]["incomparable"] == [
         "existing-mismatched", "changed-input", "skipped-head",
         "new-export-different-definition", "same-revision",

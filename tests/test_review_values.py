@@ -1294,3 +1294,36 @@ def test_candidate_subset_normalizes_reference_order_but_hashes_policy_and_count
         head=ObservedValue(value=[1]),
     )
     assert compare_checks(evidence([type_mismatch]).checks)["regressions"] == ["strict"]
+
+
+def test_application_outcome_changes_keep_status_and_ignore_exception_messages():
+    from marshal_core.review_values import ExceptionCheck, ExceptionSpec, RaisedValue
+
+    def check(label, before, after):
+        return ExceptionCheck(
+            id=label,
+            title=label,
+            expected_exception=ExceptionSpec(exception_type="ValueError", message="expected"),
+            base=before,
+            head=after,
+        )
+
+    err = RaisedValue(exception_type="ValueError", message="expected")
+    wrong = RaisedValue(exception_type="TypeError", message="unexpected")
+    rows = [
+        check("wrong-value", ObservedValue(value={}), wrong),
+        check("changed-type", wrong, err),
+        check(
+            "changed-message", wrong, RaisedValue(exception_type="TypeError", message="different")
+        ),
+        check("setup-error", wrong, UnavailableValue(status="error", evidence="Setup failed.")),
+    ]
+    report = compare_checks(evidence(rows).checks)
+    assert report["outcome_changes"] == ["wrong-value", "changed-type"]
+    assert report["persistent_failures"] == ["wrong-value", "changed-message"]
+    assert "outcome" not in report["comparisons"][3]["head"]
+    assert report["comparisons"][0]["base"]["outcome"] == {"kind": "returned"}
+    assert report["comparisons"][1]["head"]["outcome"] == {
+        "kind": "raised",
+        "exception_type": "ValueError",
+    }

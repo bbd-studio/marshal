@@ -20,7 +20,14 @@ from pydantic import (
     model_validator,
 )
 
-from marshal_core.review_checks import CheckComparison, CheckEvidence, CheckObservation
+from marshal_core.review_checks import (
+    ApplicationOutcome,
+    CheckComparison,
+    CheckEvidence,
+    CheckObservation,
+    RaisedOutcome,
+    ReturnedOutcome,
+)
 
 
 class ObservedValue(BaseModel):
@@ -595,6 +602,14 @@ def _compare_outcomes(
     )
 
 
+def _application_outcome(observed: ValueObservation) -> ApplicationOutcome | None:
+    if isinstance(observed, ObservedValue):
+        return ReturnedOutcome()
+    if isinstance(observed, RaisedValue):
+        return RaisedOutcome(exception_type=observed.exception_type)
+    return None
+
+
 def _observe(
     observed: ValueObservation,
     expected: JsonValue | ExceptionSpec,
@@ -611,6 +626,7 @@ def _observe(
         definition_sha256=definition,
         status=status,
         evidence=evidence,
+        outcome=_application_outcome(observed),
     )
 
 
@@ -869,7 +885,11 @@ def _observe_relation(
     else:
         status, evidence = _evaluate_collection(observed.value, relation, relation.for_each)
     return CheckObservation(
-        revision=revision, definition_sha256=definition, status=status, evidence=evidence
+        revision=revision,
+        definition_sha256=definition,
+        status=status,
+        evidence=evidence,
+        outcome=_application_outcome(observed),
     )
 
 
