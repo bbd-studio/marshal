@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from marshal_core.review import aggregate_review
 from marshal_core.review_checks import CheckEvidence, compare_checks
+from marshal_core.review_patch_locations import patch_location_status, patch_locations
 
 
 LENSES = {
@@ -249,12 +250,19 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
              for patch in patches]
     if any(len(user) > max_input_chars for user in users):
         raise ValueError("the review input exceeds the configured character limit")
+    locations = [patch_locations(patch) for patch in patches]
     jobs = [(number, lens, user) for number, user in enumerate(users, 1) for lens in lenses]
 
     def run(job):
         number, lens, user = job
         trace = trace_edge_cases and lens == "edge-cases"
-        return {"unit": number, **_run_lens(model, lens, user, max_output_tokens, trace)}
+        call = _run_lens(model, lens, user, max_output_tokens, trace)
+        indexed = locations[number - 1]
+        checks = {
+            finding["key"]: patch_location_status(indexed, finding["file"], finding["line"])
+            for finding in call["findings"]
+        }
+        return {"unit": number, **call, "patch_location_checks": checks}
 
     with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as workers:
         calls = list(workers.map(run, jobs))

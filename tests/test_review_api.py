@@ -8,6 +8,7 @@ import pytest
 from marshal_core import cli
 from marshal_core.review_api import ChatCompletionsModel, review_patch
 from marshal_core.review_checks import CheckEvidence, compare_checks, junit_check_evidence
+from marshal_core.review_patch_locations import patch_locations
 
 
 PATCH = "diff --git a/demo.py b/demo.py\n--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
@@ -254,3 +255,43 @@ def test_junit_duplicate_ids_fail_before_results_are_paired():
     with pytest.raises(ValueError, match="duplicate JUnit"):
         junit_check_evidence(PATCH, xml, xml, base_revision="base", head_revision="head",
                              definition_sha256="a" * 64)
+
+
+def test_location_metadata_retains_findings_outside_the_review_unit():
+    first = (
+        'diff --git a/demo.py b/demo.py\n--- a/demo.py\n+++ b/demo.py\n'
+        '@@ -2,2 +2,2 @@\n unchanged\n-x = 1\n+x = 2\n'
+    )
+    second = PATCH.replace("demo.py", "other.py")
+    findings = [
+        FINDING | {"line": 3},
+        FINDING | {"line": 2},
+        FINDING | {"line": 1},
+        FINDING | {"file": "other.py"},
+        FINDING | {"line": None},
+    ]
+    transport = httpx.MockTransport(lambda request: reply(
+        findings if "unchanged" in json.loads(request.content)["messages"][1]["content"] else [],
+    ))
+    with httpx.Client(transport=transport) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        result = review_patch(first + second, model, lenses=("correctness",), scope="file")
+    call = result["calls"][0]
+    assert len(result["findings"]) == 5
+    assert [call["patch_location_checks"][f["key"]] for f in call["findings"]] == [
+        "changed_line", "context_line", "line_outside_hunks", "file_outside_patch", "no_line",
+    ]
+
+
+def test_patch_locations_handles_quoted_paths_and_header_like_added_lines():
+    patch = (
+        r'--- "a/\303\251.py"' "\n" r'+++ "b/\303\251.py"' "\n"
+        "@@ -2,1 +2,1 @@\n-old\n+++ not-a-header.py\n"
+        "@@ -6 +6 @@\n-old\n+new\n\\ No newline at end of file\n"
+    )
+    assert patch_locations(patch) == {"é.py": {2: "changed_line", 6: "changed_line"}}
+
+
+def test_patch_locations_preserves_real_b_directory_in_git_no_prefix_patch():
+    patch = "diff --git b/main.py b/main.py\n--- b/main.py\n+++ b/main.py\n@@ -1 +1 @@\n-a\n+b\n"
+    assert patch_locations(patch) == {"b/main.py": {1: "changed_line"}}

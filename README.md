@@ -183,6 +183,9 @@ for triage. A quorum indicates agreement between perspectives. Use behavioral ev
 review to verify the claim. The command exits with status 2 when it returns partial results and
 status 1 when the input or configuration is invalid. Oversize input is reported before a model call.
 Cached input and reasoning token counts are included when the provider reports them.
+Per-call `patch_location_checks` link finding keys to changed lines, context lines, or locations
+outside the supplied head hunks. Findings stay available for review when their location is
+outside the patch. These checks describe the input shown to the lens.
 
 ## Concept registry & plan gate
 
