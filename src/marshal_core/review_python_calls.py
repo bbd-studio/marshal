@@ -1,12 +1,12 @@
 """Compare declared Python call shapes against observed signatures."""
 
 import ast
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from inspect import Parameter, Signature
 import json
 import sys
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -70,10 +70,17 @@ class PythonCallSite(TypedDict):
     shape: PythonCallShape
 
 
+class UnresolvedUnpack(TypedDict):
+    location: str
+    kind: Literal["positional", "keywords"]
+    expression: str
+
+
 class UnresolvedPythonCallSite(TypedDict):
     line: int
     column: int
     reason: str
+    unpacks: NotRequired[list[UnresolvedUnpack]]
 
 
 class PythonCallSiteShapes(TypedDict):
@@ -110,22 +117,46 @@ def python_source_signature(source: str, function: str) -> Signature:
     )
 
 
-def _positional_argument_count(arguments):
+def _unpack_binding(argument, kind, bindings, unresolved):
+    location = f"{argument.lineno}:{argument.col_offset}"
+    if location not in bindings:
+        unresolved.append(
+            {
+                "location": location,
+                "kind": kind,
+                "expression": ast.unparse(argument.value),
+            }
+        )
+        return None
+    value = bindings.pop(location)
+    if kind == "positional":
+        if type(value) is not int or value < 0:
+            raise ValueError(
+                f"positional unpack binding at {location} must be a nonnegative integer"
+            )
+    elif (
+        not isinstance(value, list)
+        or any(not isinstance(name, str) for name in value)
+        or len(value) != len(set(value))
+    ):
+        raise ValueError(f"keyword unpack binding at {location} must list distinct string names")
+    return value
+
+
+def _positional_argument_count(arguments, bindings, unresolved):
     count = 0
     for argument in arguments:
         if not isinstance(argument, ast.Starred):
             count += 1
             continue
-        if not isinstance(argument.value, (ast.Tuple, ast.List)):
-            return None
-        expanded = _positional_argument_count(argument.value.elts)
-        if expanded is None:
-            return None
-        count += expanded
+        if isinstance(argument.value, (ast.Tuple, ast.List)):
+            count += _positional_argument_count(argument.value.elts, bindings, unresolved)
+        else:
+            count += _unpack_binding(argument, "positional", bindings, unresolved) or 0
     return count
 
 
-def _keyword_argument_names(arguments):
+def _keyword_argument_names(arguments, bindings, unresolved):
     names = []
     for argument in arguments:
         if argument.arg is not None:
@@ -136,7 +167,7 @@ def _keyword_argument_names(arguments):
         ):
             names.extend(dict.fromkeys(key.value for key in argument.value.keys))
         else:
-            return None
+            names.extend(_unpack_binding(argument, "keywords", bindings, unresolved) or ())
     return tuple(names)
 
 
@@ -146,6 +177,7 @@ def python_callsite_shapes(
     callee: str,
     *,
     implicit_positional: int = 0,
+    unpack_bindings: Mapping[str, int | list[str]] | None = None,
 ) -> PythonCallSiteShapes:
     """Collect direct call shapes without executing the supplied caller."""
     if not all(part.isidentifier() for part in callee.split(".")):
@@ -153,6 +185,12 @@ def python_callsite_shapes(
     callee = ast.unparse(_parse(callee, expression=True).body)
     if type(implicit_positional) is not int or implicit_positional < 0:
         raise ValueError("implicit_positional must be a nonnegative integer")
+    if unpack_bindings is not None and (
+        not isinstance(unpack_bindings, Mapping)
+        or any(not isinstance(location, str) for location in unpack_bindings)
+    ):
+        raise ValueError("unpack_bindings must map source locations to recorded unpack shapes")
+    bindings = dict(unpack_bindings or {})
     target = _find_function(_parse(source), caller)
     calls = []
     unresolved = []
@@ -160,10 +198,13 @@ def python_callsite_shapes(
         if not isinstance(node, ast.Call) or ast.unparse(node.func) != callee:
             continue
         location = {"line": node.lineno, "column": node.col_offset}
-        count = _positional_argument_count(node.args)
-        names = _keyword_argument_names(node.keywords)
-        if count is None or names is None:
-            unresolved.append({**location, "reason": "dynamic argument unpacking"})
+        missing = []
+        count = _positional_argument_count(node.args, bindings, missing)
+        names = _keyword_argument_names(node.keywords, bindings, missing)
+        if missing:
+            unresolved.append(
+                {**location, "reason": "dynamic argument unpacking", "unpacks": missing}
+            )
         elif len(names) != len(set(names)):
             unresolved.append({**location, "reason": "duplicate keyword after unpacking"})
         else:
@@ -174,6 +215,8 @@ def python_callsite_shapes(
                 keywords=names,
             )
             calls.append({**location, "shape": shape})
+    if bindings:
+        raise ValueError(f"unused unpack binding locations: {', '.join(sorted(bindings))}")
     return {"calls": calls, "unresolved": unresolved}
 
 

@@ -234,6 +234,12 @@ Literal tuple, list and string-key dictionary expansions are supported. Dynamic 
 and duplicate keywords are reported as unresolved. The extractor skips nested scopes.
 Python callers can pass the shapes from `python_callsite_shapes` to `python_call_evidence`.
 
+For an observed execution, use `--unpack-bindings bindings.json` to resolve dynamic expansions
+in that source snapshot. Use the unpack location reported under `unresolved` as the key. Provide
+the number of positional items for `*args` and the list of keyword names for `**kwargs`.
+Omitted bindings stay unresolved, and unused locations are rejected. These shapes describe the
+recorded execution. Python callers can supply the same map as `unpack_bindings=`.
+
 ```python
 from inspect import signature
 from marshal_core.review_python_calls import PythonCallShape, python_call_evidence

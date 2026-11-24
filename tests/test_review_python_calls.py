@@ -281,3 +281,65 @@ def test_callsite_shapes_extract_literal_unpacking_and_report_unknown_sites(tmp_
             {**row, "shape": row["shape"].model_dump(mode="json")} for row in extracted["calls"]
         ],
     }
+
+
+def test_callsite_shapes_resolve_only_recorded_unpacks_at_their_locations(tmp_path, capsys):
+    import json
+
+    from marshal_core.cli import main
+    from marshal_core.review_python_calls import python_callsite_shapes
+
+    source = """def dispatch(items, opts):
+    target(*items, mode=True, **opts)
+    target(**opts)
+"""
+    before = python_callsite_shapes(source, "dispatch", "target")
+    first, second = before["unresolved"]
+    assert [(info["kind"], info["expression"]) for info in first["unpacks"]] == [
+        ("positional", "items"),
+        ("keywords", "opts"),
+    ]
+    positional, keywords = (item["location"] for item in first["unpacks"])
+    other = second["unpacks"][0]["location"]
+    assert len({positional, keywords, other}) == 3
+    partial = python_callsite_shapes(source, "dispatch", "target", unpack_bindings={positional: 0})
+    assert partial["calls"] == []
+    assert partial["unresolved"][0]["unpacks"] == [first["unpacks"][1]]
+    full = {positional: 2, keywords: ["revision"], other: []}
+    result = python_callsite_shapes(source, "dispatch", "target", unpack_bindings=full)
+    assert result["unresolved"] == []
+    one, two = [entry["shape"] for entry in result["calls"]]
+    assert one.positional_count == 2 and one.keywords == ("mode", "revision")
+    assert two.positional_count == 0 and two.keywords == ()
+    duplicate = python_callsite_shapes(
+        source, "dispatch", "target", unpack_bindings={**full, keywords: ["mode"]}
+    )
+    assert duplicate["unresolved"][0]["reason"] == "duplicate keyword after unpacking"
+    with pytest.raises(ValueError, match="unused unpack binding locations"):
+        python_callsite_shapes(source, "dispatch", "target", unpack_bindings={"99:99": []})
+    with pytest.raises(ValueError, match="nonnegative integer"):
+        python_callsite_shapes(source, "dispatch", "target", unpack_bindings={positional: True})
+    with pytest.raises(ValueError, match="distinct string names"):
+        python_callsite_shapes(source, "dispatch", "target", unpack_bindings={keywords: ["x", "x"]})
+
+    path = tmp_path / "caller.py"
+    path.write_text(source)
+    manifest = tmp_path / "unpacks.json"
+    manifest.write_text(json.dumps(full))
+    assert (
+        main(
+            [
+                "python-callsite-shapes",
+                str(path),
+                "dispatch",
+                "target",
+                "--unpack-bindings",
+                str(manifest),
+            ]
+        )
+        == 0
+    )
+    assert [row["shape"]["keywords"] for row in json.loads(capsys.readouterr().out)["calls"]] == [
+        ["mode", "revision"],
+        [],
+    ]

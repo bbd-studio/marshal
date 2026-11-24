@@ -425,9 +425,10 @@ def cmd_python_positional_witnesses(a) -> int:
 def cmd_python_callsite_shapes(a) -> int:
     from marshal_core.review_python_calls import python_callsite_shapes
 
+    bindings = json.loads(Path(a.unpack_bindings).read_text(encoding="utf-8")) if a.unpack_bindings else None
     report = python_callsite_shapes(
         Path(a.source).read_text(encoding="utf-8"), a.caller, a.callee,
-        implicit_positional=a.implicit_positional,
+        implicit_positional=a.implicit_positional, unpack_bindings=bindings,
     )
     return _emit({
         **report,
@@ -1273,6 +1274,7 @@ def build_parser() -> argparse.ArgumentParser:
     callsites.add_argument("callee", help="exact identifier or dotted attribute used by the caller")
     callsites.add_argument("--implicit-positional", type=int, default=0,
                            help="receiver or previously bound positional arguments to include")
+    callsites.add_argument("--unpack-bindings", help="JSON map from unpack locations to observed counts or keyword names")
     callsites.set_defaults(func=cmd_python_callsite_shapes)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")
