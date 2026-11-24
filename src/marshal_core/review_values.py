@@ -250,20 +250,6 @@ class NumericSum(BaseModel):
         return sorted(map(_validate_relation_pointer, paths))
 
 
-class NumericArraySum(BaseModel):
-    """Sum array items or the same field within each item."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    sum_array: str
-    item: str = ""
-
-    @field_validator("sum_array", "item")
-    @classmethod
-    def validate_pointer(cls, pointer: str) -> str:
-        return _validate_relation_pointer(pointer)
-
-
 class NumericRelationSelector(BaseModel):
     """Select elements by exact equality to a scalar JSON field."""
 
@@ -283,6 +269,21 @@ class NumericRelationSelector(BaseModel):
         if isinstance(value, float) and not isfinite(value):
             raise ValueError("selector value must be finite")
         return value
+
+
+class NumericArraySum(BaseModel):
+    """Sum array items or fields within items selected by a scalar value."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    sum_array: str
+    item: str = ""
+    where: NumericRelationSelector | None = None
+
+    @field_validator("sum_array", "item")
+    @classmethod
+    def validate_pointer(cls, pointer: str) -> str:
+        return _validate_relation_pointer(pointer)
 
 
 class NumericArrayCount(BaseModel):
@@ -892,7 +893,7 @@ def _relation_value(value):
 def _operand_label(operand: NumericOperand) -> str:
     if isinstance(operand, str):
         return _preview(json.dumps(operand))
-    if isinstance(operand, NumericArrayCount):
+    if isinstance(operand, (NumericArrayCount, NumericArraySum)):
         return _preview(_canonical(operand.model_dump(exclude_none=operand.where is None)))
     return _preview(_canonical(operand.model_dump()))
 
@@ -993,6 +994,41 @@ def _numeric_array_extreme(
     return chosen, f"{operand.extreme} {_preview(str(chosen))} at {_preview(json.dumps(location))}"
 
 
+def _numeric_array_sum(
+    value: JsonValue, operand: NumericArraySum
+) -> tuple[Fraction | None, str]:
+    array = _follow_pointer(value, operand.sum_array)
+    if not isinstance(array, list):
+        return None, f"expected an array at {operand.sum_array!r}, got {_relation_value(array)}"
+    array_path = _decode_pointer(operand.sum_array)
+    item_path = _decode_pointer(operand.item)
+    aggregate = Fraction(0)
+    matched = 0
+    for index, entry in enumerate(array):
+        if operand.where is not None:
+            selected = _matches_selector(entry, operand.where)
+            if selected is None:
+                return None, _missing_selector_evidence(array_path, index, operand.where)
+            if not selected:
+                continue
+        item = _follow_pointer(entry, operand.item)
+        if not _is_finite_number(item):
+            if operand.where is None:
+                label = f"item {index} at {operand.item!r}"
+                return None, f"non-numeric member {label} ({_relation_value(item)})"
+            location = _encode_pointer((*array_path, str(index), *item_path))
+            return (
+                None,
+                f"non-numeric member at {_preview(json.dumps(location))} ({_relation_value(item)})",
+            )
+        aggregate += Fraction(str(item))
+        matched += 1
+    description = f"{matched} members" if operand.where is None else (
+        f"{matched} matching members of {len(array)}"
+    )
+    return aggregate, f"sum {_preview(str(aggregate))} from {description}"
+
+
 def _numeric_operand(value: JsonValue, operand: NumericOperand) -> tuple[Fraction | None, str]:
     if isinstance(operand, str):
         item = _follow_pointer(value, operand)
@@ -1001,24 +1037,15 @@ def _numeric_operand(value: JsonValue, operand: NumericOperand) -> tuple[Fractio
         return _numeric_array_count(value, operand)
     if isinstance(operand, NumericArrayExtreme):
         return _numeric_array_extreme(value, operand)
-    if isinstance(operand, NumericSum):
-        items = ((path, _follow_pointer(value, path)) for path in operand.sum)
-    else:
-        array = _follow_pointer(value, operand.sum_array)
-        if not isinstance(array, list):
-            return None, f"expected an array at {operand.sum_array!r}, got {_relation_value(array)}"
-        items = (
-            (f"item {index} at {operand.item!r}", _follow_pointer(item, operand.item))
-            for index, item in enumerate(array)
-        )
+    if isinstance(operand, NumericArraySum):
+        return _numeric_array_sum(value, operand)
     aggregate = Fraction(0)
-    count = 0
-    for label, item in items:
+    for path in operand.sum:
+        item = _follow_pointer(value, path)
         if not _is_finite_number(item):
-            return None, f"non-numeric member {label} ({_relation_value(item)})"
+            return None, f"non-numeric member {path} ({_relation_value(item)})"
         aggregate += Fraction(str(item))
-        count += 1
-    return aggregate, f"sum {_preview(str(aggregate))} from {count} members"
+    return aggregate, f"sum {_preview(str(aggregate))} from {len(operand.sum)} members"
 
 
 def _evaluate_relation(
@@ -1137,7 +1164,7 @@ def _definition(seed: str, check: _ValueCheckIdentity | _NumericRelationIdentity
         if check.relation.where is not None:
             policy["where"] = check.relation.where.model_dump()
         for name, operand in (("left", check.relation.left), ("right", check.relation.right)):
-            if isinstance(operand, NumericArrayCount) and operand.where is not None:
+            if isinstance(operand, (NumericArrayCount, NumericArraySum)) and operand.where is not None:
                 policy[name]["where"] = operand.where.model_dump()
         identity = [
             "json-numeric-relation-v1",

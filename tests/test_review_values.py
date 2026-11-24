@@ -1736,6 +1736,70 @@ def test_filtered_count_selector_changes_definition_in_independent_reports():
     assert result.checks[0].head.status == "fail"
 
 
+def test_filtered_array_sums_include_only_matching_numeric_members():
+    from marshal_core.review_values import NumericRelation, NumericRelationCheck
+
+    relation = NumericRelation(
+        left="/total",
+        operator="==",
+        right={
+            "sum_array": "/events~1out",
+            "item": "/amount",
+            "where": {"path": "/kind", "equals": None},
+        },
+    )
+    included = [{"kind": None, "amount": 0.1}, {"kind": None, "amount": 0.2}]
+    ignored = [{"kind": False, "amount": 200}, {"kind": "diagnostic"}]
+
+    def observation(rows, total):
+        return ObservedValue(value={"events/out": rows, "total": total})
+
+    base = observation(included + ignored, 0.3)
+    heads = {
+        "same": base,
+        "no-matches": observation(ignored, 0),
+        "wrong-total": observation(included + ignored, 0.2),
+        "missing-kind": observation([ignored[0], {}], 0),
+        "missing-amount": observation([ignored[0], {"kind": None}], 0),
+    }
+    reports = evidence([
+        NumericRelationCheck(id=key, title=key, relation=relation, base=base, head=head)
+        for key, head in heads.items()
+    ]).checks
+    assert compare_checks(reports)["regressions"] == ["wrong-total", "missing-kind", "missing-amount"]
+    assert "sum 3/10 from 2 matching members of 4" in reports[0].head.evidence
+    assert "sum 0 from 0 matching members of 2" in reports[1].head.evidence
+    assert '"/events~1out/1/kind"' in reports[3].head.evidence
+    assert '"/events~1out/1/amount" (<missing>)' in reports[4].head.evidence
+
+
+def test_filtered_sum_selector_is_bound_in_independent_reports():
+    from marshal_core.review_values import NumericRelationRunCheck
+
+    def run(revision, where):
+        check = NumericRelationRunCheck.model_validate({
+            "id": "sum",
+            "title": "Selected sum",
+            "definition_sha256": "d" * 64,
+            "relation": {
+                "left": "/total", "operator": "==",
+                "right": {"sum_array": "/events", "item": "/amount", "where": where},
+            },
+            "observation": {"status": "observed", "value": {
+                "total": 3, "events": [{"kind": None, "amount": 3}],
+            }},
+        })
+        return ValueRun(revision=revision, checks=[check])
+
+    selector = {"path": "/kind", "equals": None}
+    base = run("base", selector)
+    same = ValueRun.model_validate_json(run("head", selector).model_dump_json())
+    assert merge_value_runs("patch", base, same).checks[0].head.status == "pass"
+    alternate = run("head", {"path": "/kind", "equals": False})
+    for head in (alternate, run("head", None)):
+        assert compare_checks(merge_value_runs("patch", base, head).checks)["incomparable"] == ["sum"]
+
+
 def test_numeric_relations_compare_consecutive_selected_items_and_locate_both():
     from marshal_core.review_values import NumericRelationCheck
 

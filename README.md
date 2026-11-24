@@ -318,6 +318,11 @@ Either operand may be a sum. Give `{"sum":["/cached","/uncached"]}` to add named
 the array contains numbers directly. An empty array sums to zero. Every stated term must
 resolve to a finite number, and repeating a named path adds that value again.
 
+Add a selector to sum part of an array, for example
+`{"sum_array":"/rounds","item":"/duration","where":{"path":"/phase","equals":"measured"}}`.
+Every element must have the selector field. Only matching elements need the numeric field.
+Zero matches sum to zero, and failures identify the relevant element by JSON pointer.
+
 Use `{"count_array":"/items"}` for the array length or add `"distinct":true` to count
 distinct JSON values. Add `"item":"/id"` to count by a field in each element. Every
 element must have the selected field. Empty arrays count as zero. Compare the length
