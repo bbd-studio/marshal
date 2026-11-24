@@ -270,6 +270,21 @@ Marshal marks changed check definitions and missing observations as incomparable
 `not_applicable` explicitly when the capability is absent. Python callers can use `ValueRun`
 and `merge_value_runs` from `marshal_core.review_values`.
 
+Use `checks-repeat` to combine independent paired check reports for the same patch and base
+and head revisions. Each check needs at least two matching outcomes by default. Missing checks,
+setup errors and skipped outcomes do not count toward confirmation. A different check definition
+or a conflicting comparable outcome makes that check incomparable. A successful check after one
+failed setup can still count when enough other independent trials agree.
+
+```bash
+python -m marshal_core.cli checks-repeat change.diff first.json second.json third.json > evidence.json
+```
+
+Each input is an original `CheckEvidence` report, such as output from `checks-junit`,
+`checks-values`, or `checks-value-runs`. Keep one file per independently executed pair and pass
+the resulting evidence to `review-api --checks`. The operation runs without an API key. Python
+callers can use `marshal_core.review_check_repeats.merge_check_repetitions`.
+
 Use `plan-test-inputs` to select cases from an explicit JSON field-to-values map for an existing
 functional test. It prioritizes uncovered individual values and then uncovered pairs within the
 case limit. Field and value order breaks ties. The command runs locally without an API key.

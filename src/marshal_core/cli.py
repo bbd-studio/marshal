@@ -308,6 +308,20 @@ def cmd_checks_junit(a) -> int:
     return _emit(evidence.model_dump())
 
 
+def cmd_checks_repeat(a) -> int:
+    from marshal_core.review_check_repeats import merge_check_repetitions
+    from marshal_core.review_checks import CheckEvidence
+
+    diff = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
+    paths = [Path(name).resolve() for name in a.reports]
+    if len(set(paths)) != len(paths):
+        raise ValueError("each check report path must be distinct")
+    reports = [CheckEvidence.model_validate_json(path.read_bytes()) for path in paths]
+    return _emit(merge_check_repetitions(
+        diff, reports, min_confirmations=a.min_confirmations
+    ).model_dump())
+
+
 def cmd_plan_test_inputs(a) -> int:
     from marshal_core.review_test_inputs import plan_test_inputs
 
@@ -1091,6 +1105,12 @@ def build_parser() -> argparse.ArgumentParser:
     value_runs.add_argument("--base-report", required=True)
     value_runs.add_argument("--head-report", required=True)
     value_runs.set_defaults(func=cmd_checks_value_runs)
+
+    repeats = sub.add_parser("checks-repeat", help="combine independent paired check reports")
+    repeats.add_argument("diff", help="unified diff path or - for stdin")
+    repeats.add_argument("reports", nargs="+", help="JSON check evidence files")
+    repeats.add_argument("--min-confirmations", type=int, default=2)
+    repeats.set_defaults(func=cmd_checks_repeat)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")
     inputs.add_argument("domain", help="JSON field-to-values map path or - for stdin")

@@ -1,0 +1,105 @@
+from hashlib import sha256
+import json
+
+import pytest
+
+from marshal_core.cli import main
+from marshal_core.review_check_repeats import merge_check_repetitions
+from marshal_core.review_checks import (
+    CheckComparison,
+    CheckEvidence,
+    CheckObservation,
+    compare_checks,
+)
+
+PATCH = "patched text"
+DIGEST = sha256(PATCH.encode()).hexdigest()
+
+
+def check(name, base, head, *, definition="a" * 64, revisions=("base", "head")):
+    def observation(side, status):
+        return CheckObservation(
+            revision=revisions[side],
+            definition_sha256=definition,
+            status=status,
+            evidence=f"Trial observed {status}.",
+        )
+
+    return CheckComparison(
+        id=name, title=name, base=observation(0, base), head=observation(1, head)
+    )
+
+
+def report(*checks, digest=DIGEST):
+    return CheckEvidence(patch_sha256=digest, checks=list(checks))
+
+
+def test_repeats_confirm_only_matching_paired_observations(tmp_path, capsys):
+    file = tmp_path / "change.diff"
+    file.write_text(PATCH)
+    paths = []
+    reports = [
+        report(check("real", "pass", "error"), check("flaky", "pass", "fail")),
+        report(check("real", "pass", "fail"), check("flaky", "pass", "pass")),
+        report(check("real", "pass", "fail"), check("flaky", "pass", "fail")),
+    ]
+    for index, item in enumerate(reports):
+        path = tmp_path / f"trial-{index}.json"
+        path.write_text(item.model_dump_json())
+        paths.append(str(path))
+
+    assert main(["checks-repeat", str(file), *paths]) == 0
+    joined = CheckEvidence.model_validate_json(capsys.readouterr().out)
+    assert joined == merge_check_repetitions(PATCH, reports)
+    summary = compare_checks(joined.checks)
+    assert summary["regressions"] == ["real"]
+    assert summary["incomparable"] == ["flaky"]
+    assert "Comparable outcomes disagree" in joined.checks[0].head.evidence
+    assert "pass/error 1, pass/fail 2" in joined.checks[1].head.evidence
+    assert joined.checks[1].head.definition_sha256 != reports[1].checks[0].head.definition_sha256
+    assert main(["checks-repeat", str(file), paths[0], paths[0]]) == 1
+    assert "distinct" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_missing_trials_and_changed_definitions_remain_incomparable():
+    a = check("mixed", "pass", "fail")
+    b = check("mixed", "pass", "fail", definition="b" * 64)
+    single = check("once", "pass", "fail")
+    joined = merge_check_repetitions(PATCH, [report(a, single), report(a), report(b)])
+    assert compare_checks(joined.checks)["incomparable"] == ["mixed", "once"]
+    assert "definitions differ" in joined.checks[0].head.evidence
+    assert "Observed 1 of 3" in joined.checks[1].head.evidence
+
+    # The two sides must be present in the same report.
+    incomplete = merge_check_repetitions(
+        PATCH, [report(check("same", "pass", "error")), report(check("same", "error", "fail"))]
+    )
+    assert compare_checks(incomplete.checks)["incomparable"] == ["same"]
+    assert "Found 0" in incomplete.checks[0].head.evidence
+
+
+def test_repeats_support_fixes_and_new_capabilities():
+    a = check("fix", "fail", "pass")
+    b = check("new", "not_applicable", "fail")
+    stable = merge_check_repetitions(PATCH, [report(a, b), report(a, b), report()])
+    summary = compare_checks(stable.checks)
+    assert summary["comparisons"][0]["status"] == "fixed"
+    assert summary["newly_applicable_failures"] == ["new"]
+
+    different = check("new", "not_applicable", "pass")
+    mixed = merge_check_repetitions(PATCH, [report(b), report(b), report(different)])
+    assert compare_checks(mixed.checks)["incomparable"] == ["new"]
+
+
+def test_repeats_validate_provenance_and_count():
+    a = check("x", "pass", "pass")
+    with pytest.raises(ValueError, match="report count"):
+        merge_check_repetitions(PATCH, [report(a)])
+    with pytest.raises(ValueError, match="different patch"):
+        merge_check_repetitions(PATCH, [report(a), report(a, digest="a" * 64)])
+    with pytest.raises(ValueError, match="distinct base and head revisions"):
+        merge_check_repetitions(
+            PATCH, [report(a), report(check("x", "pass", "fail", revisions=("base", "next")))]
+        )
+    with pytest.raises(ValueError, match="duplicate check ID"):
+        merge_check_repetitions(PATCH, [report(a, a), report(a)])
