@@ -192,6 +192,27 @@ omitted if the tests have no classname. The declaration must identify a test in 
 that was skipped or absent on base. For example, the file can contain
 `[{"classname":"export","name":"preserves_dates","reason":"CSV export is introduced by this patch"}]`.
 
+Python callers can use `marshal_core.review_python_calls.python_call_evidence` with observed
+`inspect.Signature` objects from base and head. Declare the positional count and keyword names
+that an existing caller expects to pass. For code that filters kwargs using the target's named
+parameters, set `filter_named_keywords=True` to record when the filter would discard a keyword.
+Filter mode checks keyword retention. Use a separate shape for binding. A wrapper can accept
+additional arguments through its body, so use a behavior test for wrapper forwarding.
+Pass the returned evidence to `review_patch(..., checks=evidence)`.
+Serialize it with `evidence.model_dump_json()` for `review-api --checks`.
+
+```python
+from inspect import signature
+from marshal_core.review_python_calls import PythonCallShape, python_call_evidence
+
+evidence = python_call_evidence(
+    patch, signature(base_export), signature(head_export),
+    [PythonCallShape(id="export-date", title="Export accepts date format",
+                     positional_count=1, keywords=("date_format",))],
+    base_revision=base_sha, head_revision=head_sha,
+)
+```
+
 Use `plan-test-inputs` to select cases from an explicit JSON field-to-values map for an existing
 functional test. It prioritizes uncovered individual values and then uncovered pairs within the
 case limit. Field and value order breaks ties. The command runs locally without an API key.
