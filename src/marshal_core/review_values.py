@@ -70,16 +70,66 @@ def _preview(encoded: str) -> str:
     return f"{encoded[:200]}… (sha256 {sha256(encoded.encode()).hexdigest()})"
 
 
+_MISSING = object()
+
+
+def _first_difference(reference, candidate, path=()):
+    if type(reference) is not type(candidate):
+        return path, reference, candidate
+    if isinstance(reference, dict):
+        for key in sorted(reference.keys() | candidate.keys()):
+            difference = _first_difference(
+                reference.get(key, _MISSING),
+                candidate.get(key, _MISSING),
+                (*path, key),
+            )
+            if difference is not None:
+                return difference
+    elif isinstance(reference, list):
+        for index, (left, right) in enumerate(zip(reference, candidate)):
+            difference = _first_difference(left, right, (*path, str(index)))
+            if difference is not None:
+                return difference
+        if len(reference) != len(candidate):
+            index = min(len(reference), len(candidate))
+            left = reference[index] if index < len(reference) else _MISSING
+            right = candidate[index] if index < len(candidate) else _MISSING
+            return (*path, str(index)), left, right
+    elif reference != candidate or (
+        isinstance(reference, float) and repr(reference) != repr(candidate)
+    ):
+        return path, reference, candidate
+    return None
+
+
+def _difference_evidence(reference, candidate, left_label: str, right_label: str) -> str:
+    path, left, right = _first_difference(reference, candidate)
+    pointer = "".join("/" + part.replace("~", "~0").replace("/", "~1") for part in path)
+
+    def preview(value):
+        return "<missing>" if value is _MISSING else _preview(_canonical(value))
+
+    return (
+        f"First difference at {_preview(json.dumps(pointer))}. "
+        f"{left_label} {preview(left)}. {right_label} {preview(right)}."
+    )
+
+
 def _observe(
     observed: ValueObservation,
-    expected: str,
+    expected: JsonValue,
+    expected_json: str,
     revision: str,
     definition: str,
 ) -> CheckObservation:
     if isinstance(observed, ObservedValue):
         encoded = _canonical(observed.value)
-        status = "pass" if encoded == expected else "fail"
-        evidence = f"Expected {_preview(expected)}. Observed {_preview(encoded)}."
+        if encoded == expected_json:
+            status = "pass"
+            evidence = f"Expected {_preview(expected_json)}. Observed {_preview(encoded)}."
+        else:
+            status = "fail"
+            evidence = _difference_evidence(expected, observed.value, "Expected", "Observed")
     else:
         status = observed.status
         evidence = observed.evidence
@@ -95,8 +145,16 @@ def _observe_paths(paths: PathObservations, revision: str, definition: str) -> C
     reference, candidate = paths.reference, paths.candidate
     if isinstance(reference, ObservedValue) and isinstance(candidate, ObservedValue):
         reference_value, candidate_value = _canonical(reference.value), _canonical(candidate.value)
-        status = "pass" if reference_value == candidate_value else "fail"
-        evidence = f"Reference {_preview(reference_value)}. Candidate {_preview(candidate_value)}."
+        if reference_value == candidate_value:
+            status = "pass"
+            evidence = (
+                f"Reference {_preview(reference_value)}. Candidate {_preview(candidate_value)}."
+            )
+        else:
+            status = "fail"
+            evidence = _difference_evidence(
+                reference.value, candidate.value, "Reference", "Candidate"
+            )
     else:
         missing = [
             (name, item)
@@ -141,8 +199,8 @@ def value_check_evidence(
             definition = sha256(
                 _canonical(["json-value-v1", definition_sha256, check.id, expected]).encode()
             ).hexdigest()
-            base = _observe(check.base, expected, base_revision, definition)
-            head = _observe(check.head, expected, head_revision, definition)
+            base = _observe(check.base, check.expected, expected, base_revision, definition)
+            head = _observe(check.head, check.expected, expected, head_revision, definition)
         comparisons.append(
             CheckComparison(
                 id=check.id,

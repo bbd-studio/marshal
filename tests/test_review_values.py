@@ -106,7 +106,32 @@ def test_equivalence_compares_within_each_revision():
     result = compare_checks(evidence(records).checks)
     assert [row["status"] for row in result["comparisons"]] == ["regression", "unchanged", "fixed"]
     assert result["regressions"] == ["order"]
-    assert result["comparisons"][0]["head"]["evidence"] == "Reference [1,2]. Candidate [2,1]."
+    assert result["comparisons"][0]["head"]["evidence"] == (
+        'First difference at "/0". Reference 1. Candidate 2.'
+    )
+
+
+def test_reports_late_difference_using_escaped_path_and_exact_values():
+    old = [{"step": n, "state": {"cache/updated~id": True}} for n in range(100)]
+    new = list(old)
+    new[80] = {"step": 80, "state": {"cache/updated~id": 1}}
+    result = evidence([pair("run", old, old, new)]).checks[0]
+    assert result.head.evidence == (
+        'First difference at "/80/state/cache~1updated~0id". Expected true. Observed 1.'
+    )
+
+
+def test_reports_missing_values_and_root_numeric_change():
+    checks = [
+        pair("missing-key", {"x": None}, {"x": None}, {}),
+        pair("missing-item", [None], [None], []),
+        pair("zero", -0.0, -0.0, 0.0),
+    ]
+    assert [row.head.evidence for row in evidence(checks).checks] == [
+        'First difference at "/x". Expected null. Observed <missing>.',
+        'First difference at "/0". Expected null. Observed <missing>.',
+        'First difference at "". Expected -0.0. Observed 0.0.',
+    ]
 
 
 def test_equivalence_unavailable_paths_preserve_incomparable_outcomes():

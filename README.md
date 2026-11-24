@@ -219,6 +219,8 @@ observations. An observed result uses `{"status":"observed","value":...}`. For a
 observation, supply a status of `skipped`, `error`, or `not_applicable` with an `evidence` string.
 Results use exact JSON value comparison. Array order and string whitespace are significant.
 Object keys are compared in sorted order. Boolean, integer and decimal observations are distinct.
+For failures, the report shows the first differing location as a JSON pointer and the values there.
+In an ordered trace, the first pointer segment gives the zero-based step index.
 
 ```bash
 python -m marshal_core.cli checks-values change.diff observations.json \
