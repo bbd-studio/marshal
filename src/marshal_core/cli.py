@@ -384,10 +384,11 @@ def cmd_plan_test_pairs(a) -> int:
     boundaries = json.loads(Path(a.numeric_boundaries).read_text(encoding="utf-8")) if a.numeric_boundaries else None
     integer_ranges = json.loads(Path(a.integer_boundary_ranges).read_text(encoding="utf-8")) if a.integer_boundary_ranges else None
     exclusions = json.loads(Path(a.exclude).read_text(encoding="utf-8")) if a.exclude else ()
+    comparisons = json.loads(Path(a.comparison_pairs).read_text(encoding="utf-8")) if a.comparison_pairs else ()
     return _emit(plan(
         json.loads(source), **variants, limit=a.limit, max_combinations=a.max_combinations,
         isolate_values=isolation, numeric_boundaries=boundaries, integer_boundary_ranges=integer_ranges,
-        exclude=exclusions,
+        comparison_pairs=comparisons, exclude=exclusions,
     ))
 
 
@@ -1185,6 +1186,7 @@ def build_parser() -> argparse.ArgumentParser:
     pair_inputs.add_argument("--isolate-values", help="JSON map of shared context values to isolate")
     pair_inputs.add_argument("--exclude", help="JSON array of field combinations to exclude")
     pair_inputs.add_argument("--numeric-boundaries", help="JSON map of numeric shared-context cutoffs")
+    pair_inputs.add_argument("--comparison-pairs", help="JSON array of numeric shared-context field pairs")
     pair_inputs.add_argument("--integer-boundary-ranges", help="JSON map of inclusive integer shared-context ranges")
     pair_inputs.set_defaults(func=cmd_plan_test_pairs)
 

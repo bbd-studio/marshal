@@ -538,3 +538,55 @@ def test_integer_boundaries_validate_input_domains_and_ranges():
         integer_boundary_ranges={"count": [0, 5]},
     )
     assert capped["cases"] == [{"count": 1}]
+
+
+def test_paired_comparisons_prioritize_only_mutually_eligible_nearby_contexts(tmp_path, capsys):
+    domain = {"path": ["reference", "candidate"], "n": [2, 4, 9, 10, 11, 12], "limit": [10]}
+    variant = {"field": "path", "reference": "reference", "candidate": "candidate"}
+    exclusions = [{"path": "candidate", "n": 11}]
+    nearby = [["n", "limit"]]
+    files = [tmp_path / f"{i}.json" for i in range(4)]
+    for file, config in zip(files, [domain, variant, exclusions, nearby]):
+        file.write_text(json.dumps(config))
+    assert (
+        main(
+            [
+                "plan-test-pairs",
+                str(files[0]),
+                str(files[1]),
+                "--limit",
+                "3",
+                "--exclude",
+                str(files[2]),
+                "--comparison-pairs",
+                str(files[3]),
+            ]
+        )
+        == 0
+    )
+    planned = json.loads(capsys.readouterr().out)
+    assert planned == plan_test_input_pairs(
+        domain, **variant, comparison_pairs=nearby, exclude=exclusions, limit=3
+    )
+    assert planned["candidate_contexts"] == 5
+    assert planned["input_executions"] == 6
+    assert [pair["reference"]["n"] for pair in planned["pairs"]] == [2, 10, 12]
+    assert all(pair["reference"]["n"] == pair["candidate"]["n"] for pair in planned["pairs"])
+
+
+def test_paired_numeric_comparisons_require_two_shared_fields():
+    with pytest.raises(ValueError, match="unknown fields"):
+        plan_test_input_variants(
+            {"old": [1, 2], "new": [1, 2], "shared": [5, 6]},
+            reference={"old": 1, "new": 2},
+            candidate={"old": 2, "new": 1},
+            comparison_pairs=[["old", "shared"]],
+        )
+    with pytest.raises(ValueError, match="unknown fields"):
+        plan_test_input_pairs(
+            {"path": ["a", "b"]},
+            field="path",
+            reference="a",
+            candidate="b",
+            comparison_pairs=[["path", "size"]],
+        )

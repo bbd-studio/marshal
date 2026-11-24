@@ -402,6 +402,7 @@ def plan_test_input_pairs(
     max_combinations: int = 4096,
     isolate_values: dict[str, list[object]] | None = None,
     numeric_boundaries: dict[str, list[int | float]] | None = None,
+    comparison_pairs: Sequence[Sequence[str]] = (),
     integer_boundary_ranges: dict[str, list[int]] | None = None,
     exclude: Sequence[dict[str, object]] = (),
 ) -> TestInputPairPlan:
@@ -416,6 +417,7 @@ def plan_test_input_pairs(
         max_combinations=max_combinations,
         isolate_values=isolate_values,
         numeric_boundaries=numeric_boundaries,
+        comparison_pairs=comparison_pairs,
         integer_boundary_ranges=integer_boundary_ranges,
         exclude=exclude,
     )
@@ -430,6 +432,7 @@ def plan_test_input_variants(
     max_combinations: int = 4096,
     isolate_values: dict[str, list[object]] | None = None,
     numeric_boundaries: dict[str, list[int | float]] | None = None,
+    comparison_pairs: Sequence[Sequence[str]] = (),
     integer_boundary_ranges: dict[str, list[int]] | None = None,
     exclude: Sequence[dict[str, object]] = (),
 ) -> TestInputPairPlan:
@@ -491,12 +494,14 @@ def plan_test_input_variants(
             max_combinations=max_combinations,
             isolate_values=isolate_values,
             numeric_boundaries=numeric_boundaries,
+            comparison_pairs=comparison_pairs,
             exclude=context_exclusions,
         )
         selected = plan["cases"]
         candidate_contexts = plan["candidate_combinations"]
     else:
         _isolation_points(isolate_values, {}, {})
+        _field_groups(comparison_pairs, contexts.keys(), exactly_two=True)
         selected, candidate_contexts = [{}], 1
 
     def with_variant(context, fixed):

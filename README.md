@@ -437,7 +437,10 @@ names and omit `field`. For example, use
 Each object fixes those fields together. The planner varies the remaining fields and applies
 exclusions to each complete input. Python callers can use `plan_test_input_variants`.
 Both forms of `plan-test-pairs` accept `--isolate-values` for shared context fields.
-The isolated context must be valid for both members of the pair.
+The isolated context must be valid for both members of the pair. Use `--comparison-pairs` to
+prioritize shared numeric values just below, at, and above equality. Declare both field names
+from the shared context. Exclusions from either variant are applied before choosing the closest
+values. Python callers can use the same pairs as `comparison_pairs=`.
 
 The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
 the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates
