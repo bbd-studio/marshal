@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from copy import deepcopy
+from fractions import Fraction
 from itertools import combinations, product
 import json
 from math import prod
@@ -44,9 +45,10 @@ def _excluded(row, rules) -> bool:
     return any(all(row[field] == index for field, index in rule) for rule in rules)
 
 
-def _priority_axes(groups, known_fields, varying_fields):
+def _field_groups(groups, known_fields, *, exactly_two=False):
+    kind = "comparison pair" if exactly_two else "priority group"
     if not isinstance(groups, Sequence) or isinstance(groups, (str, bytes, bytearray)):
-        raise ValueError("priority groups must be an array of field arrays")
+        raise ValueError(f"{kind}s must be an array of field arrays")
     seen = set()
     axes = []
     for group in groups:
@@ -54,18 +56,20 @@ def _priority_axes(groups, known_fields, varying_fields):
             not isinstance(group, Sequence)
             or isinstance(group, (str, bytes, bytearray))
             or len(group) < 2
+            or (exactly_two and len(group) != 2)
             or not all(isinstance(field, str) for field in group)
             or len(set(group)) != len(group)
         ):
-            raise ValueError("each priority group must contain at least two distinct field names")
+            quantity = "exactly two" if exactly_two else "at least two"
+            raise ValueError(f"each {kind} must contain {quantity} distinct field names")
         unknown = set(group) - known_fields
         if unknown:
-            raise ValueError(f"priority group references unknown fields {sorted(unknown)!r}")
+            raise ValueError(f"{kind} references unknown fields {sorted(unknown)!r}")
         identity = frozenset(group)
         if identity in seen:
-            raise ValueError("priority groups must be distinct")
+            raise ValueError(f"{kind}s must be distinct")
         seen.add(identity)
-        axes.append(tuple(varying_fields[field] for field in group if field in varying_fields))
+        axes.append(tuple(group))
     return axes
 
 
@@ -78,6 +82,44 @@ def _numeric_endpoints(varying):
     return endpoints
 
 
+def _comparison_points(rows, pairs, field_indices, values_by_field):
+    if not pairs:
+        return {}
+    numeric_values = {
+        field: [
+            Fraction(str(value)) if type(value) in (int, float) else None
+            for value in values_by_field[field]
+        ]
+        for field in {field for pair in pairs for field in pair}
+    }
+
+    def number(row, field):
+        axis = field_indices.get(field)
+        return numeric_values[field][row[axis] if axis is not None else 0]
+
+    minima = {}
+    distances_by_row = {}
+    for row in rows:
+        distances = {}
+        for index, (left, right) in enumerate(pairs):
+            a, b = number(row, left), number(row, right)
+            if a is None or b is None:
+                continue
+            difference = a - b
+            point = index, (difference > 0) - (difference < 0)
+            distance = abs(difference)
+            distances[point] = distance
+            minima[point] = min(minima.get(point, distance), distance)
+        distances_by_row[row] = distances
+    return {
+        row: (
+            {point for point, distance in distances.items() if distance == minima[point]},
+            set(distances),
+        )
+        for row, distances in distances_by_row.items()
+    }
+
+
 def plan_test_inputs(
     domain: dict[str, list[object]],
     *,
@@ -86,12 +128,14 @@ def plan_test_inputs(
     isolate_nulls: bool = False,
     exclude: Sequence[dict[str, object]] = (),
     priority_groups: Sequence[Sequence[str]] = (),
+    comparison_pairs: Sequence[Sequence[str]] = (),
 ) -> TestInputPlan:
     """Cover unseen field values, then unseen pairs, from an ordered finite JSON domain.
 
     When isolate_nulls is set, try each declared null in the first eligible combination.
     Each exclusion removes combinations matching all of its field values.
     Priority groups give extra weight to numeric endpoints and then to untested group combinations.
+    Comparison pairs favor the nearest eligible numeric values in each ordering.
     The field and value order breaks ties. The function only selects data for the caller's tests.
     """
     if not isinstance(domain, dict) or not domain:
@@ -128,7 +172,11 @@ def plan_test_inputs(
         raise ValueError("exclusions must be an array of field-to-value objects")
     field_indices = {field: index for index, field in enumerate(varying_fields)}
     rules = _exclusion_rules(exclude, value_indices, field_indices)
-    priority_axes = _priority_axes(priority_groups, domain.keys(), field_indices)
+    priority_axes = [
+        tuple(field_indices[field] for field in group if field in field_indices)
+        for group in _field_groups(priority_groups, domain.keys())
+    ]
+    comparisons = _field_groups(comparison_pairs, domain.keys(), exactly_two=True)
     endpoints = _numeric_endpoints(varying) if priority_axes else {}
     remaining = [
         row
@@ -138,9 +186,12 @@ def plan_test_inputs(
     combinations_count = len(remaining)
     if not remaining:
         raise ValueError("exclusions leave no test input combinations")
+    comparison_points = _comparison_points(remaining, comparisons, field_indices, values_by_field)
     seen_values = set()
     seen_pairs = set()
     seen_priorities = set()
+    seen_near = set()
+    seen_comparisons = set()
     selected = []
 
     def points(row):
@@ -154,6 +205,7 @@ def plan_test_inputs(
     boundary_axes = [tuple(axis for axis in group if axis in endpoints) for group in priority_axes]
 
     def score(row):
+        near, relations = comparison_points.get(row, ((), ())) if selected else ((), ())
         new_priority = [item for item in priorities(row) if item not in seen_priorities]
         boundaries = sum(
             bool(boundary_axes[index])
@@ -162,6 +214,8 @@ def plan_test_inputs(
         )
         return (
             sum(point not in seen_values for point in enumerate(row)),
+            sum(point not in seen_near for point in near),
+            sum(point not in seen_comparisons for point in relations),
             boundaries,
             len(new_priority),
             sum(pair not in seen_pairs for pair in points(row)),
@@ -173,6 +227,9 @@ def plan_test_inputs(
         seen_values.update(enumerate(row))
         seen_pairs.update(points(row))
         seen_priorities.update(priorities(row))
+        near, relations = comparison_points.get(row, ((), ()))
+        seen_near.update(near)
+        seen_comparisons.update(relations)
         selected.append(row)
 
     if isolate_nulls:

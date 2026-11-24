@@ -314,9 +314,11 @@ def cmd_plan_test_inputs(a) -> int:
     source = sys.stdin.read() if a.domain == "-" else Path(a.domain).read_text(encoding="utf-8")
     exclusions = json.loads(Path(a.exclude).read_text(encoding="utf-8")) if a.exclude else ()
     priorities = json.loads(Path(a.priority_groups).read_text(encoding="utf-8")) if a.priority_groups else ()
+    comparisons = json.loads(Path(a.comparison_pairs).read_text(encoding="utf-8")) if a.comparison_pairs else ()
     return _emit(plan_test_inputs(
         json.loads(source), limit=a.limit, max_combinations=a.max_combinations,
         isolate_nulls=a.isolate_nulls, exclude=exclusions, priority_groups=priorities,
+        comparison_pairs=comparisons,
     ))
 
 
@@ -1061,6 +1063,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="test each declared null with peers from the first eligible case")
     inputs.add_argument("--exclude", help="JSON array of field combinations to exclude")
     inputs.add_argument("--priority-groups", help="JSON array of field groups to prioritize")
+    inputs.add_argument("--comparison-pairs", help="JSON array of numeric field pairs to test near equality")
     inputs.set_defaults(func=cmd_plan_test_inputs)
 
     rv = sub.add_parser("review-verify")

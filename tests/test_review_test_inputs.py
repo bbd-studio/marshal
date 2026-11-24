@@ -183,3 +183,49 @@ def test_priority_group_validation_and_cli_file(tmp_path, capsys):
         domain,
         priority_groups=[["format", "size", "constant"]],
     )
+
+
+def test_comparison_pairs_reach_effective_limit_with_an_overridden_legacy_limit():
+    domain = {"minimum": [4, 2, 8], "modern": [16, 2, 8, None], "legacy": [16, 4, 8, None]}
+    groups = [["minimum", "modern"], ["minimum", "legacy"]]
+    target = {"minimum": 8, "modern": 8, "legacy": 4}
+    baseline = plan_test_inputs(domain)["cases"]
+    result = plan_test_inputs(domain, comparison_pairs=groups)["cases"]
+
+    assert target not in baseline and target in result
+    assert baseline[0] == result[0]
+    assert len(result) == len(baseline) == 6
+
+
+def test_nearest_eligible_numbers_use_a_constant_threshold_and_exclusions():
+    domain = {"asked": [0, 5, 6, 9], "limit": [5]}
+    thresholds = [["asked", "limit"]]
+    result = plan_test_inputs(domain, limit=3, comparison_pairs=thresholds)
+    assert [case["asked"] for case in result["cases"]] == [0, 5, 6]
+
+    result = plan_test_inputs(domain, limit=3, comparison_pairs=thresholds, exclude=[{"asked": 6}])
+    assert [case["asked"] for case in result["cases"]] == [0, 5, 9]
+
+    threshold = 2**53
+    large = {"asked": [0, threshold + 1, threshold, threshold + 2], "limit": [threshold]}
+    result = plan_test_inputs(large, limit=3, comparison_pairs=thresholds)
+    assert [case["asked"] for case in result["cases"]] == [0, threshold + 1, threshold]
+
+
+def test_comparison_pair_validation_and_cli(tmp_path, capsys):
+    domain = {"asked": [0, 3, 4], "limit": [3]}
+    with pytest.raises(ValueError, match="exactly two distinct"):
+        plan_test_inputs(domain, comparison_pairs=[["asked", "limit", "extra"]])
+    with pytest.raises(ValueError, match="unknown fields"):
+        plan_test_inputs(domain, comparison_pairs=[["asked", "other"]])
+    with pytest.raises(ValueError, match="comparison pairs must be distinct"):
+        plan_test_inputs(domain, comparison_pairs=[["asked", "limit"], ["limit", "asked"]])
+
+    source, groups = tmp_path / "domain.json", tmp_path / "comparisons.json"
+    source.write_text(json.dumps(domain), encoding="utf-8")
+    groups.write_text('[["asked","limit"]]', encoding="utf-8")
+    assert main(["plan-test-inputs", str(source), "--comparison-pairs", str(groups)]) == 0
+    assert json.loads(capsys.readouterr().out) == plan_test_inputs(
+        domain,
+        comparison_pairs=[["asked", "limit"]],
+    )

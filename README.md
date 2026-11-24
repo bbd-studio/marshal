@@ -276,6 +276,13 @@ The planner first looks for untested individual values. It then favors new group
 the minimum or maximum of every numeric field in the group, followed by other group combinations
 and general pairs. Use `priority_groups=` in Python. Exclusions and the case limit still apply.
 
+Use `--comparison-pairs comparisons.json` to test numeric fields close to a decision threshold.
+The file contains pairs of field names, such as `[["minimum_tokens","maximum_tokens"]]`.
+After the first case and unseen individual values, the planner favors the closest eligible values
+on each side of equality and an equal pair when available. It then favors other unseen orderings
+before group and pair coverage. Null and nonnumeric values remain available as ordinary inputs.
+Use `comparison_pairs=` in Python. Exclusions apply before the nearest pairs are calculated.
+
 The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
 the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates
 for triage. A quorum indicates agreement between perspectives. Use behavioral evidence or team
