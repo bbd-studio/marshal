@@ -285,6 +285,13 @@ Each input is an original `CheckEvidence` report, such as output from `checks-ju
 the resulting evidence to `review-api --checks`. The operation runs without an API key. Python
 callers can use `marshal_core.review_check_repeats.merge_check_repetitions`.
 
+For checks whose results depend on a test condition, supply `--conditions conditions.json` with
+one label per report in command order. Define labels before executing the tests, using input
+or setup conditions such as `"late-completion"` and `"immediate-completion"`. The confirmation
+threshold and consistency checks apply within each condition. Each output ID is a JSON array
+encoded as a string, with the condition first and the original check ID second. The report title
+also includes the condition. Python callers can pass the same labels as `conditions=`.
+
 Use `plan-test-inputs` to select cases from an explicit JSON field-to-values map for an existing
 functional test. It prioritizes uncovered individual values and then uncovered pairs within the
 case limit. Field and value order breaks ties. The command runs locally without an API key.

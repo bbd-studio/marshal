@@ -103,3 +103,48 @@ def test_repeats_validate_provenance_and_count():
         )
     with pytest.raises(ValueError, match="duplicate check ID"):
         merge_check_repetitions(PATCH, [report(a, a), report(a)])
+
+
+def test_conditions_detect_regression_only_in_the_reproduced_condition(tmp_path, capsys):
+    outcome = [
+        report(check("same", "pass", "fail")),
+        report(check("same", "pass", "pass")),
+        report(check("same", "pass", "fail")),
+        report(check("same", "pass", "pass")),
+        report(check("same", "pass", "fail")),
+    ]
+    labels = ["delayed", "normal", "delayed", "normal", "once"]
+    diff = tmp_path / "sample.diff"
+    diff.write_text(PATCH)
+    conditions = tmp_path / "conditions.json"
+    conditions.write_text(json.dumps(labels))
+    paths = []
+    for i, item in enumerate(outcome):
+        path = tmp_path / f"{i}.json"
+        path.write_text(item.model_dump_json())
+        paths.append(str(path))
+
+    assert main(["checks-repeat", str(diff), *paths, "--conditions", str(conditions)]) == 0
+    joined = CheckEvidence.model_validate_json(capsys.readouterr().out)
+    assert joined == merge_check_repetitions(PATCH, outcome, conditions=labels)
+    result = compare_checks(joined.checks)
+    assert [json.loads(identifier) for identifier in result["regressions"]] == [["delayed", "same"]]
+    assert [json.loads(identifier) for identifier in result["incomparable"]] == [["once", "same"]]
+    assert joined.checks[0].head.definition_sha256 != joined.checks[1].head.definition_sha256
+    assert "delayed" in joined.checks[0].title
+
+
+def test_conditions_preserve_disagreement_and_definition_checks_within_each_group():
+    a = check("changed", "pass", "fail")
+    b = check("changed", "pass", "fail", definition="b" * 64)
+    f = check("flaky", "pass", "fail")
+    good = check("flaky", "pass", "pass")
+    reports = [report(a, f), report(b, f), report(a, good)]
+    result = compare_checks(merge_check_repetitions(PATCH, reports, conditions=["same"] * 3).checks)
+    assert len(result["incomparable"]) == 2
+    assert not result["regressions"]
+    assert "definitions differ" in result["comparisons"][0]["head"]["evidence"]
+    assert "outcomes disagree" in result["comparisons"][1]["head"]["evidence"]
+    for invalid in (["only one"], ["ok", " ", "ok"], "abc", ["ok", None, "ok"]):
+        with pytest.raises(ValueError, match="one non-empty label per check report"):
+            merge_check_repetitions(PATCH, reports, conditions=invalid)

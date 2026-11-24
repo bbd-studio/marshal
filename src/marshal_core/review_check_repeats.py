@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from hashlib import sha256
+import json
 
 from marshal_core.review_checks import CheckComparison, CheckEvidence
 
@@ -60,12 +61,44 @@ def _repeat_check(
     )
 
 
+def _conditioned_check(comparison: CheckComparison, condition: str) -> CheckComparison:
+    def bind(observation):
+        definition = json.dumps(
+            ["marshal-check-condition-v1", condition, observation.definition_sha256]
+        )
+        return observation.model_copy(
+            update={"definition_sha256": sha256(definition.encode()).hexdigest()}
+        )
+
+    return CheckComparison(
+        id=json.dumps([condition, comparison.id], ensure_ascii=False, separators=(",", ":")),
+        title=f"{comparison.title} [{condition}]",
+        base=bind(comparison.base),
+        head=bind(comparison.head),
+    )
+
+
 def merge_check_repetitions(
-    diff: str, reports: Sequence[CheckEvidence], *, min_confirmations: int = 2
+    diff: str,
+    reports: Sequence[CheckEvidence],
+    *,
+    min_confirmations: int = 2,
+    conditions: Sequence[str] | None = None,
 ) -> CheckEvidence:
-    """Require matching paired outcomes from independent reports for one patch."""
+    """Require matching paired outcomes across independent reports within each declared condition."""
     if type(min_confirmations) is not int or not 2 <= min_confirmations <= len(reports):
         raise ValueError("min_confirmations must be at least two and at most the report count")
+    if conditions is None:
+        labels = [None] * len(reports)
+    else:
+        if (
+            not isinstance(conditions, Sequence)
+            or isinstance(conditions, (str, bytes))
+            or len(conditions) != len(reports)
+            or any(not isinstance(label, str) or not label.strip() for label in conditions)
+        ):
+            raise ValueError("conditions must provide one non-empty label per check report")
+        labels = [label.strip() for label in conditions]
     digest = sha256(diff.encode()).hexdigest()
     if any(report.patch_sha256 != digest for report in reports):
         raise ValueError("a check report refers to a different patch")
@@ -75,19 +108,20 @@ def merge_check_repetitions(
     if len(revisions) > 1 or any(base == head for base, head in revisions):
         raise ValueError("check reports must use the same distinct base and head revisions")
 
-    grouped: dict[str, list[CheckComparison]] = defaultdict(list)
-    for report in reports:
+    report_counts = Counter(labels)
+    grouped: dict[tuple[str | None, str], list[CheckComparison]] = defaultdict(list)
+    for label, report in zip(labels, reports):
         seen = set()
         for check in report.checks:
             if check.id in seen:
                 raise ValueError(f"duplicate check ID {check.id!r} in one report")
             seen.add(check.id)
-            grouped[check.id].append(check)
+            grouped[label, check.id].append(check)
 
-    return CheckEvidence(
-        patch_sha256=digest,
-        checks=[
-            _repeat_check(grouped[identifier], len(reports), min_confirmations)
-            for identifier in sorted(grouped)
-        ],
-    )
+    comparisons = []
+    for label, identifier in sorted(grouped, key=lambda key: (key[0] or "", key[1])):
+        comparison = _repeat_check(
+            grouped[label, identifier], report_counts[label], min_confirmations
+        )
+        comparisons.append(comparison if label is None else _conditioned_check(comparison, label))
+    return CheckEvidence(patch_sha256=digest, checks=comparisons)

@@ -317,8 +317,9 @@ def cmd_checks_repeat(a) -> int:
     if len(set(paths)) != len(paths):
         raise ValueError("each check report path must be distinct")
     reports = [CheckEvidence.model_validate_json(path.read_bytes()) for path in paths]
+    conditions = json.loads(Path(a.conditions).read_text(encoding="utf-8")) if a.conditions else None
     return _emit(merge_check_repetitions(
-        diff, reports, min_confirmations=a.min_confirmations
+        diff, reports, min_confirmations=a.min_confirmations, conditions=conditions
     ).model_dump())
 
 
@@ -1110,6 +1111,7 @@ def build_parser() -> argparse.ArgumentParser:
     repeats.add_argument("diff", help="unified diff path or - for stdin")
     repeats.add_argument("reports", nargs="+", help="JSON check evidence files")
     repeats.add_argument("--min-confirmations", type=int, default=2)
+    repeats.add_argument("--conditions", help="JSON array of predeclared labels in report order")
     repeats.set_defaults(func=cmd_checks_repeat)
 
     inputs = sub.add_parser("plan-test-inputs", help="select data for existing functional tests")
