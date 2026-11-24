@@ -452,3 +452,89 @@ def test_numeric_boundaries_work_for_matched_contexts_without_crossing_exclusion
 def test_numeric_boundary_requires_finite_real_numbers(cutoff):
     with pytest.raises(ValueError, match="thresholds must be finite numbers"):
         plan_test_inputs({"count": [0, 1]}, numeric_boundaries={"count": [cutoff]})
+
+
+def test_integer_boundary_ranges_extend_only_to_declared_neighbors(tmp_path, capsys):
+    source = tmp_path / "domain.json"
+    boundaries = tmp_path / "cutoffs.json"
+    ranges = tmp_path / "ranges.json"
+    source.write_text('{"count":[8,4]}')
+    boundaries.write_text('{"count":[0]}')
+    ranges.write_text('{"count":[0,9]}')
+    assert (
+        main(
+            [
+                "plan-test-inputs",
+                str(source),
+                "--numeric-boundaries",
+                str(boundaries),
+                "--integer-boundary-ranges",
+                str(ranges),
+                "--limit",
+                "3",
+            ]
+        )
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert [row["count"] for row in result["cases"]] == [8, 0, 1]
+    assert result["candidate_combinations"] == 4
+    domain = {"count": [1, 7]}
+    plan = plan_test_inputs(
+        domain,
+        numeric_boundaries={"count": [3.5]},
+        integer_boundary_ranges={"count": [1, 7]},
+        limit=4,
+    )
+    assert {row["count"] for row in plan["cases"]} == {1, 3, 4, 7}
+    assert domain == {"count": [1, 7]}
+
+
+def test_integer_neighbors_honor_pair_exclusions_and_combination_limits():
+    domain = {"length": [1, 7], "path": ["old", "new"]}
+    result = plan_test_input_pairs(
+        domain,
+        field="path",
+        reference="old",
+        candidate="new",
+        limit=3,
+        numeric_boundaries={"length": [4]},
+        integer_boundary_ranges={"length": [1, 7]},
+        exclude=[{"length": 4, "path": "new"}],
+    )
+    assert result["input_executions"] == 6
+    assert {pair["reference"]["length"] for pair in result["pairs"]} == {1, 3, 5}
+    assert all(
+        pair["candidate"]["length"] == pair["reference"]["length"] for pair in result["pairs"]
+    )
+    with pytest.raises(ValueError, match="exceeds max_combinations"):
+        plan_test_inputs(
+            {"length": [1, 7]},
+            numeric_boundaries={"length": [4]},
+            integer_boundary_ranges={"length": [1, 7]},
+            max_combinations=4,
+        )
+
+
+def test_integer_boundaries_validate_input_domains_and_ranges():
+    with pytest.raises(ValueError, match="requires a numeric cutoff"):
+        plan_test_inputs({"count": [1]}, integer_boundary_ranges={"count": [0, 2]})
+    with pytest.raises(ValueError, match="inclusive"):
+        plan_test_inputs(
+            {"count": [1]},
+            numeric_boundaries={"count": [0]},
+            integer_boundary_ranges={"count": [2, 1]},
+        )
+    for values in ([1, 4], [1, 1.0], [1, True]):
+        with pytest.raises(ValueError, match="must be integers within"):
+            plan_test_inputs(
+                {"count": values},
+                numeric_boundaries={"count": [0]},
+                integer_boundary_ranges={"count": [0, 2]},
+            )
+    capped = plan_test_inputs(
+        {"count": [1]},
+        numeric_boundaries={"count": [10]},
+        integer_boundary_ranges={"count": [0, 5]},
+    )
+    assert capped["cases"] == [{"count": 1}]

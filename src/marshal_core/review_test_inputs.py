@@ -118,6 +118,47 @@ def _numeric_boundaries(boundaries, values_by_field):
     return comparisons
 
 
+def _extend_integer_boundaries(values_by_field, value_indices, cutoffs, ranges):
+    if ranges is None:
+        return
+    if not isinstance(ranges, dict):
+        raise ValueError("integer_boundary_ranges must be a field-to-range object")
+    requested = {}
+    for field, cutoff in cutoffs:
+        requested.setdefault(field, []).append(cutoff)
+    for field, bounds in ranges.items():
+        if field not in requested:
+            raise ValueError(f"integer boundary range for {field!r} requires a numeric cutoff")
+        if (
+            not isinstance(bounds, list)
+            or len(bounds) != 2
+            or any(type(value) is not int for value in bounds)
+            or bounds[0] > bounds[1]
+        ):
+            raise ValueError(
+                "integer boundary ranges must be inclusive [minimum, maximum] integer pairs"
+            )
+        lower, upper = bounds
+        values = values_by_field[field]
+        if any(type(value) is not int or not lower <= value <= upper for value in values):
+            raise ValueError(
+                f"domain values for {field!r} must be integers within its boundary range"
+            )
+        neighbors = set()
+        for cutoff in requested[field]:
+            floor = cutoff.numerator // cutoff.denominator
+            if cutoff.denominator == 1:
+                neighbors.update((floor - 1, floor, floor + 1))
+            else:
+                neighbors.update((floor, floor + 1))
+        indices = value_indices[field]
+        for value in sorted(neighbors):
+            key = _value_key(value)
+            if lower <= value <= upper and key not in indices:
+                indices[key] = len(values)
+                values.append(value)
+
+
 def _comparison_points(rows, pairs, field_indices, values_by_field):
     if not pairs:
         return {}
@@ -217,6 +258,7 @@ def plan_test_inputs(
     priority_groups: Sequence[Sequence[str]] = (),
     comparison_pairs: Sequence[Sequence[str]] = (),
     numeric_boundaries: dict[str, list[int | float]] | None = None,
+    integer_boundary_ranges: dict[str, list[int]] | None = None,
 ) -> TestInputPlan:
     """Cover unseen field values, then unseen pairs, from an ordered finite JSON domain.
 
@@ -226,10 +268,13 @@ def plan_test_inputs(
     Priority groups give extra weight to numeric endpoints and then to untested group combinations.
     Comparison pairs favor the nearest eligible numeric values in each ordering.
     Numeric boundaries apply that rule to a field and a fixed cutoff.
+    Integer boundary ranges permit new values immediately next to those cutoffs.
     The field and value order breaks ties. The function only selects data for the caller's tests.
     """
     _validate_bounds(domain, limit, max_combinations)
     values_by_field, value_indices = _index_domain(domain)
+    cutoffs = _numeric_boundaries(numeric_boundaries, values_by_field)
+    _extend_integer_boundaries(values_by_field, value_indices, cutoffs, integer_boundary_ranges)
 
     combinations_count = prod(map(len, values_by_field.values()))
     if combinations_count > max_combinations:
@@ -247,7 +292,7 @@ def plan_test_inputs(
         for group in _field_groups(priority_groups, domain.keys())
     ]
     comparisons = _field_groups(comparison_pairs, domain.keys(), exactly_two=True)
-    comparisons += _numeric_boundaries(numeric_boundaries, values_by_field)
+    comparisons += cutoffs
     endpoints = _numeric_endpoints(varying) if priority_axes else {}
     remaining = [
         row
@@ -357,6 +402,7 @@ def plan_test_input_pairs(
     max_combinations: int = 4096,
     isolate_values: dict[str, list[object]] | None = None,
     numeric_boundaries: dict[str, list[int | float]] | None = None,
+    integer_boundary_ranges: dict[str, list[int]] | None = None,
     exclude: Sequence[dict[str, object]] = (),
 ) -> TestInputPairPlan:
     """Select common contexts for two declared variants of one field."""
@@ -370,6 +416,7 @@ def plan_test_input_pairs(
         max_combinations=max_combinations,
         isolate_values=isolate_values,
         numeric_boundaries=numeric_boundaries,
+        integer_boundary_ranges=integer_boundary_ranges,
         exclude=exclude,
     )
 
@@ -383,6 +430,7 @@ def plan_test_input_variants(
     max_combinations: int = 4096,
     isolate_values: dict[str, list[object]] | None = None,
     numeric_boundaries: dict[str, list[int | float]] | None = None,
+    integer_boundary_ranges: dict[str, list[int]] | None = None,
     exclude: Sequence[dict[str, object]] = (),
 ) -> TestInputPairPlan:
     """Select shared contexts for two coordinated sets of field values."""
@@ -415,8 +463,10 @@ def plan_test_input_variants(
     if left == right:
         raise ValueError("reference and candidate variants must be distinct")
 
-    rules = _exclusion_rules(exclude, value_indices, indices)
     contexts = {name: values for name, values in values_by_field.items() if name not in reference}
+    cutoffs = _numeric_boundaries(numeric_boundaries, contexts)
+    _extend_integer_boundaries(values_by_field, value_indices, cutoffs, integer_boundary_ranges)
+    rules = _exclusion_rules(exclude, value_indices, indices)
     context_exclusions = []
     for rule in rules:
         fixed_conditions = [(position, index) for position, index in rule if position in left]
@@ -447,7 +497,6 @@ def plan_test_input_variants(
         candidate_contexts = plan["candidate_combinations"]
     else:
         _isolation_points(isolate_values, {}, {})
-        _numeric_boundaries(numeric_boundaries, {})
         selected, candidate_contexts = [{}], 1
 
     def with_variant(context, fixed):

@@ -392,9 +392,16 @@ Use `comparison_pairs=` in Python. Exclusions apply before the nearest pairs are
 
 Use `--numeric-boundaries thresholds.json` for fixed cutoffs such as `{"count":[26]}`.
 The planner favors the closest eligible values below and above each cutoff and the exact value
-when present in the domain. It selects only declared values and honors exclusions and the case
-limit. This option also works with `plan-test-pairs` for shared context fields. Use
+when present in the domain. Without an integer range it selects only declared values.
+Exclusions and the case limit still apply. This option also works with `plan-test-pairs` for shared context fields. Use
 `numeric_boundaries=` in Python.
+
+If the domain is sparse, also pass `--integer-boundary-ranges ranges.json` with explicit inclusive
+ranges such as `{"count":[0,64]}`. The initial domain values for each listed field must be integers
+within the range. For integer cutoffs the planner can add the cutoff and its immediate neighbors.
+For fractional cutoffs it can add the integers immediately below and above. Generated values
+remain within the declared range and count toward the same combination and execution limits.
+Exclusions apply to generated values as well. Use `integer_boundary_ranges=` in Python.
 
 Use `plan-test-pairs` when two inputs should differ only in one field. The variants file is a JSON
 object such as `{"field":"encoding","reference":"plain","candidate":"alias"}`. Both values must
