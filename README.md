@@ -625,6 +625,13 @@ the bound syntax directly, and skips operands rooted in formal parameters that w
 or deleted in the function. Bind a derived local expression only when your harness can supply it
 or account for how it is derived. Python callers can use `python_numeric_comparison_pairs`.
 
+Use `python-boundaries --extrema-comparison-pairs` to also find bound numeric
+peers in bare `min(...)` and `max(...)` calls. This mode accepts bindings for
+simple sums, differences and nested extrema when your harness supplies their
+values. Use the result with `plan-test-inputs --comparison-pairs` to sample either
+side of the numeric crossover. Verify which operand governs actual behavior
+by running the callable.
+
 Use `python-boundaries --null-inputs` to read explicit `is None` checks, nullable annotations and
 literal null defaults from a function or class. Supply the resulting field-to-`[null]` map to
 `plan-test-inputs --isolate-values`. Include null in the input domain only for fields you intend

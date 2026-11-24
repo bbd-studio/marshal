@@ -1,7 +1,7 @@
 """Find test-input hints in Python source without evaluating the code."""
 
 import ast
-from itertools import islice, zip_longest
+from itertools import combinations, islice, zip_longest
 import json
 from math import isfinite
 
@@ -118,7 +118,37 @@ def _field_root(target, *, allow_zero_arg_calls=False):
     return target if isinstance(target, ast.Name) else None
 
 
-def _field_bindings(fields, *, allow_zero_arg_calls=False):
+def _is_extrema_call(node):
+    return (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id in {"min", "max"} and len(node.args) >= 2 and not node.keywords
+    )
+
+
+def _binding_roots(node, *, allow_zero_arg_calls, allow_numeric_composites):
+    root = _field_root(node, allow_zero_arg_calls=allow_zero_arg_calls)
+    if root is not None:
+        return {root.id}
+    if not allow_numeric_composites:
+        return None
+    if _number(node) is not None:
+        return set()
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
+        terms = (node.left, node.right)
+    elif _is_extrema_call(node):
+        terms = node.args
+    else:
+        return None
+    roots = set()
+    for term in terms:
+        child = _binding_roots(term, allow_zero_arg_calls=False, allow_numeric_composites=True)
+        if child is None:
+            return None
+        roots.update(child)
+    return roots
+
+
+def _field_bindings(fields, *, allow_zero_arg_calls=False, allow_numeric_composites=False):
     if not isinstance(fields, dict) or not fields:
         raise ValueError("fields must be a non-empty map of input names to Python expressions")
     expressions, lengths, roots = {}, {}, {}
@@ -136,14 +166,16 @@ def _field_bindings(fields, *, allow_zero_arg_calls=False):
         )
         if length_binding:
             target = node.args[0]
-        if (root := _field_root(target, allow_zero_arg_calls=allow_zero_arg_calls)) is None:
+        names = _binding_roots(target, allow_zero_arg_calls=allow_zero_arg_calls,
+                               allow_numeric_composites=allow_numeric_composites)
+        if not names:
             raise ValueError(
                 "field expressions must be names, attributes, literal-key lookups or subscripts, "
                 "or len() of those"
             )
         expression_key = ast.unparse(node)
         expressions.setdefault(expression_key, []).append(field)
-        roots[expression_key] = root.id
+        roots[expression_key] = names
         if length_binding:
             lengths.setdefault(ast.unparse(target), []).append(field)
     return expressions, lengths, roots
@@ -220,11 +252,12 @@ def python_falsy_inputs(
 
 
 def python_numeric_comparison_pairs(
-    source: str, function: str, fields: dict[str, str]
+    source: str, function: str, fields: dict[str, str], *, include_extrema: bool = False,
 ) -> list[list[str]]:
-    """Find two bound expressions compared directly in the same function."""
-    expressions, _, roots = _field_bindings(fields)
-    target = _find_function(_parse(source), function)
+    """Find bound comparisons and optionally operands of bare min/max calls."""
+    expressions, _, roots = _field_bindings(fields, allow_numeric_composites=include_extrema)
+    module = _parse(source)
+    target = _find_function(module, function)
     nodes = list(_nodes(target.body))
     args = target.args
     parameters = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
@@ -238,21 +271,40 @@ def python_numeric_comparison_pairs(
         node.name for node in nodes if isinstance(node, ast.ExceptHandler) and node.name
     )
     rerouted = parameters & modified
+    shadowed = set()
+    if include_extrema:
+        shadowed = parameters | _defined_names(module.body) | _defined_names(target.body)
 
     pairs = set()
     for node in nodes:
-        if not isinstance(node, ast.Compare):
+        if isinstance(node, ast.Compare):
+            operands = (
+                (left, right)
+                for left, op, right in zip([node.left, *node.comparators], node.ops, node.comparators)
+                if isinstance(op, _NUMERIC_OPERATORS)
+            )
+        elif include_extrema and _is_extrema_call(node) and node.func.id not in shadowed:
+            operands = combinations(node.args, 2)
+        else:
             continue
-        for left, op, right in zip([node.left, *node.comparators], node.ops, node.comparators):
-            if not isinstance(op, _NUMERIC_OPERATORS):
-                continue
+        for left, right in operands:
             a, b = ast.unparse(left), ast.unparse(right)
-            if a == b or roots.get(a) in rerouted or roots.get(b) in rerouted:
+            if a == b or (roots.get(a, set()) | roots.get(b, set())) & rerouted:
                 continue
             for reference in expressions.get(a, ()):
                 for candidate in expressions.get(b, ()):
                     pairs.add(tuple(sorted((reference, candidate))))
     return [list(pair) for pair in sorted(pairs)]
+
+
+def _defined_names(body):
+    names = {node.name for node in body if isinstance(node, (*_FUNCTIONS, ast.ClassDef))}
+    for node in _nodes(body):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+    return names
 
 
 def python_string_inputs(

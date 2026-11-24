@@ -263,6 +263,45 @@ def choose(value='default', *, num=None, expected: typing.Literal[42] = 42):
     }
 
 
+def test_extrema_comparison_pairs_include_bound_compound_operands(tmp_path, capsys):
+    from marshal_core.review_python_boundaries import python_numeric_comparison_pairs
+
+    source = """
+def limits(state, budget, other):
+    width = max(state.seed + max(state.hit, state.cache), budget)
+    lower = min(budget, other)
+    return width if budget > other else lower
+"""
+    fields = {"tracked": "state.seed + max(state.hit, state.cache)", "budget": "budget", "other": "other"}
+    expected = [["budget", "other"], ["budget", "tracked"]]
+    assert python_numeric_comparison_pairs(source, "limits", fields, include_extrema=True) == expected
+    replaced = source.replace("    width", "    state = replace(state)\n    width")
+    assert python_numeric_comparison_pairs(replaced, "limits", fields, include_extrema=True) == [
+        ["budget", "other"],
+    ]
+    path, bindings = tmp_path / "source.py", tmp_path / "bindings.json"
+    path.write_text(source)
+    bindings.write_text(json.dumps(fields))
+    assert main(["python-boundaries", str(path), "limits", str(bindings),
+                 "--extrema-comparison-pairs"]) == 0
+    assert json.loads(capsys.readouterr().out) == expected
+
+
+def test_extrema_comparison_pairs_ignore_shadowed_and_keyed_calls():
+    from marshal_core.review_python_boundaries import python_numeric_comparison_pairs
+
+    source = '''
+from library import min
+def compare(a, b, max):
+    return min(a, b), max(a, b)
+def keyed(a, b):
+    return max(a, b, key=lambda entry: entry)
+'''
+    fields = {"a": "a", "b": "b"}
+    assert python_numeric_comparison_pairs(source, "compare", fields, include_extrema=True) == []
+    assert python_numeric_comparison_pairs(source, "keyed", fields, include_extrema=True) == []
+
+
 def test_mapping_null_hints_are_bound_to_the_selected_function(tmp_path, capsys):
     from marshal_core.review_python_boundaries import python_mapping_null_inputs
 

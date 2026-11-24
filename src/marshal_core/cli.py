@@ -389,6 +389,10 @@ def cmd_python_boundaries(a) -> int:
     discover = python_numeric_boundaries
     if a.comparison_pairs:
         discover = python_numeric_comparison_pairs
+    elif a.extrema_comparison_pairs:
+        return _emit(python_numeric_comparison_pairs(
+            source, a.function, fields, include_extrema=True,
+        ))
     elif a.null_inputs:
         discover = python_null_inputs
     elif a.mapping_null_inputs:
@@ -1302,6 +1306,8 @@ def build_parser() -> argparse.ArgumentParser:
     source_hint_mode = python_boundaries.add_mutually_exclusive_group()
     source_hint_mode.add_argument("--comparison-pairs", action="store_true",
                                   help="emit compared field pairs in place of literal cutoffs")
+    source_hint_mode.add_argument("--extrema-comparison-pairs", action="store_true",
+                                  help="also emit bound numeric operand pairs in min/max calls")
     source_hint_mode.add_argument("--null-inputs", action="store_true",
                                   help="emit null targets from a function or class declaration")
     source_hint_mode.add_argument("--mapping-null-inputs", action="store_true",
