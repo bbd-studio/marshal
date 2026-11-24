@@ -160,19 +160,43 @@ def _index_domain(domain):
     return values_by_field, value_indices
 
 
+def _isolation_points(targets, value_indices, field_indices):
+    if targets is None:
+        return []
+    if not isinstance(targets, dict):
+        raise ValueError("isolate_values must be a field-to-values object")
+    points = []
+    for field, values in targets.items():
+        if field not in value_indices:
+            raise ValueError(f"isolate_values references unknown context field {field!r}")
+        if not isinstance(values, list) or not values:
+            raise ValueError("each isolate_values field must have a non-empty value list")
+        try:
+            positions = [value_indices[field][_value_key(value)] for value in values]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"isolate_values target is outside the domain for field {field!r}"
+            ) from exc
+        if field in field_indices:
+            points.extend((field_indices[field], position) for position in positions)
+    return list(dict.fromkeys(points))
+
+
 def plan_test_inputs(
     domain: dict[str, list[object]],
     *,
     limit: int = 6,
     max_combinations: int = 4096,
     isolate_nulls: bool = False,
+    isolate_values: dict[str, list[object]] | None = None,
     exclude: Sequence[dict[str, object]] = (),
     priority_groups: Sequence[Sequence[str]] = (),
     comparison_pairs: Sequence[Sequence[str]] = (),
 ) -> TestInputPlan:
     """Cover unseen field values, then unseen pairs, from an ordered finite JSON domain.
 
-    When isolate_nulls is set, try each declared null in the first eligible combination.
+    When isolate_values is set, try each target with peers from the first eligible combination.
+    When isolate_nulls is set, give declared null variants priority over the other variants.
     Each exclusion removes combinations matching all of its field values.
     Priority groups give extra weight to numeric endpoints and then to untested group combinations.
     Comparison pairs favor the nearest eligible numeric values in each ordering.
@@ -190,6 +214,7 @@ def plan_test_inputs(
     constant_count = len(domain) - len(varying)
     field_pairs = list(combinations(range(len(varying)), 2))
     field_indices = {field: index for index, field in enumerate(varying_fields)}
+    isolation = _isolation_points(isolate_values, value_indices, field_indices)
     rules = _exclusion_rules(exclude, value_indices, field_indices)
     priority_axes = [
         tuple(field_indices[field] for field in group if field in field_indices)
@@ -240,8 +265,7 @@ def plan_test_inputs(
             sum(pair not in seen_pairs for pair in points(row)),
         )
 
-    for _ in range(min(limit, combinations_count)):
-        index = max(range(len(remaining)), key=lambda i: score(remaining[i]))
+    def take(index):
         row = remaining.pop(index)
         seen_values.update(enumerate(row))
         seen_pairs.update(points(row))
@@ -251,8 +275,20 @@ def plan_test_inputs(
         seen_comparisons.update(relations)
         selected.append(row)
 
+    budget = min(limit, combinations_count)
+    take(max(range(len(remaining)), key=lambda i: score(remaining[i])))
+    nominal = selected[0]
+    for axis, value in isolation:
+        if len(selected) == budget:
+            break
+        variant = nominal[:axis] + (value,) + nominal[axis + 1 :]
+        if variant in remaining:
+            take(remaining.index(variant))
+
+    for _ in range(budget - len(selected)):
+        take(max(range(len(remaining)), key=lambda i: score(remaining[i])))
+
     if isolate_nulls:
-        nominal = selected[0]
         null_variants = [
             nominal[:field] + (index,) + nominal[field + 1 :]
             for field, values in enumerate(varying)
@@ -292,6 +328,7 @@ def plan_test_input_pairs(
     candidate: object,
     limit: int = 3,
     max_combinations: int = 4096,
+    isolate_values: dict[str, list[object]] | None = None,
     exclude: Sequence[dict[str, object]] = (),
 ) -> TestInputPairPlan:
     """Select common contexts for two declared variants of one field."""
@@ -303,6 +340,7 @@ def plan_test_input_pairs(
         candidate={field: candidate},
         limit=limit,
         max_combinations=max_combinations,
+        isolate_values=isolate_values,
         exclude=exclude,
     )
 
@@ -314,6 +352,7 @@ def plan_test_input_variants(
     candidate: dict[str, object],
     limit: int = 3,
     max_combinations: int = 4096,
+    isolate_values: dict[str, list[object]] | None = None,
     exclude: Sequence[dict[str, object]] = (),
 ) -> TestInputPairPlan:
     """Select shared contexts for two coordinated sets of field values."""
@@ -367,11 +406,16 @@ def plan_test_input_variants(
 
     if contexts:
         plan = plan_test_inputs(
-            contexts, limit=limit, max_combinations=max_combinations, exclude=context_exclusions
+            contexts,
+            limit=limit,
+            max_combinations=max_combinations,
+            isolate_values=isolate_values,
+            exclude=context_exclusions,
         )
         selected = plan["cases"]
         candidate_contexts = plan["candidate_combinations"]
     else:
+        _isolation_points(isolate_values, {}, {})
         selected, candidate_contexts = [{}], 1
 
     def with_variant(context, fixed):

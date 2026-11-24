@@ -329,3 +329,67 @@ def test_plan_test_pairs_cli_with_coordinated_variants(tmp_path, capsys):
     alternatives.write_text(json.dumps(variants), encoding="utf-8")
     assert main(["plan-test-pairs", str(inputs), str(alternatives)]) == 0
     assert json.loads(capsys.readouterr().out) == plan_test_input_variants(domain, **variants)
+
+
+def test_isolated_contexts_keep_peers_and_apply_both_variant_exclusions(tmp_path, capsys):
+    domain = {
+        "path": ["single", "batch"],
+        "tokens": [[1], [2], []],
+        "format": ["default", "compact"],
+    }
+    path = tmp_path / "domain.json"
+    variants = tmp_path / "variants.json"
+    targets = tmp_path / "isolation.json"
+    path.write_text(json.dumps(domain))
+    variants.write_text(json.dumps({"field": "path", "reference": "single", "candidate": "batch"}))
+    targets.write_text(json.dumps({"tokens": [[]], "format": ["compact"]}))
+    reference = {"field": "path", "reference": "single", "candidate": "batch"}
+    isolation = {"tokens": [[]], "format": ["compact"]}
+
+    assert (
+        main(
+            [
+                "plan-test-pairs",
+                str(path),
+                str(variants),
+                "--isolate-values",
+                str(targets),
+                "--limit",
+                "2",
+            ]
+        )
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert result == plan_test_input_pairs(domain, **reference, isolate_values=isolation, limit=2)
+    assert [pair["reference"]["tokens"] for pair in result["pairs"]] == [[1], []]
+    assert result["pairs"][1]["candidate"] == {"path": "batch", "tokens": [], "format": "default"}
+
+    constrained = plan_test_input_pairs(
+        domain,
+        **reference,
+        isolate_values=isolation,
+        limit=2,
+        exclude=[{"path": "batch", "tokens": [], "format": "default"}],
+    )
+    assert constrained["pairs"][1]["candidate"] == {
+        "path": "batch",
+        "tokens": [1],
+        "format": "compact",
+    }
+    with pytest.raises(ValueError, match="unknown context field"):
+        plan_test_input_pairs(domain, **reference, isolate_values={"path": ["batch"]})
+    with pytest.raises(ValueError, match="outside the domain"):
+        plan_test_input_pairs(domain, **reference, isolate_values={"tokens": [[3]]})
+
+
+def test_isolation_counts_the_selected_boundary_and_then_continues_covering_values():
+    domain = {"threshold": [10, 20, 0], "retry": [False, True]}
+    result = plan_test_inputs(domain, isolate_values={"threshold": [0, 0]}, limit=3)
+    assert result["cases"] == [
+        {"threshold": 10, "retry": False},
+        {"threshold": 0, "retry": False},
+        {"threshold": 20, "retry": True},
+    ]
+    assert result["individual_values_covered"] == 5
+    assert result["pairs_covered"] == 3

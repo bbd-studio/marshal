@@ -287,6 +287,14 @@ Use `--isolate-nulls` or `isolate_nulls=True` to try each field's declared `null
 other fields at their first values. These cases come after the first case and share the same case
 limit. Put a representative value first for each field when using this option.
 
+Use `--isolate-values targets.json` to try named boundary values such as zero or an empty
+array. Supply a JSON map whose keys name input fields and whose arrays list values from those
+fields' domains. For example, `{"batch":[[]],"count":[0]}` tries an empty batch and zero count
+one at a time while keeping their peers from the first eligible case. Matching cases appear
+after the first case, in target order. Excluded cases are skipped, and greedy coverage fills
+the remaining budget. If used with `--isolate-nulls`, null isolation gets priority.
+Use `isolate_values=` in Python.
+
 Use `--exclude exclusions.json` to remove unsupported combinations before choosing cases. The
 file contains an array of field-to-value objects. Each object matches only when all its fields
 match. For example, `[{"mode":"stream","status":400}]` excludes that pairing while other modes
@@ -325,6 +333,8 @@ names and omit `field`. For example, use
 `{"reference":{"old_flag":true,"new_flag":false},"candidate":{"old_flag":false,"new_flag":true}}`.
 Each object fixes those fields together. The planner varies the remaining fields and applies
 exclusions to each complete input. Python callers can use `plan_test_input_variants`.
+Both forms of `plan-test-pairs` accept `--isolate-values` for shared context fields.
+The isolated context must be valid for both members of the pair.
 
 The report contains raw candidates with triggers, observable effects and fixes, along with hashes of
 the supplied inputs and per-lens status and token usage. The aggregation groups matching candidates

@@ -312,12 +312,13 @@ def cmd_plan_test_inputs(a) -> int:
     from marshal_core.review_test_inputs import plan_test_inputs
 
     source = sys.stdin.read() if a.domain == "-" else Path(a.domain).read_text(encoding="utf-8")
+    isolation = json.loads(Path(a.isolate_values).read_text(encoding="utf-8")) if a.isolate_values else None
     exclusions = json.loads(Path(a.exclude).read_text(encoding="utf-8")) if a.exclude else ()
     priorities = json.loads(Path(a.priority_groups).read_text(encoding="utf-8")) if a.priority_groups else ()
     comparisons = json.loads(Path(a.comparison_pairs).read_text(encoding="utf-8")) if a.comparison_pairs else ()
     return _emit(plan_test_inputs(
         json.loads(source), limit=a.limit, max_combinations=a.max_combinations,
-        isolate_nulls=a.isolate_nulls, exclude=exclusions, priority_groups=priorities,
+        isolate_nulls=a.isolate_nulls, isolate_values=isolation, exclude=exclusions, priority_groups=priorities,
         comparison_pairs=comparisons,
     ))
 
@@ -335,10 +336,11 @@ def cmd_plan_test_pairs(a) -> int:
         plan = plan_test_input_variants
     else:
         raise ValueError("variants must have reference and candidate keys and an optional field key")
+    isolation = json.loads(Path(a.isolate_values).read_text(encoding="utf-8")) if a.isolate_values else None
     exclusions = json.loads(Path(a.exclude).read_text(encoding="utf-8")) if a.exclude else ()
     return _emit(plan(
         json.loads(source), **variants, limit=a.limit, max_combinations=a.max_combinations,
-        exclude=exclusions,
+        isolate_values=isolation, exclude=exclusions,
     ))
 
 
@@ -1096,6 +1098,7 @@ def build_parser() -> argparse.ArgumentParser:
     inputs.add_argument("--max-combinations", type=int, default=4096)
     inputs.add_argument("--isolate-nulls", action="store_true",
                         help="test each declared null with peers from the first eligible case")
+    inputs.add_argument("--isolate-values", help="JSON field-to-values map of isolated cases")
     inputs.add_argument("--exclude", help="JSON array of field combinations to exclude")
     inputs.add_argument("--priority-groups", help="JSON array of field groups to prioritize")
     inputs.add_argument("--comparison-pairs", help="JSON array of numeric field pairs to test near equality")
@@ -1106,6 +1109,7 @@ def build_parser() -> argparse.ArgumentParser:
     pair_inputs.add_argument("variants", help="JSON object with field, reference and candidate")
     pair_inputs.add_argument("--limit", type=int, default=3, help="maximum number of pairs")
     pair_inputs.add_argument("--max-combinations", type=int, default=4096)
+    pair_inputs.add_argument("--isolate-values", help="JSON map of shared context values to isolate")
     pair_inputs.add_argument("--exclude", help="JSON array of field combinations to exclude")
     pair_inputs.set_defaults(func=cmd_plan_test_pairs)
 
