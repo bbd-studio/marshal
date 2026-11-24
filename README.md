@@ -175,6 +175,15 @@ base and head revisions. Identical checks with the same ID appear once. Conflict
 revision pairs fail before the reviewer API is called. Use `combine_check_evidence` to produce
 a reusable combined JSON report without running a review.
 
+#### Recorded functional benchmark
+
+After installing Marshal, run `python scripts/replay_functional_benchmark.py` from a checkout
+to replay the recorded test observations. The JSON report includes the fixture digest, upstream
+revision pairs, historical misses, normal control alerts, and issues found in every repetition.
+The script uses the local evidence engine and needs no API credentials or upstream checkouts.
+The fixtures contain recorded outputs and local fault injections. Historical source runs are
+identified by their patch and observation artifact digests. A case mismatch exits with status 1.
+
 Use a base status of `not_applicable` when a check covers a capability that is unavailable on
 base. Record the reason in its `evidence`. A matching check that fails on head appears under
 `checks.newly_applicable_failures`.
