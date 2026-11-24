@@ -212,6 +212,12 @@ The script uses the local evidence engine and needs no API credentials or upstre
 The fixtures contain recorded outputs and local fault injections. Historical source runs are
 identified by their patch and observation artifact digests. A case mismatch exits with status 1.
 
+Run `python scripts/replay_planning_benchmark.py` to replay the full input-planning
+loop from recorded fixture outcomes. This benchmark covers masked targets, partial
+captures and retries. It checks the expected baseline and current outcomes under a
+shared execution cap. The fixtures cover each input in the declared finite domains.
+Replay needs neither upstream checkouts nor an API key.
+
 Use a base status of `not_applicable` when a check covers a capability that is unavailable on
 base. Record the reason in its `evidence`. A matching check that fails on head appears under
 `checks.newly_applicable_failures`.
