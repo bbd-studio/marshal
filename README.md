@@ -217,6 +217,16 @@ changed requirement and attaches the consumer import and provider source.
 A missing provider submodule is also reported when its parent is a
 tracked package and the pinned source has no replacement for the module.
 
+Use `readonly_output_compatibility` to trace new Python calls that
+pass a dependency result as an explicit `out=` buffer. Each entry in
+`contracts` declares the qualified `producer`, an optional returned
+`attribute`, qualified `writers`, dependency `repository` and
+`revision`, a named `environment`, and pinned source ranges under
+`sources`. The scan follows direct calls and local aliases in changed
+Python files, and attaches the producer, write site and dependency
+excerpts. Pair these candidates with runtime fixtures for the relevant
+input types and dependency versions.
+
 Set `"import_removals": {}` on a manifest to look for required Python imports
 of removed modules. This checks callers of files deleted by the patch and
 new imports of module paths present in earlier Git history. Use

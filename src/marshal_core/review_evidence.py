@@ -20,6 +20,7 @@ from marshal_core.review_import_exports import discover_removed_exports
 from marshal_core.review_launch_context import LaunchCompatibilitySpec, discover_removed_flags
 from marshal_core.review_launch_values import HelmDurationSpec, discover_helm_duration_conflicts
 from marshal_core.review_native_imports import NativeImportSpec, discover_native_imports
+from marshal_core.review_output_contracts import OutputWriteSpec, discover_output_writes
 from marshal_core.review_value_fixtures import ValueFixtureSet, build_value_fixture_evidence
 
 
@@ -61,6 +62,7 @@ class ReviewEvidenceManifest(BaseModel):
     native_import_compatibility: NativeImportSpec | None = None
     dependency_import_compatibility: DependencyImportSpec | None = None
     requirement_import_compatibility: RequirementImportSpec | None = None
+    readonly_output_compatibility: OutputWriteSpec | None = None
 
 
 def _git(checkout: Path, *args: str, allow_no_match: bool = False) -> str:
@@ -216,6 +218,14 @@ def prepare_review_evidence(
         versioned_imports = [*(versioned_imports or ()), *rows]
         sources.extend(excerpts)
 
+    output_writes = None
+    if (readonly := manifest.readonly_output_compatibility) is not None:
+        output_writes, excerpts = discover_output_writes(
+            patch, manifest.repository, pair["base"], pair["head"], readonly,
+            tracked=tracked, read=read, resolve=commit,
+        )
+        sources.extend(excerpts)
+
     checks, observations = [], []
     if fixtures is not None:
         if (fixtures.base_revision, fixtures.head_revision) != (pair["base"], pair["head"]):
@@ -229,4 +239,5 @@ def prepare_review_evidence(
         base_revision=pair["base"], head_revision=pair["head"], sources=sources,
         observations=observations, checks=checks, removed_imports=removed_imports, call_candidates=call_candidates,
         launch_candidates=launch_candidates, native_imports=native_imports, versioned_imports=versioned_imports,
+        output_writes=output_writes,
     )
