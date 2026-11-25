@@ -16,6 +16,7 @@ from marshal_core.review_import_context import (
 from marshal_core.review_import_exports import discover_removed_exports
 from marshal_core.review_launch_context import LaunchCompatibilitySpec, discover_removed_flags
 from marshal_core.review_launch_values import HelmDurationSpec, discover_helm_duration_conflicts
+from marshal_core.review_native_imports import NativeImportSpec, discover_native_imports
 from marshal_core.review_value_fixtures import ValueFixtureSet, build_value_fixture_evidence
 
 
@@ -54,6 +55,7 @@ class ReviewEvidenceManifest(BaseModel):
     call_compatibility: CallCompatibilitySpec | None = None
     launch_compatibility: LaunchCompatibilitySpec | None = None
     helm_duration_compatibility: HelmDurationSpec | None = None
+    native_import_compatibility: NativeImportSpec | None = None
 
 
 def _git(checkout: Path, *args: str, allow_no_match: bool = False) -> str:
@@ -185,6 +187,14 @@ def prepare_review_evidence(
         launch_candidates = [*(launch_candidates or ()), *conflicts]
         sources.extend(excerpts)
 
+    native_imports = None
+    if (native := manifest.native_import_compatibility) is not None:
+        native_imports, excerpts = discover_native_imports(
+            patch, manifest.repository, pair["base"], pair["head"], dependencies(native.dependency_revisions),
+            native, tracked=tracked, read=read, search=search,
+        )
+        sources.extend(excerpts)
+
     checks, observations = [], []
     if fixtures is not None:
         if (fixtures.base_revision, fixtures.head_revision) != (pair["base"], pair["head"]):
@@ -197,5 +207,5 @@ def prepare_review_evidence(
         repository=manifest.repository, patch_sha256=sha256(patch.encode()).hexdigest(),
         base_revision=pair["base"], head_revision=pair["head"], sources=sources,
         observations=observations, checks=checks, removed_imports=removed_imports, call_candidates=call_candidates,
-        launch_candidates=launch_candidates,
+        launch_candidates=launch_candidates, native_imports=native_imports,
     )

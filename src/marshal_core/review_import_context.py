@@ -75,18 +75,31 @@ def _condition(node, known):
     return None
 
 
-def _eager_imports(node, conditions):
+def _only_import_errors(node):
+    if isinstance(node, ast.Tuple):
+        return all(_only_import_errors(item) for item in node.elts)
+    return isinstance(node, ast.Name) and node.id in {"ImportError", "ModuleNotFoundError"}
+
+
+def _eager_imports(node, conditions, *, uncaught_attribute_error=False):
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         return
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         yield node
         return
+    if uncaught_attribute_error and isinstance(node, (ast.Try, ast.TryStar)):
+        if all(_only_import_errors(handler.type) for handler in node.handlers):
+            for statement in node.body:
+                yield from _eager_imports(statement, conditions, uncaught_attribute_error=True)
+        return
     if isinstance(node, ast.If) and (outcome := _condition(node.test, conditions)) is not None:
         for statement in (node.body if outcome else node.orelse):
-            yield from _eager_imports(statement, conditions)
+            yield from _eager_imports(statement, conditions, uncaught_attribute_error=uncaught_attribute_error)
+        return
+    if uncaught_attribute_error and isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
         return
     for child in ast.iter_child_nodes(node):
-        yield from _eager_imports(child, conditions)
+        yield from _eager_imports(child, conditions, uncaught_attribute_error=uncaught_attribute_error)
 
 
 def _imports(node, owner, *, include_members=True):
@@ -118,7 +131,10 @@ def _terms(module):
     return list(dict.fromkeys((module.name, f".{relative}", f"from .{leaf} import", f"import {leaf}")))
 
 
-def discover_import_context(patch, repository, revision, dependencies, spec, *, tracked, read, search):
+def discover_import_context(
+    patch, repository, revision, dependencies, spec, *, tracked, read, search,
+    select_sink=None, on_route=None, is_entry=None, uncaught_attribute_error=False,
+):
     """Collect source on bounded import routes, with repository and revision provenance."""
     if any(not anchor.strip() or "\n" in anchor or "\x00" in anchor for anchor in spec.anchors):
         raise ValueError("import trace anchors must be nonempty single-line text")
@@ -148,17 +164,19 @@ def discover_import_context(patch, repository, revision, dependencies, spec, *, 
                 tree = ast.parse("".join(lines)) if lines else ast.Module(body=[])
             except SyntaxError:
                 tree = ast.Module(body=[])
-            edges[item] = [(target, node.lineno, node.end_lineno)
-                           for node in _eager_imports(tree, spec.conditions) for target in _targets(node, item, modules)]
+            edges[item] = [(target, node)
+                           for node in _eager_imports(tree, spec.conditions, uncaught_attribute_error=uncaught_attribute_error)
+                           for target in _targets(node, item, modules)]
         return edges[item]
 
     entries = defaultdict(list)
     for path, changed in patch_locations(patch).items():
         owner = by_path.get((repository, revision, path))
         if owner is not None:
-            for target, first, last in imports_from(owner):
-                if any(changed.get(line) == "changed_line" for line in range(first, last + 1)):
-                    entries[target].append((owner, first))
+            for target, node in imports_from(owner):
+                if (any(changed.get(line) == "changed_line" for line in range(node.lineno, node.end_lineno + 1))
+                        and (is_entry is None or is_entry(owner, node))):
+                    entries[target].append((owner, node.lineno))
     if not entries:
         return []
 
@@ -186,8 +204,9 @@ def discover_import_context(patch, repository, revision, dependencies, spec, *, 
             lines = text_for(target) if target is not None else None
             if lines is None:
                 continue
-            line = next((i for i, value in enumerate(lines, 1)
-                         if any(anchor in value for anchor in spec.anchors)), None)
+            line = (select_sink(target, lines) if select_sink is not None else next(
+                (i for i, value in enumerate(lines, 1) if any(anchor in value for anchor in spec.anchors)), None,
+            ))
             if line is None:
                 continue
             queue = deque([(target, [(target, line)])])
@@ -197,6 +216,8 @@ def discover_import_context(patch, repository, revision, dependencies, spec, *, 
                 for owner, start in entries.get(node, ()):
                     for member, location in [(owner, start), *chain]:
                         add(member, location, owner.path)
+                    if on_route is not None:
+                        on_route(owner, start, chain)
                     routes += 1
                     if routes >= spec.max_chains:
                         return list(output.values())
@@ -208,9 +229,9 @@ def discover_import_context(patch, repository, revision, dependencies, spec, *, 
                         if (caller is None or queued[caller] >= spec.max_chains
                                 or any(member == caller for member, _ in chain)):
                             continue
-                        for callee, start, _ in imports_from(caller):
+                        for callee, imported in imports_from(caller):
                             if callee == node:
-                                queue.append((caller, [(caller, start), *chain]))
+                                queue.append((caller, [(caller, imported.lineno), *chain]))
                                 queued[caller] += 1
                                 break
     return list(output.values())

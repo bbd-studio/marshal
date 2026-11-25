@@ -248,6 +248,28 @@ class LaunchCompatibilityCandidate(BaseModel):
         return data
 
 
+class NativeImportCandidate(BaseModel):
+    """A new import route reaches an operator absent from a pinned build registry."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    environment: str
+    anchor_path: str
+    line: int = Field(ge=1)
+    target_repository: str = Field(pattern=r"^\S+$")
+    target_revision: str = Field(pattern=r"^\S+$")
+    target_path: str
+    target_line: int = Field(ge=1)
+    missing_symbols: list[str] = Field(min_length=1)
+    registry_paths: list[str] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_locations(self):
+        _validate_paths([self.anchor_path, *self.registry_paths])
+        _validate_paths([self.target_path])
+        return self
+
+
 class ReviewEvidenceBundle(BaseModel):
     """Portable source and runtime evidence for a single patch."""
 
@@ -263,12 +285,13 @@ class ReviewEvidenceBundle(BaseModel):
     removed_imports: list[RemovedImportCandidate] | None = None
     call_candidates: list[CallCompatibilityCandidate] | None = None
     launch_candidates: list[LaunchCompatibilityCandidate] | None = None
+    native_imports: list[NativeImportCandidate] | None = None
 
     @model_validator(mode="after")
     def validate_provenance(self):
         if self.base_revision == self.head_revision:
             raise ValueError("evidence requires distinct base and head revisions")
-        scans = (self.removed_imports, self.call_candidates, self.launch_candidates)
+        scans = (self.removed_imports, self.call_candidates, self.launch_candidates, self.native_imports)
         if not (self.sources or self.observations) and all(scan is None for scan in scans):
             raise ValueError("evidence must contain source excerpts, observations or a compatibility scan")
         revisions = {"base": self.base_revision, "head": self.head_revision}
@@ -293,6 +316,8 @@ class ReviewEvidenceBundle(BaseModel):
             data.pop("call_candidates", None)
         if self.launch_candidates is None:
             data.pop("launch_candidates", None)
+        if self.native_imports is None:
+            data.pop("native_imports", None)
         return data
 
 
@@ -572,6 +597,7 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     removed_imports = (evidence.removed_imports or []) if evidence is not None else []
     call_candidates = (evidence.call_candidates or []) if evidence is not None else []
     launch_candidates = (evidence.launch_candidates or []) if evidence is not None else []
+    native_imports = (evidence.native_imports or []) if evidence is not None else []
     if evidence is not None:
         if evidence.patch_sha256 != patch_sha256:
             raise ValueError("the evidence bundle refers to a different patch")
@@ -650,12 +676,18 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     removed_tags = {item.anchor_path for item in removed_imports}
     call_tags = {item.anchor_path for item in call_candidates}
     launch_tags = {item.anchor_path for item in launch_candidates}
-    candidate_tags = removed_tags | call_tags | launch_tags
+    candidate_tags = removed_tags | call_tags | launch_tags | {item.anchor_path for item in native_imports}
     if unknown := candidate_tags - patch_file_paths(diff):
         raise ValueError(f"compatibility candidate anchors are absent from the patch: {', '.join(sorted(unknown))}")
 
-    def render_context(rows, excerpts, imports, calls, launches):
+    def render_context(rows, excerpts, imports, calls, launches, native):
         blocks = [context] if context else []
+        if native:
+            blocks.append(
+                "Pinned native import candidates. New eager imports reach operators absent from the "
+                "selected environment registry. Verify the import boundary and environment impact.\n"
+                + json.dumps([item.model_dump() for item in native]),
+            )
         if launches:
             blocks.append(
                 "Pinned launch candidates. A launcher passes a removed option or requires a value "
@@ -707,10 +739,11 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         imports = [item for item in removed_imports if item.anchor_path in paths]
         calls = [item for item in call_candidates if item.anchor_path in paths]
         launches = [item for item in launch_candidates if item.anchor_path in paths]
-        return render_context(rows_for_patch(patch), sources_for_patch(patch), imports, calls, launches)
+        native = [item for item in native_imports if item.anchor_path in paths]
+        return render_context(rows_for_patch(patch), sources_for_patch(patch), imports, calls, launches, native)
 
     full_context = render_context(
-        [row for _, row in observation_rows], sources, removed_imports, call_candidates, launch_candidates,
+        [row for _, row in observation_rows], sources, removed_imports, call_candidates, launch_candidates, native_imports,
     )
     if scope == "patch":
         patches = [diff]
@@ -766,6 +799,8 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
            if evidence is not None and evidence.call_candidates is not None else {}),
         **({"launch_compatibility_candidates": [item.model_dump() for item in launch_candidates]}
            if evidence is not None and evidence.launch_candidates is not None else {}),
+        **({"native_import_candidates": [item.model_dump() for item in native_imports]}
+           if evidence is not None and evidence.native_imports is not None else {}),
         "model": model.name, "prompt_version": PROMPT_VERSION,
         "patch_sha256": patch_sha256,
         "context_sha256": sha256(full_context.encode()).hexdigest(),

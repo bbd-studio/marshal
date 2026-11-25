@@ -177,6 +177,17 @@ imports and package initializers. Keep the selected commits' Python blobs
 available in the local checkouts. Use the paired runtime results to verify
 the failure under the intended conditions.
 
+Use `native_import_compatibility` to find new imports that reach eager
+native operator reads. Supply the Python `namespace` (for example
+`torch.ops._C`), an `environment` label, the selected build's
+`registry_paths`, and comparator `reference_paths` at the reviewed
+commit. Use `registry_namespace_aliases` for build macros that stand in for the
+namespace. The scan compares literal C++ registrations in that namespace and
+follows new Python imports to operators present in the comparator and
+absent from the selected registry. Supply known `conditions` for platform
+branches. Pair the results with runtime checks when the build's behavior
+needs verification.
+
 Set `"import_removals": {}` on a manifest to look for required Python imports
 of removed modules. This checks callers of files deleted by the patch and
 new imports of module paths present in earlier Git history. Use
