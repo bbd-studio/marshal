@@ -218,6 +218,13 @@ The comparison includes literal long options and Boolean optional aliases.
 Each candidate carries the old registration and the pinned launcher line.
 Paired parser checks can establish whether the change blocks startup.
 
+Use `helm_duration_compatibility` to compare a new Helm requirement
+with a pinned Go duration flag. Supply `template_path`, `consumer_repository`,
+`consumer_revision`, and `consumer_path` for the Go flag declaration.
+The scanner recognizes literal Helm value checks that call `fail` and can
+identify a required nonzero number missing a duration unit. The candidate
+includes the demanded value and the pinned consumer's flag declaration.
+
 ```bash
 python -m marshal_core.cli review-evidence change.diff manifest.json --value-fixtures fixtures.json > evidence.json
 python -m marshal_core.cli review-api change.diff --evidence-bundle evidence.json --prioritize-impact

@@ -15,6 +15,7 @@ from marshal_core.review_import_context import (
 )
 from marshal_core.review_import_exports import discover_removed_exports
 from marshal_core.review_launch_context import LaunchCompatibilitySpec, discover_removed_flags
+from marshal_core.review_launch_values import HelmDurationSpec, discover_helm_duration_conflicts
 from marshal_core.review_value_fixtures import ValueFixtureSet, build_value_fixture_evidence
 
 
@@ -52,6 +53,7 @@ class ReviewEvidenceManifest(BaseModel):
     import_removals: ImportRemovalSpec | None = None
     call_compatibility: CallCompatibilitySpec | None = None
     launch_compatibility: LaunchCompatibilitySpec | None = None
+    helm_duration_compatibility: HelmDurationSpec | None = None
 
 
 def _git(checkout: Path, *args: str, allow_no_match: bool = False) -> str:
@@ -174,6 +176,13 @@ def prepare_review_evidence(
         launch_candidates, excerpts = discover_removed_flags(
             patch, manifest.repository, pair["base"], pair["head"], launch, read=read, resolve=commit,
         )
+        sources.extend(excerpts)
+
+    if (duration := manifest.helm_duration_compatibility) is not None:
+        conflicts, excerpts = discover_helm_duration_conflicts(
+            patch, manifest.repository, pair["base"], pair["head"], duration, read=read, resolve=commit,
+        )
+        launch_candidates = [*(launch_candidates or ()), *conflicts]
         sources.extend(excerpts)
 
     checks, observations = [], []

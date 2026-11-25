@@ -203,6 +203,24 @@ class CallCompatibilityCandidate(BaseModel):
         return data
 
 
+class LaunchValueRequirement(BaseModel):
+    """A deployment-required literal rejected by a pinned parser."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    value: str
+    consumer_repository: str = Field(pattern=r"^\S+$")
+    consumer_revision: str = Field(pattern=r"^\S+$")
+    consumer_path: str
+    consumer_line: int = Field(ge=1)
+    reason: Literal["go_duration_requires_units"]
+
+    @field_validator("consumer_path")
+    @classmethod
+    def validate_consumer_path(cls, path):
+        return _validate_paths([path])[0]
+
+
 class LaunchCompatibilityCandidate(BaseModel):
     """A pinned launch path passes an option previously accepted by the CLI."""
 
@@ -214,12 +232,20 @@ class LaunchCompatibilityCandidate(BaseModel):
     caller_revision: str = Field(pattern=r"^\S+$")
     caller_path: str
     line: int = Field(ge=1)
+    value_requirement: LaunchValueRequirement | None = None
 
     @model_validator(mode="after")
     def validate_locations(self):
         _validate_paths([self.anchor_path])
         _validate_paths([self.caller_path])
         return self
+
+    @model_serializer(mode="wrap")
+    def omit_unused_value_requirement(self, handler):
+        data = handler(self)
+        if self.value_requirement is None:
+            data.pop("value_requirement", None)
+        return data
 
 
 class ReviewEvidenceBundle(BaseModel):
@@ -632,8 +658,8 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         blocks = [context] if context else []
         if launches:
             blocks.append(
-                "Pinned launch candidates. A shown launcher passes an option removed from the "
-                "selected argument registry. Verify runtime parsing and startup impact.\n"
+                "Pinned launch candidates. A launcher passes a removed option or requires a value "
+                "rejected by the pinned parser. Verify runtime parsing and startup impact.\n"
                 + json.dumps([item.model_dump() for item in launches]),
             )
         if calls:
