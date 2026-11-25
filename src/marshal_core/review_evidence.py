@@ -9,7 +9,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from marshal_core.review_api import ReviewEvidenceBundle, ReviewSourceExcerpt, _validate_paths
-from marshal_core.review_import_context import ImportTraceSpec, discover_import_context
+from marshal_core.review_import_context import (
+    ImportRemovalSpec, ImportTraceSpec, discover_import_context, discover_removed_imports,
+)
 from marshal_core.review_value_fixtures import ValueFixtureSet, build_value_fixture_evidence
 
 
@@ -44,6 +46,7 @@ class ReviewEvidenceManifest(BaseModel):
     checkouts: dict[str, str]
     sources: list[SourceSelection] = Field(default_factory=list)
     import_trace: ImportTraceSpec | None = None
+    import_removals: ImportRemovalSpec | None = None
 
 
 def _git(checkout: Path, *args: str, allow_no_match: bool = False) -> str:
@@ -98,27 +101,51 @@ def prepare_review_evidence(
             repository=request.repository, revision=revision, role=request.role, path=request.path,
             start_line=request.start_line, text=text, sha256=sha256(text.encode()).hexdigest(), paths=request.paths,
         ))
-    if manifest.import_trace is not None:
-        spec = manifest.import_trace
-        if manifest.repository in spec.dependency_revisions:
-            raise ValueError("the patch repository is already included in import tracing")
-        dependencies = {repo: commit(repo, ref) for repo, ref in spec.dependency_revisions.items()}
+    def dependencies(revisions):
+        if manifest.repository in revisions:
+            raise ValueError("the patch repository is already included in import analysis")
+        return {repo: commit(repo, ref) for repo, ref in revisions.items()}
 
-        def tracked(repo, revision):
-            return _git(checkout(repo), "ls-tree", "-r", "--name-only", "-z", revision).split("\0")
+    def tracked(repo, revision):
+        return _git(checkout(repo), "ls-tree", "-r", "--name-only", "-z", revision).split("\0")
 
-        def read(repo, revision, source_path):
-            return _git(checkout(repo), "show", f"{revision}:{source_path}")
+    def read(repo, revision, source_path):
+        return _git(checkout(repo), "show", f"{revision}:{source_path}")
 
-        def search(repo, revision, terms):
-            patterns = [arg for term in terms for arg in ("-e", term)]
-            matches = _git(checkout(repo), "grep", "-l", "-z", "-F", *patterns, revision, "--", "*.py",
-                           allow_no_match=True)
-            return [match.removeprefix(f"{revision}:") for match in matches.split("\0") if match]
+    def search(repo, revision, terms):
+        patterns = [arg for term in terms for arg in ("-e", term)]
+        matches = _git(checkout(repo), "grep", "-l", "-z", "-F", *patterns, revision, "--", "*.py",
+                       allow_no_match=True)
+        return [match.removeprefix(f"{revision}:") for match in matches.split("\0") if match]
 
+    if (spec := manifest.import_trace) is not None:
         sources.extend(discover_import_context(
-            patch, manifest.repository, pair["head"], dependencies, spec, tracked=tracked, read=read, search=search,
+            patch, manifest.repository, pair["head"], dependencies(spec.dependency_revisions), spec,
+            tracked=tracked, read=read, search=search,
         ))
+
+    removed_imports = None
+    if (removal := manifest.import_removals) is not None:
+        def history(module):
+            root = module.replace(".", "/")
+            paths = [
+                f"{prefix}{root}{suffix}"
+                for prefix in ("", "src/", "python/") for suffix in (".py", "/__init__.py")
+            ]
+            rows = _git(
+                checkout(manifest.repository), "log", "-1", "--first-parent", "--no-renames",
+                "--diff-filter=D", "--format=%H", "--name-only", pair["base"], "--", *paths,
+            ).split()
+            if len(rows) == 2:
+                deletion, source_path = rows
+                return commit(manifest.repository, f"{deletion}^"), source_path
+            return None
+
+        removed_imports, excerpts = discover_removed_imports(
+            patch, manifest.repository, pair["base"], pair["head"], dependencies(removal.dependency_revisions),
+            removal, tracked=tracked, read=read, search=search, history=history,
+        )
+        sources.extend(excerpts)
 
     checks, observations = [], []
     if fixtures is not None:
@@ -131,5 +158,5 @@ def prepare_review_evidence(
     return ReviewEvidenceBundle(
         repository=manifest.repository, patch_sha256=sha256(patch.encode()).hexdigest(),
         base_revision=pair["base"], head_revision=pair["head"], sources=sources,
-        observations=observations, checks=checks,
+        observations=observations, checks=checks, removed_imports=removed_imports,
     )

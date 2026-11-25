@@ -177,6 +177,19 @@ imports and package initializers. Keep the selected commits' Python blobs
 available in the local checkouts. Use the paired runtime results to verify
 the failure under the intended conditions.
 
+Set `"import_removals": {}` on a manifest to look for required Python imports
+of removed modules. This checks callers of files deleted by the patch and
+new imports of module paths present in earlier Git history. Use
+`import_removals.dependency_revisions` to include pinned repositories that
+consume the removed module. Optional `conditions` select known environment
+branches.
+
+The bundle and review result retain these source-backed candidates alongside
+the original import line and former module revision. A paired runtime check
+can confirm whether an import actually fails. The scan focuses on explicit
+module imports on known import-time paths, leaving conditional fallbacks and
+dynamically resolved imports for further review.
+
 ```bash
 python -m marshal_core.cli review-evidence change.diff manifest.json --value-fixtures fixtures.json > evidence.json
 python -m marshal_core.cli review-api change.diff --evidence-bundle evidence.json --prioritize-impact

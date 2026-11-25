@@ -1,4 +1,6 @@
-from marshal_core.review_import_context import ImportTraceSpec, discover_import_context
+from marshal_core.review_import_context import (
+    ImportRemovalSpec, ImportTraceSpec, discover_import_context, discover_removed_imports,
+)
 
 
 def test_trace_changed_import_through_package_initializer_and_local_dependency():
@@ -38,3 +40,61 @@ def test_trace_changed_import_through_package_initializer_and_local_dependency()
     ]
     assert all(item.paths == ["tests/check.py"] for item in excerpts)
     assert (excerpts[-1].role, excerpts[-1].repository, excerpts[-1].revision) == ("dependency", "org/dep", "pin")
+
+
+def test_removed_imports_find_an_unchanged_consumer_and_skip_supported_fallbacks():
+    patch = (
+        "diff --git a/python/app/old.py b/python/app/old.py\n"
+        "deleted file mode 100644\n--- a/python/app/old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x = 1\n"
+    )
+    trees = {
+        ("org/app", "base"): {"python/app/old.py": "x = 1\n"},
+        ("org/app", "head"): {
+            "python/app/new.py": "x = 1\n",
+            "python/app/optional.py": "try:\n    from .old import x\nexcept ImportError:\n    from .new import x\n",
+        },
+        ("org/consumer", "pin"): {
+            "src/consumer/main.py": "from app.old import x\n",
+            "src/consumer/conditional.py": "if platform.gpu:\n    from app.old import x\n",
+            "src/consumer/types.py": "if TYPE_CHECKING:\n    from app.old import x\n",
+        },
+    }
+
+    def detect():
+        return discover_removed_imports(
+            patch, "org/app", "base", "head", {"org/consumer": "pin"}, ImportRemovalSpec(),
+            tracked=lambda repo, rev: trees[repo, rev],
+            read=lambda repo, rev, path: trees[repo, rev][path],
+            search=lambda repo, rev, terms: [
+                path for path, source in trees[repo, rev].items() if any(term in source for term in terms)
+            ],
+        )
+
+    findings, sources = detect()
+    assert [(f.module, f.caller_repository, f.caller_path, f.line) for f in findings] == [
+        ("app.old", "org/consumer", "src/consumer/main.py", 1),
+    ]
+    assert [item.role for item in sources] == ["dependency", "base"]
+    assert all(item.paths == ["python/app/old.py"] for item in sources)
+    trees["org/app", "head"]["python/app/old/__init__.py"] = "from app.new import x\n"
+    assert detect() == ([], [])
+
+
+def test_added_import_can_use_history_to_confirm_a_previously_removed_module():
+    patch = ("diff --git a/app/run.py b/app/run.py\n--- a/app/run.py\n+++ b/app/run.py\n"
+             "@@ -1 +1,2 @@\n+from .old import start\n print('starting')\n")
+    trees = {
+        "base": {"app/run.py": "print('starting')\n"},
+        "head": {"app/run.py": "from .old import start\nprint('starting')\n"},
+        "former": {"app/old.py": "def start(): pass\n"},
+    }
+    candidates, excerpts = discover_removed_imports(
+        patch, "org/app", "base", "head", {}, ImportRemovalSpec(),
+        tracked=lambda _, rev: trees[rev], read=lambda _, rev, path: trees[rev][path],
+        search=lambda *_: [], history=lambda name: ("former", "app/old.py") if name == "app.old" else None,
+    )
+    candidate, = candidates
+    assert (candidate.anchor_path, candidate.removed_path, candidate.former_revision) == (
+        "app/run.py", "app/old.py", "former",
+    )
+    assert [item.role for item in excerpts] == ["head", "history"]

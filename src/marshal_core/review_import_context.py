@@ -8,8 +8,8 @@ from pathlib import PurePosixPath
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from marshal_core.review_api import ReviewSourceExcerpt
-from marshal_core.review_patch_locations import patch_locations
+from marshal_core.review_api import RemovedImportCandidate, ReviewSourceExcerpt
+from marshal_core.review_patch_locations import patch_file_paths, patch_locations
 
 
 class ImportTraceSpec(BaseModel):
@@ -23,6 +23,15 @@ class ImportTraceSpec(BaseModel):
     max_chains: int = Field(default=3, ge=1, le=12)
 
 
+class ImportRemovalSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    dependency_revisions: dict[str, str] = Field(default_factory=dict)
+    conditions: dict[str, bool] = Field(default_factory=dict)
+    max_files: int = Field(default=240, ge=1, le=1000)
+    max_candidates: int = Field(default=24, ge=1, le=100)
+
+
 @dataclass(frozen=True)
 class _Module:
     repository: str
@@ -34,7 +43,7 @@ class _Module:
 
 def _module(repository, revision, path):
     parts = list(PurePosixPath(path).with_suffix("").parts)
-    if parts[0] == "src" and len(parts) > 1:
+    if parts[0] in {"src", "python"} and len(parts) > 1:
         parts = parts[1:]
     package = parts[-1] == "__init__"
     if package:
@@ -79,7 +88,7 @@ def _eager_imports(node, conditions):
         yield from _eager_imports(child, conditions)
 
 
-def _imports(node, owner):
+def _imports(node, owner, *, include_members=True):
     if isinstance(node, ast.Import):
         return [item.name for item in node.names]
     module = node.module or ""
@@ -89,7 +98,8 @@ def _imports(node, owner):
             return []
         prefix = package[:len(package) - node.level + 1]
         module = ".".join([*prefix, *([module] if module else [])])
-    return [module, *(f"{module}.{item.name}" for item in node.names if item.name != "*")]
+    members = [f"{module}.{item.name}" for item in node.names if item.name != "*"] if include_members else []
+    return [module, *members]
 
 
 def _targets(node, owner, modules):
@@ -203,3 +213,116 @@ def discover_import_context(patch, repository, revision, dependencies, spec, *, 
                                 queued[caller] += 1
                                 break
     return list(output.values())
+
+
+def _required_imports(body, conditions):
+    for statement in body:
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            yield statement
+        elif isinstance(statement, ast.ClassDef):
+            yield from _required_imports(statement.body, conditions)
+        elif isinstance(statement, ast.If):
+            outcome = _condition(statement.test, conditions)
+            if outcome is not None:
+                yield from _required_imports(statement.body if outcome else statement.orelse, conditions)
+
+
+def discover_removed_imports(
+    patch, repository, base, head, dependencies, spec, *, tracked, read, search, history=None,
+):
+    """Find required imports broken by a deletion or reintroduced after a prior removal."""
+    snapshots = [(repository, head), *dependencies.items()]
+    available = set()
+    callers = {}
+    for repo, revision in snapshots:
+        for path in tracked(repo, revision):
+            if path.endswith(".py") and (module := _module(repo, revision, path)) is not None:
+                parts = module.name.split(".")
+                available.update(".".join(parts[:end]) for end in range(1, len(parts) + 1))
+                callers[repo, revision, path] = module
+
+    changed = patch_file_paths(patch)
+    previous = defaultdict(list)
+    for path in tracked(repository, base):
+        if path.endswith(".py") and (module := _module(repository, base, path)) is not None:
+            previous[module.name].append(module)
+    removed = [
+        modules[0] for name, modules in previous.items()
+        if len(modules) == 1 and name not in available and modules[0].path in changed
+    ]
+    candidates, excerpts = [], {}
+    cache = {}
+
+    def imports_of(caller):
+        if caller not in cache:
+            if len(cache) >= spec.max_files:
+                return [], []
+            text = read(caller.repository, caller.revision, caller.path)
+            try:
+                body = ast.parse(text).body
+            except SyntaxError:
+                body = []
+            cache[caller] = (text.splitlines(keepends=True), [
+                (name, node.lineno, node.end_lineno) for node in _required_imports(body, spec.conditions)
+                for name in _imports(node, caller, include_members=False)
+            ])
+        return cache[caller]
+
+    def add_source(item, lines, line, anchor, role):
+        start = max(0, line - 4)
+        text = "".join(lines[start:line + 8])
+        if text:
+            excerpts[item, start, anchor] = ReviewSourceExcerpt(
+                repository=item.repository, revision=item.revision, role=role,
+                path=item.path, start_line=start + 1, text=text,
+                sha256=sha256(text.encode()).hexdigest(), paths=[anchor],
+            )
+
+    def record(caller, lines, line, absent, anchor, role):
+        candidates.append(RemovedImportCandidate(
+            module=absent.name, removed_path=absent.path, former_revision=absent.revision, anchor_path=anchor,
+            caller_repository=caller.repository, caller_revision=caller.revision, caller_path=caller.path, line=line,
+        ))
+        add_source(caller, lines, line, anchor, role)
+        if (absent, 0, anchor) not in excerpts:
+            old_lines = read(repository, absent.revision, absent.path).splitlines(keepends=True)
+            add_source(absent, old_lines, 1, anchor, "base" if absent.revision == base else "history")
+
+    for absent in removed:
+        for repo, revision in snapshots:
+            for path in search(repo, revision, _terms(absent)):
+                caller = callers.get((repo, revision, path))
+                if caller is None:
+                    continue
+                lines, imports = imports_of(caller)
+                for name, line, _ in dict.fromkeys(imports):
+                    if name != absent.name:
+                        continue
+                    record(caller, lines, line, absent, absent.path, "head" if repo == repository else "dependency")
+                    if len(candidates) >= spec.max_candidates:
+                        return candidates, list(excerpts.values())
+    if history is None:
+        return candidates, list(excerpts.values())
+
+    roots = {module.name.split(".")[0] for module in callers.values() if module.repository == repository}
+    history_cache = {}
+    for path, changed_lines in patch_locations(patch).items():
+        if (caller := callers.get((repository, head, path))) is None:
+            continue
+        lines, imports = imports_of(caller)
+        for name, first, last in dict.fromkeys(imports):
+            if (not name or name in available or name in previous or name.split(".")[0] not in roots
+                    or not any(changed_lines.get(i) == "changed_line" for i in range(first, last + 1))):
+                continue
+            if name not in history_cache:
+                if len(history_cache) >= spec.max_files:
+                    continue
+                history_cache[name] = history(name)
+            if (former := history_cache[name]) is not None:
+                old_revision, old_path = former
+                absent = _module(repository, old_revision, old_path)
+                if absent is not None and absent.name == name:
+                    record(caller, lines, first, absent, path, "head")
+                    if len(candidates) >= spec.max_candidates:
+                        return candidates, list(excerpts.values())
+    return candidates, list(excerpts.values())

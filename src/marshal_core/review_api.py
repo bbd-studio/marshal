@@ -129,7 +129,7 @@ class ReviewSourceExcerpt(BaseModel):
 
     repository: str = Field(pattern=r"^\S+$")
     revision: str = Field(pattern=r"^\S+$")
-    role: Literal["base", "head", "dependency"]
+    role: Literal["base", "head", "dependency", "history"]
     path: str
     start_line: int = Field(ge=1)
     text: str = Field(min_length=1)
@@ -145,6 +145,28 @@ class ReviewSourceExcerpt(BaseModel):
         return self
 
 
+class RemovedImportCandidate(BaseModel):
+    """An eager import of a module removed from the pinned source tree."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    module: str = Field(min_length=1)
+    removed_path: str
+    former_revision: str = Field(pattern=r"^\S+$")
+    anchor_path: str
+    caller_repository: str = Field(pattern=r"^\S+$")
+    caller_revision: str = Field(pattern=r"^\S+$")
+    caller_path: str
+    line: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def validate_locations(self):
+        _validate_paths([self.removed_path])
+        _validate_paths([self.anchor_path])
+        _validate_paths([self.caller_path])
+        return self
+
+
 class ReviewEvidenceBundle(BaseModel):
     """Portable source and runtime evidence for a single patch."""
 
@@ -157,20 +179,33 @@ class ReviewEvidenceBundle(BaseModel):
     sources: list[ReviewSourceExcerpt] = Field(default_factory=list)
     observations: list[ReviewObservation] = Field(default_factory=list)
     checks: list[CheckComparison] = Field(default_factory=list)
+    removed_imports: list[RemovedImportCandidate] | None = None
 
     @model_validator(mode="after")
     def validate_provenance(self):
         if self.base_revision == self.head_revision:
             raise ValueError("evidence requires distinct base and head revisions")
-        if not (self.sources or self.observations):
-            raise ValueError("evidence must contain source excerpts or observations")
+        if not (self.sources or self.observations) and self.removed_imports is None:
+            raise ValueError("evidence must contain source excerpts, observations or an import scan")
         revisions = {"base": self.base_revision, "head": self.head_revision}
         for source in self.sources:
             if source.role in revisions and (
                 source.repository != self.repository or source.revision != revisions[source.role]
             ):
                 raise ValueError("source excerpt does not match the indicated patch revision")
+            if source.role == "history" and source.repository != self.repository:
+                raise ValueError("historical excerpts must belong to the patch repository")
+        if any(candidate.caller_repository == self.repository and candidate.caller_revision != self.head_revision
+               for candidate in self.removed_imports or ()):
+            raise ValueError("a caller in the patch repository must use the head revision")
         return self
+
+    @model_serializer(mode="wrap")
+    def omit_unrequested_import_scan(self, handler):
+        data = handler(self)
+        if self.removed_imports is None:
+            data.pop("removed_imports", None)
+        return data
 
 
 class ReviewError(Exception):
@@ -446,6 +481,7 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         raise ValueError("the patch is empty")
     patch_sha256 = sha256(diff.encode()).hexdigest()
     sources = evidence.sources if evidence is not None else []
+    removed_imports = (evidence.removed_imports or []) if evidence is not None else []
     if evidence is not None:
         if evidence.patch_sha256 != patch_sha256:
             raise ValueError("the evidence bundle refers to a different patch")
@@ -521,9 +557,19 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     source_tags = {path for source in sources for path in source.paths}
     if source_tags and (unknown := source_tags - patch_file_paths(diff)):
         raise ValueError(f"source excerpt paths are absent from the patch: {', '.join(sorted(unknown))}")
+    removed_tags = {item.anchor_path for item in removed_imports}
+    if removed_tags and (unknown := removed_tags - patch_file_paths(diff)):
+        raise ValueError(f"import candidate anchors are absent from the patch: {', '.join(sorted(unknown))}")
 
-    def render_context(rows, excerpts):
+    def render_context(rows, excerpts, imports):
         blocks = [context] if context else []
+        if imports:
+            data = [item.model_dump() for item in imports]
+            blocks.append(
+                "Pinned source import candidates. A head caller references a previously tracked Python module "
+                "whose file is absent from head. Check runtime reachability and compatibility before "
+                "reporting an import failure.\n" + json.dumps(data),
+            )
         for source in excerpts:
             location = f"{source.repository}@{source.revision}/{source.path}:{source.start_line}"
             blocks.append(f"Pinned {source.role} source {location}\n{source.text}")
@@ -552,21 +598,23 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         return [source for source in sources if not source.paths or paths.intersection(source.paths)]
 
     def context_for_patch(patch):
-        return render_context(rows_for_patch(patch), sources_for_patch(patch))
+        paths = patch_file_paths(patch)
+        imports = [item for item in removed_imports if item.anchor_path in paths]
+        return render_context(rows_for_patch(patch), sources_for_patch(patch), imports)
 
-    full_context = render_context([row for _, row in observation_rows], sources)
+    full_context = render_context([row for _, row in observation_rows], sources, removed_imports)
     if scope == "patch":
         patches = [diff]
     elif scope == "file":
         patches = file_sections(diff)
     elif scope == "hunk":
-        render_unit = context_for_patch if tagged or source_tags else None
+        render_unit = context_for_patch if tagged or source_tags or removed_tags else None
         patches = hunk_units(diff, full_context, max_input_chars, context_for_patch=render_unit)
     else:
         raise ValueError("unknown patch review scope")
     if len(lenses) * len(patches) > max_calls:
         raise ValueError("the planned review exceeds the configured call limit")
-    if tagged or source_tags:
+    if tagged or source_tags or removed_tags:
         unit_rows = [rows_for_patch(patch) for patch in patches]
         contexts = [context_for_patch(patch) for patch in patches]
         if observation_metadata is not None:
@@ -603,6 +651,8 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     return {
         "status": "complete" if all(call["status"] == "complete" for call in calls) else "degraded",
         **({"verified_regressions": verified_regressions} if evidence is not None else {}),
+        **({"removed_import_candidates": [item.model_dump() for item in removed_imports]}
+           if evidence is not None and evidence.removed_imports is not None else {}),
         "model": model.name, "prompt_version": PROMPT_VERSION,
         "patch_sha256": patch_sha256,
         "context_sha256": sha256(full_context.encode()).hexdigest(),
