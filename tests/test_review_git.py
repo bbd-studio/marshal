@@ -13,7 +13,7 @@ def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path,
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.test")
     caller = tmp_path / "caller.py"
-    caller.write_text("from api import compute\nprint(compute(3))\n")
+    caller.write_text("from api import compute\nprint(compute(3))\nprint('unchanged result path')\n")
     provider = tmp_path / "api.py"
     provider.write_text("def compute(value):\n    return value\n")
     git("add", ".")
@@ -47,6 +47,7 @@ def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path,
                 assert "caller.py:2:print(compute(3))" in user
                 return '{"requests":[{"kind":"read","path":"caller.py","line":2}]}', {}
             assert "print(compute(3))" in user
+            assert "unchanged result path" in user
             assert "uncommitted replacement" not in user
             assert "source unavailable" in user
             return json.dumps({"findings": []}), {}
@@ -54,7 +55,7 @@ def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path,
     model = Model()
     result = review_git(tmp_path, base, "HEAD", model, max_calls=3)
     assert result["status"] == "complete" and model.calls == 3
-    assert result["investigation"]["source_count"] == 1
+    assert result["investigation"]["source_count"] == 2
     assert result["investigation"]["base_revision"] == base
     assert result["investigation"]["calls"][0]["rejected"] == 1
     assert len(result["investigation"]["unavailable"]) == 1

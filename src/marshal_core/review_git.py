@@ -5,6 +5,7 @@ from hashlib import sha256
 from itertools import islice
 import json
 from pathlib import Path
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -28,8 +29,9 @@ _INVESTIGATE = (
     "definitions, configurations and dependencies. Return a JSON object with a requests array. "
     'Each request is either {"kind":"search","term":"literal identifier or fragment","side":"head"} '
     'or {"kind":"read","path":"tracked/file","line":42,"side":"head"}. '
-    "The side may be base or head. Search returns matching locations. Include an optional path "
-    "on search to find multiple occurrences within one tracked file. Read returns a bounded excerpt. "
+    "The side may be base or head. Search returns matching locations and can include an excerpt. "
+    "Include a path on search to find multiple occurrences within one tracked file. "
+    "Read returns a bounded excerpt. "
     "Request no more than eight lookups and avoid repeating previous requests. "
     "Use an empty requests array when you have enough evidence."
 )
@@ -124,6 +126,27 @@ def review_git(
     unavailable = []
     source_chars = 0
     catalog = {}
+
+    def attach_excerpt(side, path, line, *, limit):
+        nonlocal source_chars
+        snapshot = lines(side, path)
+        if not 1 <= line <= len(snapshot):
+            return None
+        start = max(1, line - 8)
+        text = "".join(snapshot[start - 1:line + 15])[:3000]
+        cost = len(text) + len(path) + 100
+        if text and source_chars + cost <= limit and not any(
+            item.role == side and item.path == path
+            and item.start_line <= line < item.start_line + len(item.text.splitlines())
+            for item in sources
+        ):
+            sources.append(ReviewSourceExcerpt(
+                repository=repository, revision=revisions[side], role=side,
+                path=path, start_line=start, text=text, sha256=sha256(text.encode()).hexdigest(),
+            ))
+            source_chars += cost
+        return {"start_line": start, "text": text}
+
     if dependencies and source_limit >= 500:
         for name, source in sorted(dependencies.items()):
             try:
@@ -224,30 +247,23 @@ def review_git(
                 continue
             seen.add(identity)
             answer = {"request": request.model_dump(exclude_none=True)}
+            matches = []
             try:
                 if isinstance(request, _Search) and request.path is not None:
-                    matches = (
-                        f"{request.path}:{number}:{line.rstrip()}"[:300]
+                    matches = list(islice((
+                        (request.path, number, line)
                         for number, line in enumerate(lines(request.side, request.path), start=1)
                         if request.term in line
-                    )
-                    answer["matches"] = list(islice(matches, 12))
+                    ), 12))
                 elif isinstance(request, _Search):
-                    hits = _git(checkout, "-c", "grep.threads=1", "grep", "-n", "-I", "-F", "-m", "1",
+                    hits = _git(checkout, "-c", "grep.threads=1", "grep", "-n", "-z", "-I", "-F", "-m", "1",
                                 "-e", request.term, revisions[request.side], "--", allow_no_match=True)
-                    prefix = revisions[request.side] + ":"
-                    answer["matches"] = [line.removeprefix(prefix)[:300] for line in hits.splitlines()[:12]]
+                    prefix = re.escape(revisions[request.side] + ":")
+                    records = re.finditer(rf"(?m)^{prefix}([^\0]+)\0([0-9]+)\0([^\n]*)", hits)
+                    matches = [(record[1], int(record[2]), record[3]) for record in islice(records, 12)]
                 elif isinstance(request, _Read):
-                    snapshot = lines(request.side, request.path)
-                    start = max(1, request.line - 8)
-                    text = "".join(snapshot[start - 1:request.line + 15])[:3000] if request.line <= len(snapshot) else ""
-                    if text and source_chars + len(text) + len(request.path) + 100 <= source_limit:
-                        source_chars += len(text) + len(request.path) + 100
-                        sources.append(ReviewSourceExcerpt(
-                            repository=repository, revision=revisions[request.side], role=request.side,
-                            path=request.path, start_line=start, text=text, sha256=sha256(text.encode()).hexdigest(),
-                        ))
-                    answer.update(start_line=start, text=text)
+                    answer.update(attach_excerpt(request.side, request.path, request.line, limit=source_limit)
+                                  or {"status": "source unavailable"})
                 elif request.package in catalog and (commit := dependency_commit(
                     dependencies[request.package], request.ref,
                 )):
@@ -263,6 +279,10 @@ def review_git(
                         answer["dependency_sources"].append({"path": path, "commit": commit, "start_line": start, "text": text})
                 else:
                     answer["status"] = "dependency release unavailable"
+                if isinstance(request, _Search):
+                    answer["matches"] = [f"{path}:{number}:{line.rstrip()}"[:300] for path, number, line in matches]
+                    for path, number, _ in matches[:2]:
+                        attach_excerpt(request.side, path, number, limit=source_limit // 2)
             except ValueError as error:
                 unavailable.append({"request": answer["request"], "error": str(error)})
                 answer["status"] = "source unavailable"
