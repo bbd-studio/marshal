@@ -270,6 +270,30 @@ class NativeImportCandidate(BaseModel):
         return self
 
 
+class VersionedImportCandidate(BaseModel):
+    """A new required import unavailable in a declared dependency profile."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    profile: str
+    dependency_repository: str = Field(pattern=r"^\S+$")
+    dependency_revision: str = Field(pattern=r"^\S+$")
+    version: str
+    compatible_version: str
+    module: str
+    member: str | None = None
+    config_path: str
+    config_line: int = Field(ge=1)
+    anchor_path: str
+    line: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def validate_locations(self):
+        _validate_paths([self.config_path])
+        _validate_paths([self.anchor_path])
+        return self
+
+
 class ReviewEvidenceBundle(BaseModel):
     """Portable source and runtime evidence for a single patch."""
 
@@ -286,12 +310,14 @@ class ReviewEvidenceBundle(BaseModel):
     call_candidates: list[CallCompatibilityCandidate] | None = None
     launch_candidates: list[LaunchCompatibilityCandidate] | None = None
     native_imports: list[NativeImportCandidate] | None = None
+    versioned_imports: list[VersionedImportCandidate] | None = None
 
     @model_validator(mode="after")
     def validate_provenance(self):
         if self.base_revision == self.head_revision:
             raise ValueError("evidence requires distinct base and head revisions")
-        scans = (self.removed_imports, self.call_candidates, self.launch_candidates, self.native_imports)
+        scans = (self.removed_imports, self.call_candidates, self.launch_candidates,
+                 self.native_imports, self.versioned_imports)
         if not (self.sources or self.observations) and all(scan is None for scan in scans):
             raise ValueError("evidence must contain source excerpts, observations or a compatibility scan")
         revisions = {"base": self.base_revision, "head": self.head_revision}
@@ -318,6 +344,8 @@ class ReviewEvidenceBundle(BaseModel):
             data.pop("launch_candidates", None)
         if self.native_imports is None:
             data.pop("native_imports", None)
+        if self.versioned_imports is None:
+            data.pop("versioned_imports", None)
         return data
 
 
@@ -598,6 +626,7 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     call_candidates = (evidence.call_candidates or []) if evidence is not None else []
     launch_candidates = (evidence.launch_candidates or []) if evidence is not None else []
     native_imports = (evidence.native_imports or []) if evidence is not None else []
+    versioned_imports = (evidence.versioned_imports or []) if evidence is not None else []
     if evidence is not None:
         if evidence.patch_sha256 != patch_sha256:
             raise ValueError("the evidence bundle refers to a different patch")
@@ -676,12 +705,20 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     removed_tags = {item.anchor_path for item in removed_imports}
     call_tags = {item.anchor_path for item in call_candidates}
     launch_tags = {item.anchor_path for item in launch_candidates}
-    candidate_tags = removed_tags | call_tags | launch_tags | {item.anchor_path for item in native_imports}
+    candidate_tags = (removed_tags | call_tags | launch_tags | {item.anchor_path for item in native_imports}
+                      | {item.anchor_path for item in versioned_imports})
     if unknown := candidate_tags - patch_file_paths(diff):
         raise ValueError(f"compatibility candidate anchors are absent from the patch: {', '.join(sorted(unknown))}")
 
-    def render_context(rows, excerpts, imports, calls, launches, native):
+    def render_context(rows, excerpts, imports, calls, launches, native, versioned):
         blocks = [context] if context else []
+        if versioned:
+            blocks.append(
+                "Pinned dependency profile candidates. A required import is available in one pinned "
+                "dependency version and unavailable in the version configured for the named profile. "
+                "Confirm the import boundary and its operational impact.\n"
+                + json.dumps([item.model_dump() for item in versioned]),
+            )
         if native:
             blocks.append(
                 "Pinned native import candidates. New eager imports reach operators absent from the "
@@ -740,10 +777,12 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         calls = [item for item in call_candidates if item.anchor_path in paths]
         launches = [item for item in launch_candidates if item.anchor_path in paths]
         native = [item for item in native_imports if item.anchor_path in paths]
-        return render_context(rows_for_patch(patch), sources_for_patch(patch), imports, calls, launches, native)
+        versioned = [item for item in versioned_imports if item.anchor_path in paths]
+        return render_context(rows_for_patch(patch), sources_for_patch(patch), imports, calls, launches, native, versioned)
 
     full_context = render_context(
-        [row for _, row in observation_rows], sources, removed_imports, call_candidates, launch_candidates, native_imports,
+        [row for _, row in observation_rows], sources, removed_imports, call_candidates, launch_candidates,
+        native_imports, versioned_imports,
     )
     if scope == "patch":
         patches = [diff]
@@ -801,6 +840,8 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
            if evidence is not None and evidence.launch_candidates is not None else {}),
         **({"native_import_candidates": [item.model_dump() for item in native_imports]}
            if evidence is not None and evidence.native_imports is not None else {}),
+        **({"versioned_import_candidates": [item.model_dump() for item in versioned_imports]}
+           if evidence is not None and evidence.versioned_imports is not None else {}),
         "model": model.name, "prompt_version": PROMPT_VERSION,
         "patch_sha256": patch_sha256,
         "context_sha256": sha256(full_context.encode()).hexdigest(),

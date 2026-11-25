@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from marshal_core.review_api import ReviewEvidenceBundle, ReviewSourceExcerpt, _validate_paths
 from marshal_core.review_call_context import CallCompatibilitySpec, discover_call_compatibility
+from marshal_core.review_dependency_profiles import DependencyImportSpec, discover_dependency_imports
 from marshal_core.review_import_context import (
     ImportRemovalSpec, ImportTraceSpec, discover_import_context, discover_removed_imports,
 )
@@ -56,6 +57,7 @@ class ReviewEvidenceManifest(BaseModel):
     launch_compatibility: LaunchCompatibilitySpec | None = None
     helm_duration_compatibility: HelmDurationSpec | None = None
     native_import_compatibility: NativeImportSpec | None = None
+    dependency_import_compatibility: DependencyImportSpec | None = None
 
 
 def _git(checkout: Path, *args: str, allow_no_match: bool = False) -> str:
@@ -195,6 +197,14 @@ def prepare_review_evidence(
         )
         sources.extend(excerpts)
 
+    versioned_imports = None
+    if (profiles := manifest.dependency_import_compatibility) is not None:
+        versioned_imports, excerpts = discover_dependency_imports(
+            patch, manifest.repository, pair["base"], pair["head"], profiles,
+            tracked=tracked, read=read, resolve=commit,
+        )
+        sources.extend(excerpts)
+
     checks, observations = [], []
     if fixtures is not None:
         if (fixtures.base_revision, fixtures.head_revision) != (pair["base"], pair["head"]):
@@ -207,5 +217,5 @@ def prepare_review_evidence(
         repository=manifest.repository, patch_sha256=sha256(patch.encode()).hexdigest(),
         base_revision=pair["base"], head_revision=pair["head"], sources=sources,
         observations=observations, checks=checks, removed_imports=removed_imports, call_candidates=call_candidates,
-        launch_candidates=launch_candidates, native_imports=native_imports,
+        launch_candidates=launch_candidates, native_imports=native_imports, versioned_imports=versioned_imports,
     )

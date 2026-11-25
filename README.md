@@ -188,6 +188,19 @@ absent from the selected registry. Supply known `conditions` for platform
 branches. Pair the results with runtime checks when the build's behavior
 needs verification.
 
+Use `dependency_import_compatibility` to compare newly required Python
+imports across build profiles with different dependency pins. Supply the
+build YAML file as `config_path`, the local `dependency_repository`
+identifier, its Python `package` prefix, and a `versions` map from YAML
+pin strings to Git revisions. Each entry in `profiles` supplies a
+`version_path` of exact YAML keys and optional Boolean `conditions`.
+For example, `{"xpu":{"version_path":["vllm","xpu","vllm_ref"]}}` selects
+the pin for one profile. Include at least two profiles for comparison.
+The bundle reports `versioned_imports` when a newly required named import
+is absent from one pinned version's source and explicitly bound in another.
+The scan covers changed import lines and attaches the configuration and
+dependency source to each candidate.
+
 Set `"import_removals": {}` on a manifest to look for required Python imports
 of removed modules. This checks callers of files deleted by the patch and
 new imports of module paths present in earlier Git history. Use
