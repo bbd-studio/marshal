@@ -196,6 +196,14 @@ can confirm whether an import actually fails. The scan focuses on explicit
 module imports on known import-time paths, leaving conditional fallbacks and
 dynamically resolved imports for further review.
 
+Set `"call_compatibility": {}` to compare explicit keyword calls with changed
+Python signatures. Add pinned callers through
+`call_compatibility.dependency_revisions`. The scan follows explicit imports,
+proven public re-exports and simple single-base constructor calls. A finding
+requires the complete call shape to bind on base and reject a named keyword
+on head. The bundle reports these under `call_candidates`. Use paired
+runtime checks to establish the effect on the caller.
+
 ```bash
 python -m marshal_core.cli review-evidence change.diff manifest.json --value-fixtures fixtures.json > evidence.json
 python -m marshal_core.cli review-api change.diff --evidence-bundle evidence.json --prioritize-impact

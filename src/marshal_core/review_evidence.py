@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from marshal_core.review_api import ReviewEvidenceBundle, ReviewSourceExcerpt, _validate_paths
+from marshal_core.review_call_context import CallCompatibilitySpec, discover_call_compatibility
 from marshal_core.review_import_context import (
     ImportRemovalSpec, ImportTraceSpec, discover_import_context, discover_removed_imports,
 )
@@ -48,6 +49,7 @@ class ReviewEvidenceManifest(BaseModel):
     sources: list[SourceSelection] = Field(default_factory=list)
     import_trace: ImportTraceSpec | None = None
     import_removals: ImportRemovalSpec | None = None
+    call_compatibility: CallCompatibilitySpec | None = None
 
 
 def _git(checkout: Path, *args: str, allow_no_match: bool = False) -> str:
@@ -157,6 +159,14 @@ def prepare_review_evidence(
             removed_imports.extend(members)
             sources.extend(excerpts)
 
+    call_candidates = None
+    if (calls := manifest.call_compatibility) is not None:
+        call_candidates, excerpts = discover_call_compatibility(
+            patch, manifest.repository, pair["base"], pair["head"], dependencies(calls.dependency_revisions),
+            calls, tracked=tracked, read=read, search=search,
+        )
+        sources.extend(excerpts)
+
     checks, observations = [], []
     if fixtures is not None:
         if (fixtures.base_revision, fixtures.head_revision) != (pair["base"], pair["head"]):
@@ -168,5 +178,5 @@ def prepare_review_evidence(
     return ReviewEvidenceBundle(
         repository=manifest.repository, patch_sha256=sha256(patch.encode()).hexdigest(),
         base_revision=pair["base"], head_revision=pair["head"], sources=sources,
-        observations=observations, checks=checks, removed_imports=removed_imports,
+        observations=observations, checks=checks, removed_imports=removed_imports, call_candidates=call_candidates,
     )
