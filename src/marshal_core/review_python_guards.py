@@ -772,6 +772,67 @@ def python_assignment_inputs(
     )
 
 
+def _mapping_access_sites(source, function):
+    sites = defaultdict(list)
+    for node in _nodes(_find_function(_parse(source), function).body):
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+            owner, key, operation, required = node.value, node.slice, "read", True
+        elif (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"get", "pop"} and len(node.args) in (1, 2)
+            and not node.keywords and not any(isinstance(arg, ast.Starred) for arg in node.args)
+        ):
+            owner, key = node.func.value, node.args[0]
+            operation = "pop" if node.func.attr == "pop" else "read"
+            required = operation == "pop" and len(node.args) == 1
+        else:
+            continue
+        sites[(ast.unparse(owner), ast.unparse(key), operation)].append((key, required))
+    return sites
+
+
+def python_mapping_access_inputs(
+    base_source: str,
+    head_source: str,
+    function: str,
+    fields: dict[str, str],
+    domain: dict[str, list[object]],
+    *,
+    max_combinations: int = 4096,
+) -> list[dict[str, object]]:
+    """Choose missing-key inputs where a matched dict access changes its requirement."""
+    values, expressions = _planning_domain(fields, domain, max_combinations, allow_calls=False)
+    base = _mapping_access_sites(base_source, function)
+    head = _mapping_access_sites(head_source, function)
+    witnesses = {}
+    for identity, after in head.items():
+        before = base.get(identity, ())
+        if len(before) != 1 or len(after) != 1 or before[0][1] == after[0][1]:
+            continue
+        owner_fields = expressions.get(identity[0], ())
+        key = _operand(after[0][0], expressions)
+        if len(owner_fields) != 1 or key is None:
+            continue
+        owner, = owner_fields
+        related = {owner} | key[0]
+        selected = [field for field in values if field in related]
+        closest_distance = len(selected) + 1
+        witness = None
+        for distance, row in _candidate_rows(values, selected):
+            if distance >= closest_distance or type(row[owner]) is not dict:
+                continue
+            try:
+                item = key[1](row)
+            except (TypeError, ValueError, AttributeError, ArithmeticError):
+                continue
+            if isinstance(item, str) and item not in row[owner]:
+                witness = row
+                closest_distance = distance
+        if witness is not None:
+            witnesses.setdefault(_value_key(witness), witness)
+    return list(witnesses.values())
+
+
 def python_call_argument_inputs(
     base_source: str,
     head_source: str,

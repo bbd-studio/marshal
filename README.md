@@ -742,6 +742,15 @@ arguments are skipped. Execute the real call site to check the callee's
 behavior and the surrounding control flow. Python callers can use
 `python_call_argument_inputs`.
 
+Use `--mapping-access-inputs base.py` when a dictionary key changes between
+required and optional. Bind the whole dictionary at the access site to a
+field in the input domain. Include dictionaries with and without the key.
+For a variable key, bind the key expression to a second field. The planner
+matches indexing against `get`, and matches `pop` with and without a default.
+An explicit null counts as present. Run the selected inputs on both revisions
+to check the result or exception under the actual control flow. Python callers
+can use `python_mapping_access_inputs`.
+
 Use `plan-test-pairs` when two inputs should differ only in one field. The variants file is a JSON
 object such as `{"field":"encoding","reference":"plain","candidate":"alias"}`. Both values must
 be in the field's domain. Each pair uses the same values for every other field, and the planner

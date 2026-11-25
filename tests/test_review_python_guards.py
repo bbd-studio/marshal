@@ -348,6 +348,36 @@ def run(active, size):
     ) == []
 
 
+def test_mapping_access_inputs_match_dynamic_keys_and_distinguish_null_from_absence():
+    from marshal_core.review_python_guards import python_mapping_access_inputs
+
+    before = "def read(data, key):\n    return data[key]\n"
+    after = before.replace("data[key]", "data.get(key)")
+    fields = {"entry": "data", "name": "key"}
+    domain = {"entry": [{"present": None}, {"other": True}], "name": ["present", "other"]}
+    expected = [{"entry": {"present": None}, "name": "other"}]
+    assert python_mapping_access_inputs(before, after, "read", fields, domain) == expected
+    assert python_mapping_access_inputs(after, before, "read", fields, domain) == expected
+    assert python_mapping_access_inputs(before, after, "read", fields, {
+        "entry": [{"present": None}, [1]], "name": ["present"],
+    }) == []
+    ambiguous = before.replace("    return", "    data[key]\n    return")
+    assert python_mapping_access_inputs(ambiguous, after, "read", fields, domain) == []
+
+
+def test_mapping_access_inputs_match_pop_with_default_and_ignore_stores(tmp_path, capsys):
+    before, after, fields, values = [tmp_path / name for name in (
+        "base.py", "head.py", "fields.json", "domain.json",
+    )]
+    before.write_text("def clean(config, save=False):\n    if save:\n        config['text'] = 'x'\n    return config.pop('text')\n")
+    after.write_text(before.read_text().replace("pop('text')", "pop('text', None)"))
+    fields.write_text(json.dumps({"payload": "config"}))
+    values.write_text(json.dumps({"payload": [{"text": None}, {"other": True}]}))
+    assert main(["python-boundaries", str(after), "clean", str(fields),
+                 "--mapping-access-inputs", str(before), "--input-domain", str(values)]) == 0
+    assert json.loads(capsys.readouterr().out) == [{"payload": {"other": True}}]
+
+
 def test_guard_inputs_cover_both_directions_and_guard_against_ambiguous_bodies():
     base = 'def choose(mode, tag):\n    if tag is not None and mode == "legacy": return 1\n'
     head = 'def choose(mode, tag):\n    if tag is not None and mode == "new": return 1\n'
