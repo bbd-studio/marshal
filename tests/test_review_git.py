@@ -1,10 +1,11 @@
 import json
 import subprocess
 
+import marshal_core.review_git as git_review
 from marshal_core.review_git import review_git
 
 
-def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path):
+def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path, monkeypatch):
     def git(*args):
         return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
 
@@ -21,6 +22,14 @@ def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path)
     provider.write_text("def compute(value):\n    return value + 1\n")
     git("commit", "-qam", "head")
     caller.write_text("uncommitted replacement\n")
+    original_git = git_review._git
+
+    def handle_git(checkout, *args, **kwargs):
+        if "grep" in args and "missing-symbol" in args:
+            raise ValueError("pinned Git source objects are missing")
+        return original_git(checkout, *args, **kwargs)
+
+    monkeypatch.setattr(git_review, "_git", handle_git)
 
     class Model:
         name = "test"
@@ -30,12 +39,14 @@ def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path)
             self.calls += 1
             if self.calls == 1:
                 assert "print(compute(3))" not in user
-                return '{"requests":[{"kind":"search","term":"compute"}]}', {}
+                return ('{"requests":[{"kind":"search","term":"compute"},'
+                        '{"kind":"search","term":"missing-symbol"},{"kind":"unknown"}]}'), {}
             if self.calls == 2:
                 assert "caller.py:1:from api import compute" in user
                 return '{"requests":[{"kind":"read","path":"caller.py","line":2}]}', {}
             assert "print(compute(3))" in user
             assert "uncommitted replacement" not in user
+            assert "source unavailable" in user
             return json.dumps({"findings": []}), {}
 
     model = Model()
@@ -43,3 +54,5 @@ def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path)
     assert result["status"] == "complete" and model.calls == 3
     assert result["investigation"]["source_count"] == 1
     assert result["investigation"]["base_revision"] == base
+    assert result["investigation"]["calls"][0]["rejected"] == 1
+    assert len(result["investigation"]["unavailable"]) == 1

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from marshal_core.review_api import ReviewError, ReviewEvidenceBundle, ReviewSourceExcerpt, review_patch
 from marshal_core.review_evidence import _git
@@ -43,10 +43,20 @@ class _Read(BaseModel):
     side: Literal["base", "head"] = "head"
 
 
-class _Plan(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+_REQUEST = TypeAdapter(_Search | _Read)
 
-    requests: list[_Search | _Read] = Field(max_length=8)
+
+def _requests(reply):
+    raw = json.loads(reply)
+    if not isinstance(raw, dict) or not isinstance(raw.get("requests"), list):
+        raise ValueError("invalid investigation plan")
+    accepted, rejected = [], max(0, len(raw["requests"]) - 8)
+    for item in raw["requests"][:8]:
+        try:
+            accepted.append(_REQUEST.validate_python(item))
+        except ValidationError:
+            rejected += 1
+    return accepted, rejected
 
 
 def review_git(
@@ -84,6 +94,7 @@ def review_git(
     repository = "local"
     sources, history, investigated = [], [], []
     seen = set()
+    unavailable = []
     source_chars = 0
     for _ in range(max_calls - 1):
         context = json.dumps(history, ensure_ascii=False)
@@ -96,34 +107,38 @@ def review_git(
             investigated.append({"status": "error", "error": str(error), "usage": error.usage or {}})
             break
         try:
-            plan = _Plan.model_validate_json(reply)
-        except ValidationError:
+            requests, rejected = _requests(reply)
+        except ValueError:
             investigated.append({"status": "error", "error": "invalid investigation request", "usage": usage})
-            break
-        investigated.append({"status": "complete", "usage": usage, "requests": len(plan.requests)})
+            continue
+        investigated.append({"status": "complete", "usage": usage, "requests": len(requests), "rejected": rejected})
         previous = len(history)
-        for request in plan.requests:
+        for request in requests:
             identity = request.model_dump_json()
             if identity in seen:
                 continue
             seen.add(identity)
             answer = {"request": request.model_dump()}
-            if isinstance(request, _Search):
-                hits = _git(checkout, "-c", "grep.threads=1", "grep", "-n", "-I", "-F", "-m", "1",
-                            "-e", request.term, revisions[request.side], "--", allow_no_match=True)
-                prefix = revisions[request.side] + ":"
-                answer["matches"] = [line.removeprefix(prefix)[:300] for line in hits.splitlines()[:12]]
-            else:
-                snapshot = lines(request.side, request.path)
-                start = max(1, request.line - 8)
-                text = "".join(snapshot[start - 1:request.line + 15])[:3000] if request.line <= len(snapshot) else ""
-                if text and source_chars + len(text) + len(request.path) + 100 <= source_limit:
-                    source_chars += len(text) + len(request.path) + 100
-                    sources.append(ReviewSourceExcerpt(
-                        repository=repository, revision=revisions[request.side], role=request.side,
-                        path=request.path, start_line=start, text=text, sha256=sha256(text.encode()).hexdigest(),
-                    ))
-                answer.update(start_line=start, text=text)
+            try:
+                if isinstance(request, _Search):
+                    hits = _git(checkout, "-c", "grep.threads=1", "grep", "-n", "-I", "-F", "-m", "1",
+                                "-e", request.term, revisions[request.side], "--", allow_no_match=True)
+                    prefix = revisions[request.side] + ":"
+                    answer["matches"] = [line.removeprefix(prefix)[:300] for line in hits.splitlines()[:12]]
+                else:
+                    snapshot = lines(request.side, request.path)
+                    start = max(1, request.line - 8)
+                    text = "".join(snapshot[start - 1:request.line + 15])[:3000] if request.line <= len(snapshot) else ""
+                    if text and source_chars + len(text) + len(request.path) + 100 <= source_limit:
+                        source_chars += len(text) + len(request.path) + 100
+                        sources.append(ReviewSourceExcerpt(
+                            repository=repository, revision=revisions[request.side], role=request.side,
+                            path=request.path, start_line=start, text=text, sha256=sha256(text.encode()).hexdigest(),
+                        ))
+                    answer.update(start_line=start, text=text)
+            except ValueError as error:
+                unavailable.append({"request": answer["request"], "error": str(error)})
+                answer["status"] = "source unavailable"
             if len(review_input(patch, json.dumps([*history, answer], ensure_ascii=False))) <= max_input_chars:
                 history.append(answer)
         if len(history) == previous:
@@ -133,10 +148,11 @@ def review_git(
         repository=repository, patch_sha256=sha256(patch.encode()).hexdigest(),
         base_revision=revisions["base"], head_revision=revisions["head"], sources=sources,
     ) if sources else None
-    context = json.dumps([row for row in history if "matches" in row], ensure_ascii=False)
+    context = json.dumps([row for row in history if "matches" in row or "status" in row], ensure_ascii=False)
     result = review_patch(patch, model, context=context if context != "[]" and len(context) <= source_limit else "",
                           evidence=evidence, lenses=("correctness",), max_calls=1,
                           max_input_chars=max_input_chars, max_output_tokens=max_output_tokens, prioritize_impact=True)
     result["investigation"] = {"base_revision": revisions["base"], "head_revision": revisions["head"],
-                               "calls": investigated, "lookups": history, "source_count": len(sources)}
+                               "calls": investigated, "lookups": history, "source_count": len(sources),
+                               "unavailable": unavailable}
     return result
