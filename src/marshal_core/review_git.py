@@ -124,12 +124,12 @@ def review_git(
     def paths(side):
         return set(_git(checkout, "ls-tree", "-r", "--name-only", "-z", revisions[side]).split("\0"))
 
-    @lru_cache
+    @lru_cache(maxsize=16)
     def lines(side, path):
         if path not in paths(side):
             return []
         target = f"{revisions[side]}:{path}"
-        if int(_git(checkout, "cat-file", "-s", target)) > 256_000:
+        if int(_git(checkout, "cat-file", "-s", target)) > 1_048_576:
             return []
         try:
             return _git(checkout, "show", target).splitlines(keepends=True)
@@ -281,18 +281,18 @@ def review_git(
             answer = {"request": request.model_dump(exclude_none=True)}
             matches = []
             try:
-                if isinstance(request, _Search) and request.path is not None:
-                    matches = list(islice((
-                        (request.path, number, line)
-                        for number, line in enumerate(lines(request.side, request.path), start=1)
-                        if request.term in line
-                    ), 12))
-                elif isinstance(request, _Search):
-                    hits = _git(checkout, "-c", "grep.threads=1", "grep", "-n", "-z", "-I", "-F", "-m", "1",
-                                "-e", request.term, revisions[request.side], "--", allow_no_match=True)
-                    prefix = re.escape(revisions[request.side] + ":")
-                    records = re.finditer(rf"(?m)^{prefix}([^\0]+)\0([0-9]+)\0([^\n]*)", hits)
-                    matches = [(record[1], int(record[2]), record[3]) for record in islice(records, 12)]
+                if isinstance(request, _Search):
+                    pathspec = ()
+                    if request.path is not None and request.path in paths(request.side):
+                        pathspec = (f":(literal){request.path}",)
+                    if request.path is None or pathspec:
+                        per_file = "12" if pathspec else "1"
+                        hits = _git(checkout, "-c", "grep.threads=1", "grep", "-n", "-z", "-I", "-F",
+                                    "-m", per_file, "-e", request.term, revisions[request.side], "--", *pathspec,
+                                    allow_no_match=True)
+                        prefix = re.escape(revisions[request.side] + ":")
+                        records = re.finditer(rf"(?m)^{prefix}([^\0]+)\0([0-9]+)\0([^\n]*)", hits)
+                        matches = [(record[1], int(record[2]), record[3]) for record in islice(records, 12)]
                 elif isinstance(request, _Read):
                     answer.update(attach_excerpt(request.side, request.path, request.line, limit=source_limit)
                                   or {"status": "source unavailable"})

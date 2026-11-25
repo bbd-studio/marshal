@@ -14,7 +14,8 @@ def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path,
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.test")
     caller = tmp_path / "caller.py"
-    caller.write_text("from api import compute\nprint(compute(3))\nprint('unchanged result path')\n")
+    caller.write_text("from api import compute\nprint(compute(3))\nprint('unchanged result path')\n"
+                      + "\n" * 30 + "# Unchanged caller source\n" * 12_000)
     provider = tmp_path / "api.py"
     provider.write_text("def compute(value):\n    return value\n")
     git("add", ".")
