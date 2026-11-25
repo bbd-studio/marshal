@@ -14,6 +14,7 @@ from marshal_core.review_git_dependencies import (
     dependency_commit, dependency_tags, discover_git_dependency_imports, find_dependency_source,
 )
 from marshal_core.review_git_zero_flow import git_zero_flows
+from marshal_core.review_git_option_defaults import git_option_defaults
 from marshal_core.review_patch_units import review_input
 
 
@@ -155,6 +156,7 @@ def review_git(
 
     static_context = ""
     static_candidates = []
+    option_candidates = []
     if source_limit >= 500:
         static_candidates, zero_sources = git_zero_flows(
             patch, paths=paths("head"), read=lines, head=revisions["head"], callers=callers,
@@ -175,6 +177,24 @@ def review_git(
                     source_chars += cost
             else:
                 static_context = ""
+        option_candidates, option_sources = git_option_defaults(
+            patch, paths=paths("head"), read=lines, base=revisions["base"], head=revisions["head"],
+        )
+        if option_candidates:
+            text = (
+                "Static shared-option candidates. Check whether the changed and unchanged components "
+                "consume the same options and must agree when they are omitted.\n" + json.dumps(option_candidates)
+            )
+            if source_chars + len(text) < source_limit:
+                source_chars += len(text)
+                static_context = "\n\n".join(filter(None, (static_context, text)))
+                history.append({"static_option_candidates": option_candidates})
+                for item in option_sources:
+                    cost = len(item.text) + len(item.path) + 100
+                    if source_chars + cost > source_limit // 2:
+                        break
+                    sources.append(item)
+                    source_chars += cost
     for _ in range(max_calls - 1):
         context = json.dumps(history, ensure_ascii=False)
         user = review_input(patch, context)
@@ -256,4 +276,6 @@ def review_git(
         result["investigation"]["dependency_releases_available"] = catalog
     if static_candidates:
         result["static_value_candidates"] = static_candidates
+    if option_candidates:
+        result["static_option_candidates"] = option_candidates
     return result

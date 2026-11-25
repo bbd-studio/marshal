@@ -164,6 +164,9 @@ Git review also traces newly returned zero values through a bounded set of
 Python callers to operations that divide by them. The raw
 `static_value_candidates` include pinned source locations for the trace.
 They are separate from model findings and require a reachable runtime scenario.
+Git review also traces boolean defaults introduced by omitted-option guards.
+When a related unchanged Python module reads the same flags, its pinned
+source and the two defaults are included as `static_option_candidates`.
 
 Use `--context path/to/excerpts.txt` to supply caller or contract code. Each lens receives the
 selected diff and excerpts. The caller chooses what source to send to the provider. Libraries can
