@@ -314,6 +314,23 @@ def cmd_review_evidence(a) -> int:
     return _emit(prepare_review_evidence(patch, manifest, fixtures=fixtures, directory=path.parent).model_dump())
 
 
+def cmd_review_git(a) -> int:
+    from marshal_core.review_api import ChatCompletionsModel
+    from marshal_core.review_git import review_git
+
+    name = a.model or os.environ.get("MARSHAL_MODEL")
+    base_url = a.base_url or os.environ.get("MARSHAL_API_BASE_URL")
+    key = os.environ.get("MARSHAL_API_KEY")
+    if not (name and base_url and key):
+        return _fail("set MARSHAL_API_KEY and supply a model and API base URL")
+    result = review_git(
+        Path(a.checkout), a.base, a.head, ChatCompletionsModel(name, base_url, key, disable_thinking=a.disable_thinking),
+        max_calls=a.max_calls, max_input_chars=a.max_input_chars, max_output_tokens=a.max_output_tokens,
+    )
+    _emit(result)
+    return 0 if result["status"] == "complete" else 2
+
+
 def cmd_checks_junit(a) -> int:
     from pydantic import TypeAdapter
     from marshal_core.review_checks import JUnitBaseNotApplicable, junit_check_evidence
@@ -1282,6 +1299,18 @@ def build_parser() -> argparse.ArgumentParser:
     api.add_argument("--prioritize-impact", action="store_true",
                      help="prioritize high-impact functional failures")
     api.set_defaults(func=cmd_review_api)
+
+    git_review = sub.add_parser("review-git", help="investigate and review a local Git revision pair with an API-key model")
+    git_review.add_argument("checkout", help="local Git checkout")
+    git_review.add_argument("base", help="Git base revision")
+    git_review.add_argument("head", help="Git head revision")
+    git_review.add_argument("--model", help="model ID (defaults to MARSHAL_MODEL)")
+    git_review.add_argument("--base-url", help="Chat Completions base URL (defaults to MARSHAL_API_BASE_URL)")
+    git_review.add_argument("--max-calls", type=int, default=3)
+    git_review.add_argument("--max-input-chars", type=int, default=95_000)
+    git_review.add_argument("--max-output-tokens", type=int, default=4700)
+    git_review.add_argument("--disable-thinking", action="store_true")
+    git_review.set_defaults(func=cmd_review_git)
 
     evidence = sub.add_parser("review-evidence", help="assemble pinned source and runtime observations")
     evidence.add_argument("diff", help="unified diff path or - for stdin")

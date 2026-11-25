@@ -149,6 +149,13 @@ For DeepSeek's direct API, set `MARSHAL_API_BASE_URL=https://api.deepseek.com`
 and `MARSHAL_MODEL=deepseek-flash`. The same `--disable-thinking` option
 sends DeepSeek's native thinking control.
 
+Use `python -m marshal_core.cli review-git /path/to/checkout BASE HEAD` to
+investigate a revision pair without an evidence manifest. The model can request
+literal searches and source excerpts from the tracked files at either pinned
+revision. The last call reviews the patch and retrieved evidence. `--max-calls`
+counts both investigation and review calls, and the result includes the lookups
+and investigation usage. The checkout must have the relevant Git objects locally.
+
 Use `--context path/to/excerpts.txt` to supply caller or contract code. Each lens receives the
 selected diff and excerpts. The caller chooses what source to send to the provider. Libraries can
 import `marshal_core.review_api.review_patch` and supply a model adapter implementing
