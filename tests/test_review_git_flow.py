@@ -12,13 +12,14 @@ def test_state_source_follows_the_writer_into_an_unchanged_provider(tmp_path):
     provider = tmp_path / "provider.py"
     provider.write_text(
         "class Provider:\n    def members(self):\n        return self.live_nodes\n\n"
-        "class Unrelated:\n    def members(self):\n        return {'unrelated'}\n"
+        "class Unrelated:\n    def members(self):\n        return {'unrelated'}\n\n"
+        "class Sink:\n    def update(self, eligible):\n        self.consumer.apply(allowed=eligible)\n"
     )
     controller = tmp_path / "controller.py"
     unchanged = (
-        "from provider import Provider\n\n"
+        "from provider import Provider, Sink\n\n"
         "class Controller:\n"
-        "    def __init__(self):\n        self.state = set()\n        self.provider = Provider()\n"
+        "    def __init__(self):\n        self.state = set()\n        self.provider = Provider()\n        self.sink = Sink()\n"
         "    def recompute(self):\n        self.state = self.provider.members()\n"
         "    def publish(self):\n"
     )
@@ -34,11 +35,12 @@ def test_state_source_follows_the_writer_into_an_unchanged_provider(tmp_path):
     provider.write_text("uncommitted version\n")
 
     findings = git_state_sources(tmp_path, git("diff", "HEAD^", "HEAD"), head, byte_limit=6000)
-    assert [item.path for item in findings] == ["controller.py", "provider.py"]
+    assert [item.path for item in findings] == ["controller.py", "provider.py", "provider.py"]
     assert all(item.revision == head and item.paths == ["controller.py"] for item in findings)
     assert "self.provider.members()" in findings[0].text
     assert "self.live_nodes" in findings[1].text
     assert "unrelated" not in findings[1].text
+    assert "self.consumer.apply(allowed=eligible)" in findings[2].text
 
     class Model:
         name = "mock"
@@ -55,4 +57,4 @@ def test_state_source_follows_the_writer_into_an_unchanged_provider(tmp_path):
             return '{"findings":[]}', {}
 
     result = review_git(tmp_path, "HEAD^", head, Model())
-    assert result["investigation"]["automatic_state_sources"] == 2
+    assert result["investigation"]["automatic_state_sources"] == 3

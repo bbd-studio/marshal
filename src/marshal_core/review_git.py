@@ -36,9 +36,10 @@ _DEPENDENCIES = (
 )
 _STATE_FLOW = (
     "Follow the changed argument to its writer and the state the writer reads. Trace the new "
-    "consumer's changes back to that state across successive calls, including cleanup and "
-    "empty-state transitions. Use the supplied source. Return a short tentative hypothesis "
-    "in the optional hypothesis string, even if no more lookups are needed."
+    "consumer and its downstream calls. Check whether their effects feed the state used "
+    "as that argument on the next iteration, including after normal resources disappear. "
+    "Return a short, concrete hypothesis in the optional hypothesis string when supported "
+    "by this path, even if no more lookups are needed."
 )
 
 
@@ -164,7 +165,7 @@ def review_git(
         ]})
     focused_patch = ""
     if state_sources:
-        anchors = {path for item in state_sources for path in item.paths}
+        anchors = {item.path for item in state_sources} | {path for item in state_sources for path in item.paths}
         focused_patch = "".join(section for section in file_sections(patch) if patch_file_paths(section) & anchors)
     hypothesis = ""
     for round_number in range(max_calls - 1):

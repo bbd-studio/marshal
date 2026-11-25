@@ -39,10 +39,20 @@ def _roots(method, changed):
     for call in _local_nodes(method.body):
         if not isinstance(call, ast.Call):
             continue
-        for operand in [*call.args, *(arg.value for arg in call.keywords)]:
+        operands = [(value, None) for value in call.args] + [(arg.value, arg.arg) for arg in call.keywords]
+        for operand, keyword in operands:
             if field := _self_field(operand):
                 if any(line in changed for line in range(operand.lineno, operand.end_lineno + 1)):
-                    yield field
+                    yield field, call.func, keyword
+
+
+def _forwards(method, argument):
+    for node in _local_nodes(method.body):
+        if isinstance(node, ast.Call) and any(
+            isinstance(value, ast.Name) and value.id == argument
+            for value in [*node.args, *(arg.value for arg in node.keywords)]
+        ):
+            yield node.lineno
 
 
 def git_state_sources(checkout, patch, head, *, byte_limit):
@@ -117,11 +127,12 @@ def git_state_sources(checkout, patch, head, *, byte_limit):
         for owner in tree.body:
             if not isinstance(owner, ast.ClassDef):
                 continue
-            fields, receiver_types, roots = defaultdict(list), defaultdict(set), set()
+            fields, receiver_types, roots = defaultdict(list), defaultdict(set), defaultdict(list)
             for method in owner.body:
                 if not isinstance(method, _FUNCTIONS):
                     continue
-                roots.update(_roots(method, changed))
+                for root, consumer, keyword in _roots(method, changed):
+                    roots[root].append((consumer, keyword))
                 for target, value in _assignments(method):
                     if not (field := _self_field(target)):
                         continue
@@ -129,7 +140,7 @@ def git_state_sources(checkout, patch, head, *, byte_limit):
                         receiver_types[field].add(value.func.id)
                     if method.name != "__init__" and not isinstance(value, ast.Constant):
                         fields[field].append((method, target.lineno))
-            for root in sorted(roots & fields.keys())[:5]:
+            for root in sorted(roots.keys() & fields.keys())[:5]:
                 for writer, line in fields[root][:2]:
                     add(path, writer, path, focus=line)
                     for statement in _local_nodes(writer.body):
@@ -141,4 +152,12 @@ def git_state_sources(checkout, patch, head, *, byte_limit):
                                 add(provider, method, path)
                     if len(sources) >= 12:
                         return sources[:12]
+                for consumer, keyword in roots[root]:
+                    if keyword is None or not isinstance(consumer, ast.Attribute):
+                        continue
+                    receiver = receiver_types.get(_self_field(consumer.value), set())
+                    if len(receiver) == 1:
+                        for provider, method in resolve_methods(next(iter(receiver)), consumer.attr):
+                            for focus in list(_forwards(method, keyword))[:2]:
+                                add(provider, method, path, focus=focus)
     return sources
