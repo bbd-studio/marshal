@@ -1,14 +1,15 @@
 """Check complete, statically resolved calls against changed keyword contracts."""
 
 import ast
-from collections import defaultdict
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 from hashlib import sha256
 from inspect import Parameter
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from marshal_core.review_api import CallCompatibilityCandidate, ReviewSourceExcerpt
-from marshal_core.review_import_context import _eager_imports, _imports, _module, _required_imports
+from marshal_core.review_import_context import _condition, _eager_imports, _imports, _module, _required_imports
 from marshal_core.review_patch_locations import patch_locations
 from marshal_core.review_python_boundaries import _defined_names, _nodes
 from marshal_core.review_python_calls import PythonCallShape, _bind, _KEYWORD_KINDS, python_source_signature
@@ -113,6 +114,105 @@ def _implicit_super(node):
         and isinstance(node.value.func, ast.Name) and node.value.func.id == "super"
         and not node.value.args and not node.value.keywords
     )
+
+
+@dataclass(frozen=True)
+class _Forwarder:
+    provider: str
+    defaults: tuple[str, ...]
+    lines: tuple[int, ...]
+
+
+def _module_statements(body, conditions, *, possible=False):
+    for statement in body:
+        if isinstance(statement, ast.If):
+            value = _condition(statement.test, conditions)
+            if value is True or value is None and possible:
+                yield from _module_statements(statement.body, conditions, possible=possible)
+            if value is False or value is None and possible:
+                yield from _module_statements(statement.orelse, conditions, possible=possible)
+        else:
+            yield statement
+
+
+def _forwarded_defaults(method):
+    args = method.args
+    if (len(args.posonlyargs) + len(args.args) != 1 or args.defaults or args.vararg or args.kwonlyargs
+            or args.kwarg is None or method.decorator_list or "super" in _params(args)):
+        return None
+    statements = method.body
+    if isinstance(statements[0], ast.Expr) and isinstance(statements[0].value, ast.Constant):
+        if isinstance(statements[0].value.value, str):
+            statements = statements[1:]
+    if not statements or not isinstance(statements[-1], ast.Expr):
+        return None
+    target = statements[-1].value
+    variable = args.kwarg.arg
+    if (not isinstance(target, ast.Call) or not _implicit_super(target.func) or target.args
+            or len(target.keywords) != 1 or target.keywords[0].arg is not None
+            or not isinstance(target.keywords[0].value, ast.Name) or target.keywords[0].value.id != variable):
+        return None
+    defaults = []
+    for statement in statements[:-1]:
+        node = statement.value if isinstance(statement, ast.Expr) else None
+        if (not isinstance(node, ast.Call) or ast.unparse(node.func) != f"{variable}.setdefault"
+                or len(node.args) != 2 or node.keywords or not isinstance(node.args[0], ast.Constant)
+                or not isinstance(node.args[0].value, str)):
+            return None
+        value = node.args[1]
+        if not isinstance(value, (ast.Name, ast.Constant)):
+            return None
+        defaults.append(node.args[0].value)
+    return tuple(defaults), target.lineno
+
+
+def _wrapper_routes(body, aliases, conditions, public):
+    possible = list(_module_statements(body, conditions, possible=True))
+    written = Counter(name for statement in possible for name in _defined_names([statement]))
+    visible = dict(aliases)
+    routes = {}
+    if "super" in written or "super" in aliases:
+        return routes
+    for node in _module_statements(body, conditions):
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Name)):
+            name = node.targets[0].id
+            if written[name] == 1 and node.value.id in visible:
+                visible[name] = visible[node.value.id]
+            continue
+        if (not isinstance(node, ast.ClassDef) or node.decorator_list or node.keywords
+                or len(node.bases) != 1 or written[node.name] != 1 or node.name in aliases):
+            continue
+        parent = _qualified(node.bases[0], visible)
+        if parent in public:
+            prior = _Forwarder(parent, (), ())
+        elif parent in routes:
+            prior = routes[parent]
+        else:
+            continue
+        declared = _defined_names(node.body)
+        if "__new__" in declared:
+            continue
+        if "__init__" in declared:
+            methods = [method for method in node.body if isinstance(method, ast.FunctionDef) and method.name == "__init__"]
+            if len(methods) != 1 or any(
+                isinstance(item, ast.Name) and item.id == "__init__" and isinstance(item.ctx, (ast.Store, ast.Del))
+                for item in _nodes(node.body)
+            ):
+                continue
+            forwarded = _forwarded_defaults(methods[0])
+            if forwarded is None:
+                continue
+            defaults, line = forwarded
+            route = _Forwarder(prior.provider, defaults + prior.defaults, (line, *prior.lines))
+        else:
+            route = prior
+        if route.lines:
+            # This private key can only be produced by an explicit same-module binding.
+            key = f"@{node.name}"
+            visible[node.name] = key
+            routes[key] = route
+    return {name: routes[key] for name, key in visible.items() if key in routes}
 
 
 def _calls(body, aliases, *, inherited=None, local=()):
@@ -246,12 +346,23 @@ def discover_call_compatibility(patch, repository, base, head, dependencies, spe
                 parsed = source(caller) if caller is not None else None
                 if parsed is None:
                     continue
-                for called, node in _call_sites(parsed[1], _bindings(parsed[1], caller, spec.conditions)):
+                aliases = _bindings(parsed[1], caller, spec.conditions)
+                wrappers = _wrapper_routes(parsed[1], aliases, spec.conditions, public)
+                wrapped = {f"@{name}": route for name, route in wrappers.items()}
+                aliases.update({name: f"@{name}" for name in wrappers})
+                for called, node in _call_sites(parsed[1], aliases):
+                    route = wrapped.get(called)
+                    if route is not None:
+                        if node.args or _implicit_super(node.func):
+                            continue
+                        called = route.provider
                     if called not in public or any(isinstance(arg, ast.Starred) for arg in node.args):
                         continue
                     keywords = [keyword.arg for keyword in node.keywords]
                     if None in keywords or len(keywords) != len(set(keywords)):
                         continue
+                    if route is not None:
+                        keywords = list(dict.fromkeys([*keywords, *route.defaults]))
                     before, after, removed, old_line, new_line = public[called]
                     affected = removed.intersection(keywords)
                     if not affected:
@@ -263,12 +374,16 @@ def discover_call_compatibility(patch, repository, base, head, dependencies, spe
                     candidates.append(CallCompatibilityCandidate(
                         callable=called, keywords=sorted(affected), anchor_path=path,
                         caller_repository=repo, caller_revision=revision, caller_path=caller.path, line=node.lineno,
+                        forwarding_lines=list(route.lines) if route else [],
                     ))
                     add(old, old_line, path, "base")
                     add(item, new_line, path, "head")
                     if called in via:
                         add(via[called], 1, path, "head")
                     add(caller, node.lineno, path, "head" if repo == repository else "dependency")
+                    if route is not None:
+                        for line in route.lines:
+                            add(caller, line, path, "head" if repo == repository else "dependency")
                     if len(candidates) >= spec.max_candidates:
                         return candidates, list(excerpts.values())
     return candidates, list(excerpts.values())

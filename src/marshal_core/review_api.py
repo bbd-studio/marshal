@@ -187,12 +187,20 @@ class CallCompatibilityCandidate(BaseModel):
     caller_revision: str = Field(pattern=r"^\S+$")
     caller_path: str
     line: int = Field(ge=1)
+    forwarding_lines: list[int] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_locations(self):
         _validate_paths([self.anchor_path])
         _validate_paths([self.caller_path])
         return self
+
+    @model_serializer(mode="wrap")
+    def omit_unused_forwarding(self, handler):
+        data = handler(self)
+        if not self.forwarding_lines:
+            data.pop("forwarding_lines", None)
+        return data
 
 
 class ReviewEvidenceBundle(BaseModel):
