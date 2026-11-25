@@ -14,6 +14,7 @@ from marshal_core.review_import_context import (
     ImportRemovalSpec, ImportTraceSpec, discover_import_context, discover_removed_imports,
 )
 from marshal_core.review_import_exports import discover_removed_exports
+from marshal_core.review_launch_context import LaunchCompatibilitySpec, discover_removed_flags
 from marshal_core.review_value_fixtures import ValueFixtureSet, build_value_fixture_evidence
 
 
@@ -50,6 +51,7 @@ class ReviewEvidenceManifest(BaseModel):
     import_trace: ImportTraceSpec | None = None
     import_removals: ImportRemovalSpec | None = None
     call_compatibility: CallCompatibilitySpec | None = None
+    launch_compatibility: LaunchCompatibilitySpec | None = None
 
 
 def _git(checkout: Path, *args: str, allow_no_match: bool = False) -> str:
@@ -167,6 +169,13 @@ def prepare_review_evidence(
         )
         sources.extend(excerpts)
 
+    launch_candidates = None
+    if (launch := manifest.launch_compatibility) is not None:
+        launch_candidates, excerpts = discover_removed_flags(
+            patch, manifest.repository, pair["base"], pair["head"], launch, read=read, resolve=commit,
+        )
+        sources.extend(excerpts)
+
     checks, observations = [], []
     if fixtures is not None:
         if (fixtures.base_revision, fixtures.head_revision) != (pair["base"], pair["head"]):
@@ -179,4 +188,5 @@ def prepare_review_evidence(
         repository=manifest.repository, patch_sha256=sha256(patch.encode()).hexdigest(),
         base_revision=pair["base"], head_revision=pair["head"], sources=sources,
         observations=observations, checks=checks, removed_imports=removed_imports, call_candidates=call_candidates,
+        launch_candidates=launch_candidates,
     )

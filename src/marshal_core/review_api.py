@@ -203,6 +203,25 @@ class CallCompatibilityCandidate(BaseModel):
         return data
 
 
+class LaunchCompatibilityCandidate(BaseModel):
+    """A pinned launch path passes an option previously accepted by the CLI."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    flag: str = Field(pattern=r"^--[^\s=]+$")
+    anchor_path: str
+    caller_repository: str = Field(pattern=r"^\S+$")
+    caller_revision: str = Field(pattern=r"^\S+$")
+    caller_path: str
+    line: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def validate_locations(self):
+        _validate_paths([self.anchor_path])
+        _validate_paths([self.caller_path])
+        return self
+
+
 class ReviewEvidenceBundle(BaseModel):
     """Portable source and runtime evidence for a single patch."""
 
@@ -217,12 +236,14 @@ class ReviewEvidenceBundle(BaseModel):
     checks: list[CheckComparison] = Field(default_factory=list)
     removed_imports: list[RemovedImportCandidate] | None = None
     call_candidates: list[CallCompatibilityCandidate] | None = None
+    launch_candidates: list[LaunchCompatibilityCandidate] | None = None
 
     @model_validator(mode="after")
     def validate_provenance(self):
         if self.base_revision == self.head_revision:
             raise ValueError("evidence requires distinct base and head revisions")
-        if not (self.sources or self.observations) and self.removed_imports is None and self.call_candidates is None:
+        scans = (self.removed_imports, self.call_candidates, self.launch_candidates)
+        if not (self.sources or self.observations) and all(scan is None for scan in scans):
             raise ValueError("evidence must contain source excerpts, observations or a compatibility scan")
         revisions = {"base": self.base_revision, "head": self.head_revision}
         for source in self.sources:
@@ -233,7 +254,7 @@ class ReviewEvidenceBundle(BaseModel):
             if source.role == "history" and source.repository != self.repository:
                 raise ValueError("historical excerpts must belong to the patch repository")
         if any(candidate.caller_repository == self.repository and candidate.caller_revision != self.head_revision
-               for candidate in [*(self.removed_imports or ()), *(self.call_candidates or ())]):
+               for scan in (self.removed_imports, self.call_candidates) for candidate in scan or ()):
             raise ValueError("a caller in the patch repository must use the head revision")
         return self
 
@@ -244,6 +265,8 @@ class ReviewEvidenceBundle(BaseModel):
             data.pop("removed_imports", None)
         if self.call_candidates is None:
             data.pop("call_candidates", None)
+        if self.launch_candidates is None:
+            data.pop("launch_candidates", None)
         return data
 
 
@@ -522,6 +545,7 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     sources = evidence.sources if evidence is not None else []
     removed_imports = (evidence.removed_imports or []) if evidence is not None else []
     call_candidates = (evidence.call_candidates or []) if evidence is not None else []
+    launch_candidates = (evidence.launch_candidates or []) if evidence is not None else []
     if evidence is not None:
         if evidence.patch_sha256 != patch_sha256:
             raise ValueError("the evidence bundle refers to a different patch")
@@ -599,11 +623,19 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         raise ValueError(f"source excerpt paths are absent from the patch: {', '.join(sorted(unknown))}")
     removed_tags = {item.anchor_path for item in removed_imports}
     call_tags = {item.anchor_path for item in call_candidates}
-    if unknown := (removed_tags | call_tags) - patch_file_paths(diff):
+    launch_tags = {item.anchor_path for item in launch_candidates}
+    candidate_tags = removed_tags | call_tags | launch_tags
+    if unknown := candidate_tags - patch_file_paths(diff):
         raise ValueError(f"compatibility candidate anchors are absent from the patch: {', '.join(sorted(unknown))}")
 
-    def render_context(rows, excerpts, imports, calls):
+    def render_context(rows, excerpts, imports, calls, launches):
         blocks = [context] if context else []
+        if launches:
+            blocks.append(
+                "Pinned launch candidates. A shown launcher passes an option removed from the "
+                "selected argument registry. Verify runtime parsing and startup impact.\n"
+                + json.dumps([item.model_dump() for item in launches]),
+            )
         if calls:
             blocks.append(
                 "Pinned call compatibility candidates. The shown call shape binds to the base signature "
@@ -648,21 +680,24 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         paths = patch_file_paths(patch)
         imports = [item for item in removed_imports if item.anchor_path in paths]
         calls = [item for item in call_candidates if item.anchor_path in paths]
-        return render_context(rows_for_patch(patch), sources_for_patch(patch), imports, calls)
+        launches = [item for item in launch_candidates if item.anchor_path in paths]
+        return render_context(rows_for_patch(patch), sources_for_patch(patch), imports, calls, launches)
 
-    full_context = render_context([row for _, row in observation_rows], sources, removed_imports, call_candidates)
+    full_context = render_context(
+        [row for _, row in observation_rows], sources, removed_imports, call_candidates, launch_candidates,
+    )
     if scope == "patch":
         patches = [diff]
     elif scope == "file":
         patches = file_sections(diff)
     elif scope == "hunk":
-        render_unit = context_for_patch if tagged or source_tags or removed_tags or call_tags else None
+        render_unit = context_for_patch if tagged or source_tags or candidate_tags else None
         patches = hunk_units(diff, full_context, max_input_chars, context_for_patch=render_unit)
     else:
         raise ValueError("unknown patch review scope")
     if len(lenses) * len(patches) > max_calls:
         raise ValueError("the planned review exceeds the configured call limit")
-    if tagged or source_tags or removed_tags or call_tags:
+    if tagged or source_tags or candidate_tags:
         unit_rows = [rows_for_patch(patch) for patch in patches]
         contexts = [context_for_patch(patch) for patch in patches]
         if observation_metadata is not None:
@@ -703,6 +738,8 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
            if evidence is not None and evidence.removed_imports is not None else {}),
         **({"call_compatibility_candidates": [item.model_dump() for item in call_candidates]}
            if evidence is not None and evidence.call_candidates is not None else {}),
+        **({"launch_compatibility_candidates": [item.model_dump() for item in launch_candidates]}
+           if evidence is not None and evidence.launch_candidates is not None else {}),
         "model": model.name, "prompt_version": PROMPT_VERSION,
         "patch_sha256": patch_sha256,
         "context_sha256": sha256(full_context.encode()).hexdigest(),

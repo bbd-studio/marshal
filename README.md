@@ -206,6 +206,18 @@ requires the complete call shape to bind on base and reject a named keyword
 on head. The bundle reports these under `call_candidates`. Use paired
 runtime checks to establish the effect on the caller.
 
+Set `launch_compatibility` to compare a pinned argparse registry with
+deployment arguments. Supply the registry's `registry_path`,
+`registry_function`, and `launchers`. Each launcher declares its
+`repository`, `path`, and `format`. Shell commands and Kubernetes-style YAML
+use a literal `command` prefix. For a Go `go_append` launcher, supply the
+`argv_variable` used in statements such as `args = append(args, "--flag")`.
+Supply a pinned `revision` for an external or historical launcher.
+
+The comparison includes literal long options and Boolean optional aliases.
+Each candidate carries the old registration and the pinned launcher line.
+Paired parser checks can establish whether the change blocks startup.
+
 ```bash
 python -m marshal_core.cli review-evidence change.diff manifest.json --value-fixtures fixtures.json > evidence.json
 python -m marshal_core.cli review-api change.diff --evidence-bundle evidence.json --prioritize-impact
