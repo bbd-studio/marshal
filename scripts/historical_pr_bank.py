@@ -180,14 +180,17 @@ def score(rows):
         if complexity not in {"C1", "C2", "C3", "C4"}:
             raise ValueError(f"invalid complexity: {complexity}")
         credit = CREDIT[verdict]
-        false_high = row.get("false_high", 0)
-        if type(false_high) is not int or false_high < 0:
+        false_high = row.get("false_high")
+        if false_high is not None and (type(false_high) is not int or false_high < 0):
             raise ValueError("false_high must be a nonnegative integer")
         for group in ("all", severity, complexity, f"{severity}/{complexity}"):
             totals = groups.setdefault(group, Counter())
             totals.update({"attempts": 1, verdict: 1, "earned": weight * credit,
-                           "possible": weight, "false_high": false_high})
-    return {group: {**totals, "score": round(100 * totals["earned"] / totals["possible"], 1)}
+                           "possible": weight})
+            if false_high is not None:
+                totals.update({"false_high": false_high, "false_high_graded_attempts": 1})
+    return {group: {**totals, "false_high_graded_attempts": totals["false_high_graded_attempts"],
+                    "score": round(100 * totals["earned"] / totals["possible"], 1)}
             for group, totals in groups.items()}
 
 
