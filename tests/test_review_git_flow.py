@@ -50,10 +50,10 @@ def test_state_source_follows_the_writer_into_an_unchanged_provider(tmp_path):
             self.calls += 1
             if self.calls == 1:
                 assert "self.provider.members()" in user
-                assert "unrelated change" not in user
-                return '{"requests":[],"hypothesis":"Check whether publishing changes provider membership."}', {}
+                assert "self.consumer.apply(allowed=eligible)" in user
+                return '{"requests":[]}', {}
             assert "unrelated change" in user
-            assert "Tentative state-flow hypothesis" in user
+            assert "self.consumer.apply(allowed=eligible)" in user
             return '{"findings":[]}', {}
 
     result = review_git(tmp_path, "HEAD^", head, Model())
