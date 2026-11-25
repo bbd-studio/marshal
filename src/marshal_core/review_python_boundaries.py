@@ -81,7 +81,7 @@ def _truthiness_sites(node):
             yield from _truthiness_terms(operand)
 
 
-def _field_root(target, *, allow_zero_arg_calls=False):
+def _field_root(target, *, allow_zero_arg_calls=False, allow_recorded_calls=False):
     if (
         isinstance(target, ast.Call)
         and isinstance(target.func, ast.Name)
@@ -115,6 +115,14 @@ def _field_root(target, *, allow_zero_arg_calls=False):
         and isinstance(target.func, ast.Name) and not target.args and not target.keywords
     ):
         return target.func
+    if (
+        allow_recorded_calls and isinstance(target, ast.Call)
+        and isinstance(target.func, (ast.Name, ast.Attribute))
+        and all(kw.arg is not None for kw in target.keywords)
+        and all(isinstance(arg, ast.Constant) or _field_root(arg) is not None
+                for arg in [*target.args, *(kw.value for kw in target.keywords)])
+    ):
+        return _field_root(target.func)
     return target if isinstance(target, ast.Name) else None
 
 
@@ -125,8 +133,8 @@ def _is_extrema_call(node):
     )
 
 
-def _binding_roots(node, *, allow_zero_arg_calls, allow_numeric_composites):
-    root = _field_root(node, allow_zero_arg_calls=allow_zero_arg_calls)
+def _binding_roots(node, *, allow_zero_arg_calls, allow_numeric_composites, allow_recorded_calls=False):
+    root = _field_root(node, allow_zero_arg_calls=allow_zero_arg_calls, allow_recorded_calls=allow_recorded_calls)
     if root is not None:
         return {root.id}
     if not allow_numeric_composites:
@@ -148,7 +156,8 @@ def _binding_roots(node, *, allow_zero_arg_calls, allow_numeric_composites):
     return roots
 
 
-def _field_bindings(fields, *, allow_zero_arg_calls=False, allow_numeric_composites=False):
+def _field_bindings(fields, *, allow_zero_arg_calls=False, allow_numeric_composites=False,
+                    allow_recorded_calls=False):
     if not isinstance(fields, dict) or not fields:
         raise ValueError("fields must be a non-empty map of input names to Python expressions")
     expressions, lengths, roots = {}, {}, {}
@@ -167,7 +176,8 @@ def _field_bindings(fields, *, allow_zero_arg_calls=False, allow_numeric_composi
         if length_binding:
             target = node.args[0]
         names = _binding_roots(target, allow_zero_arg_calls=allow_zero_arg_calls,
-                               allow_numeric_composites=allow_numeric_composites)
+                               allow_numeric_composites=allow_numeric_composites,
+                               allow_recorded_calls=allow_recorded_calls)
         if not names:
             raise ValueError(
                 "field expressions must be names, attributes, literal-key lookups or subscripts, "

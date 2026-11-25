@@ -576,7 +576,7 @@ def _expression(node, expressions, shadowed=frozenset()):
             expected = _TYPES[node.args[1].id]
             if value is not None:
                 return value[0], lambda row: isinstance(value[1](row), expected)
-        if (isinstance(node.func, ast.Attribute) and node.func.attr in {"endswith", "startswith"}
+        if (isinstance(node.func, ast.Attribute) and node.func.attr in {"endswith", "find", "startswith"}
                 and len(node.args) == 1):
             value = _operand(node.func.value, expressions)
             part = _expression(node.args[0], expressions, shadowed)
@@ -692,12 +692,14 @@ def _matched_input_changes(base, head, values, expressions, base_shadowed, head_
     return list(targets.values())
 
 
-def _planning_domain(fields, domain, max_combinations, *, allow_calls):
+def _planning_domain(fields, domain, max_combinations, *, allow_calls, allow_recorded_calls=False):
     _validate_bounds(domain, 1, max_combinations)
     values, _ = _index_domain(domain)
     if prod(map(len, values.values())) > max_combinations:
         raise ValueError(f"test input domain exceeds max_combinations ({max_combinations})")
-    expressions, _, _ = _field_bindings(fields, allow_zero_arg_calls=allow_calls)
+    expressions, _, _ = _field_bindings(
+        fields, allow_zero_arg_calls=allow_calls, allow_recorded_calls=allow_recorded_calls,
+    )
     if unknown := fields.keys() - domain.keys():
         raise ValueError(f"input bindings reference unknown fields {sorted(unknown)!r}")
     return values, expressions
@@ -870,6 +872,108 @@ def python_assignment_inputs(
         guard=False,
         max_combinations=max_combinations,
     )
+
+
+def _return_sites(source, function, bindings):
+    target = _find_function(_parse(source), function)
+    names = _guard_alias_names(target, bindings)
+    sites = defaultdict(list)
+
+    def visit(body, path, conditions, aliases):
+        aliases = aliases.copy()
+        for statement in body:
+            if isinstance(statement, ast.Return):
+                value = _resolve_aliases(statement.value or ast.Constant(value=None), aliases, bindings)
+                sites[path].append((conditions, value))
+                return False
+            if isinstance(statement, ast.Raise):
+                return False
+            if isinstance(statement, ast.If):
+                test = _resolve_aliases(statement.test, aliases, bindings)
+                negate = ast.UnaryOp(op=ast.Not(), operand=test)
+                identity = ast.dump(statement.test)
+                taken = visit(statement.body, (*path, (identity, True)), (*conditions, test), aliases)
+                skipped = visit(statement.orelse, (*path, (identity, False)), (*conditions, negate), aliases)
+                if not taken and not skipped:
+                    return False
+                if not taken or not skipped:
+                    conditions = (*conditions, negate if not taken else test)
+            elif any(isinstance(node, (ast.Return, ast.Raise)) for node in _nodes((statement,))):
+                # An unsupported compound statement may intercept the return path.
+                return False
+            if names:
+                _update_aliases(statement, aliases, names, bindings)
+        return True
+
+    visit(target.body, (), (), {})
+    return sites
+
+
+def _return_expression(node, expressions, shadowed):
+    if isinstance(node, (ast.Tuple, ast.List)) and node.elts:
+        terms = [_return_expression(item, expressions, shadowed) for item in node.elts]
+        if any(term is None for term in terms):
+            return None
+        constructor = tuple if isinstance(node, ast.Tuple) else list
+        return set().union(*(term[0] for term in terms)), lambda row: constructor(term[1](row) for term in terms)
+    return _assignment_expression(node, expressions, shadowed)
+
+
+def _same_return(left, right):
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(_same_return(a, b) for a, b in zip(left, right))
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_return(value, right[key]) for key, value in left.items())
+    return left == right
+
+
+def python_return_inputs(
+    base_source: str,
+    head_source: str,
+    function: str,
+    fields: dict[str, str],
+    domain: dict[str, list[object]],
+    *,
+    max_combinations: int = 4096,
+) -> list[dict[str, object]]:
+    """Select declared inputs that can reach differing returns on both revisions."""
+    values, expressions = _planning_domain(
+        fields, domain, max_combinations, allow_calls=True, allow_recorded_calls=True,
+    )
+    base = _return_sites(base_source, function, expressions)
+    head = _return_sites(head_source, function, expressions)
+    old_shadowed, new_shadowed = (_assignment_shadowed(text, function) for text in (base_source, head_source))
+    cases = {}
+    for path, after in head.items():
+        before = base.get(path, ())
+        if len(before) != 1 or len(after) != 1:
+            continue
+        (old_path, old_value), = before
+        (new_path, new_value), = after
+        if ast.dump(old_value) == ast.dump(new_value):
+            continue
+        checks = [_expression(node, expressions, old_shadowed) for node in old_path]
+        checks.extend(_expression(node, expressions, new_shadowed) for node in new_path)
+        old = _return_expression(old_value, expressions, old_shadowed)
+        new = _return_expression(new_value, expressions, new_shadowed)
+        if old is None or new is None or any(check is None for check in checks):
+            continue
+        used = old[0].union(new[0], *(check[0] for check in checks))
+        selected = [field for field in values if field in used] or list(values)
+        witness = None
+        for distance, row in _candidate_rows(values, selected):
+            if witness is not None and distance >= witness[0]:
+                continue
+            try:
+                if all(check[1](row) for check in checks) and not _same_return(old[1](row), new[1](row)):
+                    witness = distance, row
+            except (TypeError, ValueError, AttributeError, ArithmeticError):
+                continue
+        if witness is not None:
+            cases.setdefault(_value_key(witness[1]), witness[1])
+    return list(cases.values())
 
 
 def _mapping_access_sites(source, function):

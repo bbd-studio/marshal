@@ -754,6 +754,14 @@ An explicit null counts as present. Run the selected inputs on both revisions
 to check the result or exception under the actual control flow. Python callers
 can use `python_mapping_access_inputs`.
 
+Use `--return-inputs base.py` to select declared inputs where corresponding
+Python returns differ. The planner follows local assignments and uses
+supported branch conditions to keep inputs that reach both returns. A field
+can bind a recorded call result such as `self.lookup(request)` to a declared
+value. This is useful when the return adds a fallback to an existing call
+result. Verify selected inputs by executing both revisions. Python callers
+can use `python_return_inputs`.
+
 Use `plan-test-pairs` when two inputs should differ only in one field. The variants file is a JSON
 object such as `{"field":"encoding","reference":"plain","candidate":"alias"}`. Both values must
 be in the field's domain. Each pair uses the same values for every other field, and the planner

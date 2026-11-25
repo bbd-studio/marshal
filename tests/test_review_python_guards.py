@@ -429,6 +429,39 @@ def select(extra):
     assert python_guard_path_inputs(before, after, "select", {"value": "extra"}, {"value": [[2], []]}) == []
 
 
+def test_return_inputs_use_recorded_result_without_running_the_callee(tmp_path, capsys):
+    original, updated, fields, values = [tmp_path / name for name in (
+        "base.py", "head.py", "fields.json", "domain.json",
+    )]
+    original.write_text("def result(self, request):\n    return self.lookup(request)\n")
+    updated.write_text(original.read_text().replace("lookup(request)", "lookup(request) or []"))
+    fields.write_text(json.dumps({"observed": "self.lookup(request)"}))
+    values.write_text(json.dumps({"observed": [[3], [4], None]}))
+    assert main(["python-boundaries", str(updated), "result", str(fields),
+                 "--return-inputs", str(original), "--input-domain", str(values)]) == 0
+    assert json.loads(capsys.readouterr().out) == [{"observed": None}]
+
+
+def test_return_inputs_bypass_earlier_exits_and_preserve_container_types():
+    from marshal_core.review_python_guards import python_return_inputs
+
+    original = """def split(text, stop):
+    position = text.find(stop)
+    if position != -1:
+        return text, None
+    return text, None
+"""
+    updated = original.rsplit("return text, None", 1)[0] + "return [text, None]\n"
+    fields = {"value": "text", "end": "stop"}
+    values = {"value": ["done!", "partial"], "end": ["!"]}
+    assert python_return_inputs(original, updated, "split", fields, values) == [
+        {"value": "partial", "end": "!"},
+    ]
+    assert python_return_inputs(
+        original, updated, "split", {"value": "text"}, {"value": ["done!", "partial"]},
+    ) == []
+
+
 def test_guard_inputs_cover_both_directions_and_guard_against_ambiguous_bodies():
     base = 'def choose(mode, tag):\n    if tag is not None and mode == "legacy": return 1\n'
     head = 'def choose(mode, tag):\n    if tag is not None and mode == "new": return 1\n'

@@ -363,16 +363,17 @@ def cmd_python_boundaries(a) -> int:
     if a.call_signatures and not a.call_argument_inputs:
         raise ValueError("--call-signatures requires --call-argument-inputs")
     if (a.guard_inputs or a.guard_path_inputs or a.changed_branch_inputs or a.new_guard_pairs
-            or a.assignment_inputs or a.call_argument_inputs or a.mapping_access_inputs):
+            or a.assignment_inputs or a.call_argument_inputs or a.mapping_access_inputs or a.return_inputs):
         from marshal_core.review_python_guards import (
             python_assignment_inputs, python_call_argument_inputs, python_changed_branch_inputs, python_guard_inputs,
-            python_guard_path_inputs, python_mapping_access_inputs, python_new_guard_pairs,
+            python_guard_path_inputs, python_mapping_access_inputs, python_new_guard_pairs, python_return_inputs,
         )
 
         if not a.input_domain:
             raise ValueError("differential input discovery requires --input-domain")
         base_path = (a.guard_inputs or a.guard_path_inputs or a.changed_branch_inputs
-                     or a.new_guard_pairs or a.assignment_inputs or a.call_argument_inputs or a.mapping_access_inputs)
+                     or a.new_guard_pairs or a.assignment_inputs or a.call_argument_inputs
+                     or a.mapping_access_inputs or a.return_inputs)
         base = Path(base_path).read_text(encoding="utf-8")
         domain = json.loads(Path(a.input_domain).read_text(encoding="utf-8"))
         discover = (
@@ -381,6 +382,7 @@ def cmd_python_boundaries(a) -> int:
             python_changed_branch_inputs if a.changed_branch_inputs else
             python_new_guard_pairs if a.new_guard_pairs else
             python_mapping_access_inputs if a.mapping_access_inputs else
+            python_return_inputs if a.return_inputs else
             python_call_argument_inputs if a.call_argument_inputs else python_assignment_inputs
         )
         if a.call_signatures:
@@ -1339,6 +1341,8 @@ def build_parser() -> argparse.ArgumentParser:
                                   help="emit test combinations where matched call arguments change value")
     source_hint_mode.add_argument("--mapping-access-inputs", metavar="BASE_SOURCE",
                                   help="emit missing-key inputs where matched dict accesses change requirements")
+    source_hint_mode.add_argument("--return-inputs", metavar="BASE_SOURCE",
+                                  help="emit declared inputs where comparable Python returns differ")
     python_boundaries.add_argument("--call-signatures",
                                    help="map callee names to ordered positional parameter names")
     python_boundaries.add_argument("--input-domain", "--guard-domain",
