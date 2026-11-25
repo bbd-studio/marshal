@@ -6,7 +6,7 @@ from hashlib import sha256
 import json
 from pathlib import PurePosixPath
 from time import perf_counter
-from typing import Protocol
+from typing import Literal, Protocol
 
 import httpx
 from pydantic import (
@@ -15,7 +15,7 @@ from pydantic import (
 )
 
 from marshal_core.review import aggregate_review
-from marshal_core.review_checks import CheckEvidence, combine_check_evidence, compare_checks
+from marshal_core.review_checks import CheckComparison, CheckEvidence, combine_check_evidence, compare_checks
 from marshal_core.review_patch_locations import patch_file_paths, patch_location_status, patch_locations
 from marshal_core.review_patch_units import file_sections, hunk_units, review_input
 
@@ -56,6 +56,21 @@ OBSERVATION_CHECK_POLICY = (
     "as a finding. You may report an independent failure with a different trigger if the "
     "patch supports it.\n"
 )
+IMPACT_PROMPT = (
+    "Prioritize supported failures that block startup or an ordinary workflow, lose or corrupt "
+    "data, or silently produce materially wrong results. Explain the user-visible impact and "
+    "the environment where it occurs. Reserve high severity for demonstrated impact. Continue "
+    "to report other distinct supported failures."
+)
+
+
+def _validate_paths(paths):
+    if len(paths) != len(set(paths)):
+        raise ValueError("patch paths must be distinct")
+    for path in paths:
+        if "\x00" in path or any(part in {"", ".", ".."} for part in path.split("/")):
+            raise ValueError("paths must be repository-relative file paths")
+    return paths
 
 
 class ReviewObservation(BaseModel):
@@ -68,16 +83,13 @@ class ReviewObservation(BaseModel):
     head: JsonValue
     paths: list[str] = Field(default_factory=list)
     check_id: str | None = Field(default=None, min_length=1)
+    environment: dict[str, JsonValue] | None = None
+    impact: Literal["startup_blocked", "workflow_blocked", "data_loss", "wrong_result"] | None = None
 
     @field_validator("paths")
     @classmethod
     def validate_paths(cls, paths: list[str]) -> list[str]:
-        if len(paths) != len(set(paths)):
-            raise ValueError("observation paths must be distinct")
-        for path in paths:
-            if "\x00" in path or any(part in {"", ".", ".."} for part in path.split("/")):
-                raise ValueError("observation paths must be repository-relative file paths")
-        return paths
+        return _validate_paths(paths)
 
     @model_serializer(mode="wrap")
     def omit_unused_metadata(self, handler):
@@ -86,6 +98,10 @@ class ReviewObservation(BaseModel):
             row.pop("paths", None)
         if self.check_id is None:
             row.pop("check_id", None)
+        if self.environment is None:
+            row.pop("environment", None)
+        if self.impact is None:
+            row.pop("impact", None)
         return row
 
 
@@ -103,6 +119,57 @@ class ReviewObservations(BaseModel):
     def distinct_revisions(self):
         if self.base_revision == self.head_revision:
             raise ValueError("observations require distinct base and head revisions")
+        return self
+
+
+class ReviewSourceExcerpt(BaseModel):
+    """Source context with its own repository, revision and patch relevance."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    repository: str = Field(pattern=r"^\S+$")
+    revision: str = Field(pattern=r"^\S+$")
+    role: Literal["base", "head", "dependency"]
+    path: str
+    start_line: int = Field(ge=1)
+    text: str = Field(min_length=1)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    paths: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_source(self):
+        _validate_paths([self.path])
+        _validate_paths(self.paths)
+        if sha256(self.text.encode()).hexdigest() != self.sha256:
+            raise ValueError("source excerpt contents do not match their SHA-256")
+        return self
+
+
+class ReviewEvidenceBundle(BaseModel):
+    """Portable source and runtime evidence for a single patch."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    repository: str = Field(pattern=r"^\S+$")
+    patch_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    base_revision: str = Field(pattern=r"^\S+$")
+    head_revision: str = Field(pattern=r"^\S+$")
+    sources: list[ReviewSourceExcerpt] = Field(default_factory=list)
+    observations: list[ReviewObservation] = Field(default_factory=list)
+    checks: list[CheckComparison] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_provenance(self):
+        if self.base_revision == self.head_revision:
+            raise ValueError("evidence requires distinct base and head revisions")
+        if not (self.sources or self.observations):
+            raise ValueError("evidence must contain source excerpts or observations")
+        revisions = {"base": self.base_revision, "head": self.head_revision}
+        for source in self.sources:
+            if source.role in revisions and (
+                source.repository != self.repository or source.revision != revisions[source.role]
+            ):
+                raise ValueError("source excerpt does not match the indicated patch revision")
         return self
 
 
@@ -335,11 +402,14 @@ def _read_truncated_findings(body: str, lens: str, trace: bool) -> dict:
     return _validate_findings(data, lens, trace=False)
 
 
-def _run_lens(model: ReviewModel, lens: str, user: str, max_tokens: int, trace: bool) -> dict:
+def _run_lens(model: ReviewModel, lens: str, user: str, max_tokens: int, trace: bool,
+              prioritize_impact: bool = False) -> dict:
     started = perf_counter()
     result = {"lens": lens, "status": "degraded", "findings": [], "usage": {}}
     try:
         system = f"{SYSTEM}\nReview perspective: {LENSES[lens]}"
+        if prioritize_impact:
+            system = f"{system}\n{IMPACT_PROMPT}"
         if trace:
             system = f"{system}\n{TRACE_PROMPT}"
         body, result["usage"] = model.complete(system, user, max_tokens)
@@ -363,7 +433,8 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
                  lenses: tuple[str, ...] = tuple(LENSES), max_input_chars: int = 95_000,
                  max_output_tokens: int = 4_700, scope: str = "patch", max_calls: int = 12,
                  checks: CheckEvidence | Sequence[CheckEvidence] | None = None,
-                 trace_edge_cases: bool = False, observations: ReviewObservations | None = None) -> dict:
+                 trace_edge_cases: bool = False, observations: ReviewObservations | None = None,
+                 evidence: ReviewEvidenceBundle | None = None, prioritize_impact: bool = False) -> dict:
     """Run independent perspectives on a caller-supplied patch and optional source excerpts."""
     if not lenses or len(set(lenses)) != len(lenses) or any(lens not in LENSES for lens in lenses):
         raise ValueError("provide distinct supported review lenses")
@@ -374,6 +445,27 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     if not diff.strip():
         raise ValueError("the patch is empty")
     patch_sha256 = sha256(diff.encode()).hexdigest()
+    sources = evidence.sources if evidence is not None else []
+    if evidence is not None:
+        if evidence.patch_sha256 != patch_sha256:
+            raise ValueError("the evidence bundle refers to a different patch")
+        if observations is not None:
+            raise ValueError("supply observations through the evidence bundle or separately")
+        reports = [checks] if isinstance(checks, CheckEvidence) else list(checks or ())
+        if evidence.checks:
+            reports.append(CheckEvidence(patch_sha256=patch_sha256, checks=evidence.checks))
+        for report in reports:
+            if any(
+                (check.base.revision, check.head.revision) != (evidence.base_revision, evidence.head_revision)
+                for check in report.checks
+            ):
+                raise ValueError("checks must use the evidence bundle's base and head revisions")
+        checks = reports or None
+        if evidence.observations:
+            observations = ReviewObservations(
+                patch_sha256=patch_sha256, base_revision=evidence.base_revision, head_revision=evidence.head_revision,
+                observations=evidence.observations,
+            )
     if checks is not None and not isinstance(checks, CheckEvidence):
         checks = combine_check_evidence(diff, checks)
     if checks is not None and checks.patch_sha256 != patch_sha256:
@@ -381,6 +473,7 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     check_results = compare_checks(checks.checks) if checks is not None else None
     observation_metadata = None
     observation_rows = []
+    verified_regressions = []
     if observations is not None:
         if observations.patch_sha256 != patch_sha256:
             raise ValueError("the review observations refer to a different patch")
@@ -407,6 +500,12 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
                     "base": check["base"]["status"], "head": check["head"]["status"],
                     "comparison": check["status"],
                 }
+                if evidence is not None and check["status"] == "regression":
+                    verified_regressions.append({
+                        "check_id": check_id, "title": check["title"], "paths": sorted(paths),
+                        "input": row["input"], "base": row["base"], "head": row["head"],
+                        **{key: row[key] for key in ("environment", "impact") if key in row},
+                    })
                 linked_rows += 1
             observation_rows.append((paths, row))
         observation_metadata = {
@@ -419,10 +518,17 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     tagged = {path for paths, _ in observation_rows for path in paths}
     if tagged and (unknown := tagged - patch_file_paths(diff)):
         raise ValueError(f"observation paths are absent from the patch: {', '.join(sorted(unknown))}")
+    source_tags = {path for source in sources for path in source.paths}
+    if source_tags and (unknown := source_tags - patch_file_paths(diff)):
+        raise ValueError(f"source excerpt paths are absent from the patch: {', '.join(sorted(unknown))}")
 
-    def render_context(rows):
+    def render_context(rows, excerpts):
+        blocks = [context] if context else []
+        for source in excerpts:
+            location = f"{source.repository}@{source.revision}/{source.path}:{source.start_line}"
+            blocks.append(f"Pinned {source.role} source {location}\n{source.text}")
         if not rows:
-            return context
+            return "\n\n".join(blocks)
         policy = ""
         linked = sum("local_check" in row for row in rows)
         if linked:
@@ -431,31 +537,43 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
             )
             policy = intro + OBSERVATION_CHECK_POLICY
         text = OBSERVATION_CONTEXT + policy + json.dumps(rows, allow_nan=False)
-        return f"{context}\n\n{text}" if context else text
+        if evidence is not None:
+            blocks.insert(0, text)
+        else:
+            blocks.append(text)
+        return "\n\n".join(blocks)
 
     def rows_for_patch(patch):
         paths = patch_file_paths(patch)
         return [row for tags, row in observation_rows if not tags or tags & paths]
 
-    full_context = render_context([row for _, row in observation_rows])
+    def sources_for_patch(patch):
+        paths = patch_file_paths(patch)
+        return [source for source in sources if not source.paths or paths.intersection(source.paths)]
+
+    def context_for_patch(patch):
+        return render_context(rows_for_patch(patch), sources_for_patch(patch))
+
+    full_context = render_context([row for _, row in observation_rows], sources)
     if scope == "patch":
         patches = [diff]
     elif scope == "file":
         patches = file_sections(diff)
     elif scope == "hunk":
-        render_unit = (lambda patch: render_context(rows_for_patch(patch))) if tagged else None
+        render_unit = context_for_patch if tagged or source_tags else None
         patches = hunk_units(diff, full_context, max_input_chars, context_for_patch=render_unit)
     else:
         raise ValueError("unknown patch review scope")
     if len(lenses) * len(patches) > max_calls:
         raise ValueError("the planned review exceeds the configured call limit")
-    if tagged and observation_metadata is not None:
+    if tagged or source_tags:
         unit_rows = [rows_for_patch(patch) for patch in patches]
-        contexts = [render_context(rows) for rows in unit_rows]
-        observation_metadata["units"] = [
-            {"unit": i, "count": len(rows), "context_sha256": sha256(related.encode()).hexdigest()}
-            for i, (rows, related) in enumerate(zip(unit_rows, contexts, strict=True), 1)
-        ]
+        contexts = [context_for_patch(patch) for patch in patches]
+        if observation_metadata is not None:
+            observation_metadata["units"] = [
+                {"unit": i, "count": len(rows), "context_sha256": sha256(related.encode()).hexdigest()}
+                for i, (rows, related) in enumerate(zip(unit_rows, contexts, strict=True), 1)
+            ]
     else:
         contexts = [full_context] * len(patches)
     users = [review_input(patch, related) for patch, related in zip(patches, contexts, strict=True)]
@@ -467,7 +585,7 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     def run(job):
         number, lens, user = job
         trace = trace_edge_cases and lens == "edge-cases"
-        call = _run_lens(model, lens, user, max_output_tokens, trace)
+        call = _run_lens(model, lens, user, max_output_tokens, trace, prioritize_impact)
         indexed = locations[number - 1]
         checks = {
             finding["key"]: patch_location_status(indexed, finding["file"], finding["line"])
@@ -478,8 +596,13 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as workers:
         calls = list(workers.map(run, jobs))
     findings = [finding for call in calls for finding in call["findings"]]
+    if prioritize_impact:
+        rank = {"high": 0, "mid": 1, "low": 2}
+        findings.sort(key=lambda finding: rank[finding["severity"]])
+        verified_regressions.sort(key=lambda item: "impact" not in item)
     return {
         "status": "complete" if all(call["status"] == "complete" for call in calls) else "degraded",
+        **({"verified_regressions": verified_regressions} if evidence is not None else {}),
         "model": model.name, "prompt_version": PROMPT_VERSION,
         "patch_sha256": patch_sha256,
         "context_sha256": sha256(full_context.encode()).hexdigest(),
@@ -489,4 +612,11 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         **({"checks": check_results} if check_results is not None else {}),
         **({"trace_edge_cases": True} if trace_edge_cases else {}),
         **({"observations": observation_metadata} if observation_metadata is not None else {}),
+        **({"prioritize_impact": True} if prioritize_impact else {}),
+        **({"evidence": {
+            "bundle_sha256": sha256(evidence.model_dump_json().encode()).hexdigest(),
+            "repository": evidence.repository, "base_revision": evidence.base_revision,
+            "head_revision": evidence.head_revision, "source_count": len(sources),
+            "units": [len(sources_for_patch(patch)) for patch in patches],
+        }} if evidence is not None else {}),
     }

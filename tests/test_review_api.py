@@ -1,6 +1,7 @@
 import json
 from hashlib import sha256
 from io import StringIO
+import subprocess
 
 import httpx
 import pytest
@@ -8,7 +9,7 @@ import pytest
 from marshal_core import cli
 from marshal_core.review_api import (
     OBSERVATION_CHECK_POLICY, OBSERVATION_CONTEXT, ChatCompletionsModel,
-    ReviewObservations, review_patch,
+    ReviewEvidenceBundle, ReviewObservations, review_patch,
 )
 from marshal_core.review_checks import (
     CheckEvidence, JUnitBaseNotApplicable, compare_checks, junit_check_evidence,
@@ -76,6 +77,102 @@ def test_limits_fail_before_calling_provider():
         model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
         with pytest.raises(ValueError, match="character limit"):
             review_patch(PATCH, model, max_input_chars=20)
+
+
+def test_review_bundle_routes_pinned_dependency_and_runtime_evidence(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MARSHAL_API_KEY", "test-key")
+    monkeypatch.setenv("MARSHAL_MODEL", "test-model")
+    monkeypatch.setenv("MARSHAL_API_BASE_URL", "https://review.example/v1")
+    other = PATCH.replace("demo.py", "other.py")
+    patch = tmp_path / "change.diff"
+    patch.write_text(PATCH + other)
+    evidence = tmp_path / "evidence.json"
+    text = "def build(): pass"
+    payload = {
+        "repository": "org/repo", "patch_sha256": sha256(patch.read_bytes()).hexdigest(),
+        "base_revision": "old", "head_revision": "new",
+        "sources": [{"repository": "org/dependency", "revision": "v1", "role": "dependency",
+                     "path": "loader.py", "start_line": 11, "sha256": sha256(text.encode()).hexdigest(),
+                     "text": text, "paths": ["demo.py"]}],
+        "observations": [{"input": {"start": True}, "base": "started", "head": "failed",
+                          "environment": {"backend": "cpu"}, "paths": ["demo.py"]}],
+    }
+    evidence.write_text(json.dumps(payload))
+
+    def post(url, **request):
+        prompt, data = request["json"]["messages"]
+        assert "Prioritize supported failures" in prompt["content"]
+        unit = json.loads(data["content"])
+        if "other.py" in unit["patch"]:
+            assert unit["related_source"] == ""
+            response = reply([])
+        else:
+            assert "org/dependency@v1/loader.py:11" in unit["related_source"]
+            assert '"environment": {"backend": "cpu"}' in unit["related_source"]
+            response = reply([FINDING, FINDING | {"title": "Startup failure", "severity": "high"}])
+        response.request = httpx.Request("POST", url)
+        return response
+
+    monkeypatch.setattr(httpx, "post", post)
+    assert cli.main(["review-api", str(patch), "--evidence-bundle", str(evidence),
+                     "--scope", "file", "--lens", "correctness", "--prioritize-impact"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["evidence"]["units"] == [1, 0]
+    assert [finding["severity"] for finding in result["findings"]] == ["high", "mid"]
+    payload["sources"][0]["text"] = "unverified replacement"
+    with pytest.raises(ValueError, match="SHA-256"):
+        ReviewEvidenceBundle.model_validate(payload)
+
+
+def test_review_evidence_from_local_repositories_keeps_verified_impact_without_model_findings(
+    tmp_path, monkeypatch, capsys,
+):
+    def checkout(name, content):
+        root = tmp_path / name
+        root.mkdir()
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        path = root / "source.py"
+        commits = []
+        for text in content:
+            path.write_text(text)
+            subprocess.run(["git", "-C", str(root), "add", "source.py"], check=True)
+            subprocess.run(["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                            "commit", "-qm", "snapshot"], check=True)
+            commits.append(subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip())
+        return commits
+
+    base, head = checkout("app", ["base\n", "head\n"])
+    dependency, = checkout("dep", ["first\nsecond\n"])
+    diff = tmp_path / "change.diff"
+    diff.write_text(PATCH)
+    manifest = tmp_path / "manifest.json"
+    fixtures = tmp_path / "fixtures.json"
+    manifest.write_text(json.dumps({
+        "repository": "org/app", "base_revision": base, "head_revision": head,
+        "checkouts": {"org/app": "app", "org/dep": "dep"},
+        "sources": [{"repository": "org/dep", "role": "dependency", "revision": dependency,
+                     "path": "source.py", "start_line": 2, "end_line": 2, "paths": ["demo.py"]}],
+    }))
+    fixtures.write_text(json.dumps({
+        "patch_sha256": sha256(diff.read_bytes()).hexdigest(), "base_revision": base, "head_revision": head,
+        "definition_sha256": "a" * 64,
+        "fixtures": [{"input": {"x": 0}, "paths": ["demo.py"],
+                      "environment": {"backend": "cpu"}, "impact": "workflow_blocked",
+                      "check": {"id": "cpu-run", "title": "CPU run must return a value", "expected": 1,
+                                "base": {"status": "observed", "value": 1},
+                                "head": {"status": "raised", "exception_type": "AttributeError"}}}],
+    }))
+    assert cli.main(["review-evidence", str(diff), str(manifest), "--value-fixtures", str(fixtures)]) == 0
+    bundle = ReviewEvidenceBundle.model_validate_json(capsys.readouterr().out)
+    assert bundle.sources[0].text == "second\n"
+    assert bundle.sources[0].revision == dependency
+    with httpx.Client(transport=httpx.MockTransport(lambda _: reply([]))) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        result = review_patch(PATCH, model, evidence=bundle, lenses=("correctness",), prioritize_impact=True)
+    assert result["findings"] == []
+    failure, = result["verified_regressions"]
+    assert failure["check_id"] == "cpu-run" and failure["impact"] == "workflow_blocked"
+    assert failure["environment"] == {"backend": "cpu"}
 
 
 def test_review_cli_sends_patch_bound_observations_and_records_provenance(

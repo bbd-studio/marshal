@@ -45,6 +45,8 @@ class ValueFixture(BaseModel):
     check: ValueCheck | ExceptionCheck | EquivalenceCheck | NumericRelationCheck
     paths: list[str] = Field(default_factory=list)
     verify: FixtureVerification | None = None
+    environment: dict[str, JsonValue] | None = None
+    impact: Literal["startup_blocked", "workflow_blocked", "data_loss", "wrong_result"] | None = None
 
 
 class ValueFixtureSet(BaseModel):
@@ -140,7 +142,8 @@ def build_value_fixture_evidence(
     incomparable = set(compare_checks(evidence.checks)["incomparable"])
     rows = [
         ReviewObservation(
-            input=fixture.input, paths=fixture.paths, check_id=fixture.check.id,
+            input=fixture.input, paths=fixture.paths, check_id=fixture.check.id, environment=fixture.environment,
+            impact=fixture.impact,
             base=_observed_payload(fixture.check.base), head=_observed_payload(fixture.check.head),
         )
         for fixture in fixtures.fixtures

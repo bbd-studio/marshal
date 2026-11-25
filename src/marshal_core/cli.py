@@ -269,7 +269,7 @@ def cmd_review_quorum(a) -> int:
 
 
 def cmd_review_api(a) -> int:
-    from marshal_core.review_api import LENSES, ChatCompletionsModel, ReviewObservations, review_patch
+    from marshal_core.review_api import LENSES, ChatCompletionsModel, ReviewEvidenceBundle, ReviewObservations, review_patch
     from marshal_core.review_checks import CheckEvidence
 
     name = a.model or os.environ.get("MARSHAL_MODEL")
@@ -291,14 +291,27 @@ def cmd_review_api(a) -> int:
         fixture_checks, observations = build_value_fixture_evidence(patch, fixtures)
         reports.append(fixture_checks)
     checks = reports[0] if len(reports) == 1 else reports or None
+    evidence = ReviewEvidenceBundle.model_validate_json(Path(a.evidence_bundle).read_bytes()) if a.evidence_bundle else None
     result = review_patch(
         patch, ChatCompletionsModel(name, base_url, key, disable_thinking=a.disable_thinking),
         context=context, lenses=tuple(a.lens or LENSES), max_input_chars=a.max_input_chars,
         max_output_tokens=a.max_output_tokens, scope=a.scope, max_calls=a.max_calls, checks=checks,
         trace_edge_cases=a.trace_edge_cases, observations=observations,
+        evidence=evidence, prioritize_impact=a.prioritize_impact,
     )
     _emit(result)
     return 0 if result["status"] == "complete" else 2
+
+
+def cmd_review_evidence(a) -> int:
+    from marshal_core.review_evidence import ReviewEvidenceManifest, prepare_review_evidence
+    from marshal_core.review_value_fixtures import ValueFixtureSet
+
+    patch = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
+    path = Path(a.manifest)
+    manifest = ReviewEvidenceManifest.model_validate_json(path.read_bytes())
+    fixtures = ValueFixtureSet.model_validate_json(Path(a.value_fixtures).read_bytes()) if a.value_fixtures else None
+    return _emit(prepare_review_evidence(patch, manifest, fixtures=fixtures, directory=path.parent).model_dump())
 
 
 def cmd_checks_junit(a) -> int:
@@ -1252,6 +1265,7 @@ def build_parser() -> argparse.ArgumentParser:
     inputs = api.add_mutually_exclusive_group()
     inputs.add_argument("--observations", help="patch-bound JSON base/head observations to send to the model")
     inputs.add_argument("--value-fixtures", help="evaluate paired JSON fixtures and link their observations")
+    inputs.add_argument("--evidence-bundle", help="patch-bound JSON source, dependency and runtime evidence")
     api.add_argument("--checks", action="append", help="JSON base/head check comparisons; may be repeated")
     api.add_argument("--model", help="model ID (defaults to MARSHAL_MODEL)")
     api.add_argument("--base-url", help="Chat Completions base URL (defaults to MARSHAL_API_BASE_URL)")
@@ -1265,7 +1279,15 @@ def build_parser() -> argparse.ArgumentParser:
                      help="send enable_thinking=false to providers that support it")
     api.add_argument("--trace-edge-cases", action="store_true",
                      help="ask the edge-case lens for explicit base/head behavior comparisons")
+    api.add_argument("--prioritize-impact", action="store_true",
+                     help="prioritize high-impact functional failures")
     api.set_defaults(func=cmd_review_api)
+
+    evidence = sub.add_parser("review-evidence", help="assemble pinned source and runtime observations")
+    evidence.add_argument("diff", help="unified diff path or - for stdin")
+    evidence.add_argument("manifest", help="JSON manifest of local checkouts and source selections")
+    evidence.add_argument("--value-fixtures", help="patch-bound paired observations")
+    evidence.set_defaults(func=cmd_review_evidence)
 
     junit = sub.add_parser("checks-junit", help="build patch-bound evidence from paired JUnit reports")
     junit.add_argument("diff", help="unified diff path or - for stdin")

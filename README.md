@@ -153,6 +153,27 @@ Use `--scope file` to give each Git file diff its own review and `--max-calls` t
 number of model calls. The default reviews the whole patch together, so a lens can trace changes
 across files.
 
+Use `review-evidence` to assemble source from the patch repository and its
+dependencies alongside paired runtime observations. The manifest declares
+`repository`, `base_revision`, `head_revision`, and `checkouts`, a map from
+repository identifiers to local Git directories. Each `sources` entry supplies
+its `repository`, `role` (`base`, `head` or `dependency`), file `path`,
+and inclusive `start_line` and `end_line`. Add `revision` for a dependency
+and `paths` to associate the excerpt with changed files. The bundle records
+the resolved commit and content digest for each excerpt.
+
+```bash
+python -m marshal_core.cli review-evidence change.diff manifest.json --value-fixtures fixtures.json > evidence.json
+python -m marshal_core.cli review-api change.diff --evidence-bundle evidence.json --prioritize-impact
+```
+
+Fixtures can record an `environment` and an `impact` of `startup_blocked`,
+`workflow_blocked`, `data_loss` or `wrong_result`. The result includes
+`verified_regressions` for linked checks that pass on base and fail on head.
+Each entry retains its observed inputs and environment. The impact option
+prioritizes consequential fixtures and model findings, including when a
+model lens omits a verified check.
+
 Use `review-api change.diff --observations observations.json` to include local execution
 results in the model input. The file contains `patch_sha256` (SHA-256 of the supplied diff),
 `base_revision`, `head_revision`, and an `observations` array. Give each entry the same
