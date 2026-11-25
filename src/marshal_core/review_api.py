@@ -342,6 +342,26 @@ class OutputWriteCandidate(BaseModel):
         return value
 
 
+class RevisionAffinityCandidate(BaseModel):
+    """A loader call passes a reference declared for a different repository selector."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    anchor_path: str
+    line: int = Field(ge=1)
+    loader: str
+    repository_expression: str
+    revision_expression: str
+    revision_owner: str
+    expected_revision: str
+
+    @field_validator("anchor_path")
+    @classmethod
+    def validate_path(cls, value):
+        _validate_paths([value])
+        return value
+
+
 class ReviewEvidenceBundle(BaseModel):
     """Portable source and runtime evidence for a single patch."""
 
@@ -360,13 +380,14 @@ class ReviewEvidenceBundle(BaseModel):
     native_imports: list[NativeImportCandidate] | None = None
     versioned_imports: list[VersionedImportCandidate] | None = None
     output_writes: list[OutputWriteCandidate] | None = None
+    revision_affinity: list[RevisionAffinityCandidate] | None = None
 
     @model_validator(mode="after")
     def validate_provenance(self):
         if self.base_revision == self.head_revision:
             raise ValueError("evidence requires distinct base and head revisions")
         scans = (self.removed_imports, self.call_candidates, self.launch_candidates,
-                 self.native_imports, self.versioned_imports, self.output_writes)
+                 self.native_imports, self.versioned_imports, self.output_writes, self.revision_affinity)
         if not (self.sources or self.observations) and all(scan is None for scan in scans):
             raise ValueError("evidence must contain source excerpts, observations or a compatibility scan")
         revisions = {"base": self.base_revision, "head": self.head_revision}
@@ -397,6 +418,8 @@ class ReviewEvidenceBundle(BaseModel):
             data.pop("versioned_imports", None)
         if self.output_writes is None:
             data.pop("output_writes", None)
+        if self.revision_affinity is None:
+            data.pop("revision_affinity", None)
         return data
 
 
@@ -683,6 +706,7 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     native_imports = (evidence.native_imports or []) if evidence is not None else []
     versioned_imports = (evidence.versioned_imports or []) if evidence is not None else []
     output_writes = (evidence.output_writes or []) if evidence is not None else []
+    revision_affinity = (evidence.revision_affinity or []) if evidence is not None else []
     if evidence is not None:
         if evidence.patch_sha256 != patch_sha256:
             raise ValueError("the evidence bundle refers to a different patch")
@@ -763,12 +787,20 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     launch_tags = {item.anchor_path for item in launch_candidates}
     candidate_tags = (removed_tags | call_tags | launch_tags | {item.anchor_path for item in native_imports}
                       | {item.anchor_path for item in versioned_imports}
-                      | {item.anchor_path for item in output_writes})
+                      | {item.anchor_path for item in output_writes}
+                      | {item.anchor_path for item in revision_affinity})
     if unknown := candidate_tags - patch_file_paths(diff):
         raise ValueError(f"compatibility candidate anchors are absent from the patch: {', '.join(sorted(unknown))}")
 
-    def render_context(rows, excerpts, imports, calls, launches, native, versioned, writes):
+    def render_context(rows, excerpts, imports, calls, launches, native, versioned, writes, revisions):
         blocks = [context] if context else []
+        if revisions:
+            blocks.append(
+                "Repository-scoped revision candidates. A changed loader pairs its repository "
+                "with a reference owned by a different repository selector. Verify how these "
+                "selectors can differ and the effect on the selected loader.\n"
+                + json.dumps([item.model_dump() for item in revisions]),
+            )
         if writes:
             blocks.append(
                 "Pinned output-buffer candidates. A new write uses a result whose dependency "
@@ -843,13 +875,14 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         native = [item for item in native_imports if item.anchor_path in paths]
         versioned = [item for item in versioned_imports if item.anchor_path in paths]
         writes = [item for item in output_writes if item.anchor_path in paths]
+        revisions = [item for item in revision_affinity if item.anchor_path in paths]
         return render_context(
-            rows_for_patch(patch), sources_for_patch(patch), imports, calls, launches, native, versioned, writes,
+            rows_for_patch(patch), sources_for_patch(patch), imports, calls, launches, native, versioned, writes, revisions,
         )
 
     full_context = render_context(
         [row for _, row in observation_rows], sources, removed_imports, call_candidates, launch_candidates,
-        native_imports, versioned_imports, output_writes,
+        native_imports, versioned_imports, output_writes, revision_affinity,
     )
     if scope == "patch":
         patches = [diff]
@@ -911,6 +944,8 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
            if evidence is not None and evidence.versioned_imports is not None else {}),
         **({"output_write_candidates": [item.model_dump() for item in output_writes]}
            if evidence is not None and evidence.output_writes is not None else {}),
+        **({"revision_affinity_candidates": [item.model_dump() for item in revision_affinity]}
+           if evidence is not None and evidence.revision_affinity is not None else {}),
         "model": model.name, "prompt_version": PROMPT_VERSION,
         "patch_sha256": patch_sha256,
         "context_sha256": sha256(full_context.encode()).hexdigest(),

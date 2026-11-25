@@ -227,6 +227,15 @@ Python files, and attaches the producer, write site and dependency
 excerpts. Pair these candidates with runtime fixtures for the relevant
 input types and dependency versions.
 
+Use `revision_affinity` to check explicit revision arguments to artifact
+loaders. Each rule declares the Python `path` and `loader`, the repository
+and revision argument names or positions, and a `revisions_by_repository`
+map between the repository selectors and their revision selectors. The
+scan identifies a changed call using another declared repository's
+revision. Add source excerpts for selectors implemented in other files,
+and runtime fixtures with separate repository revisions to verify the
+effect on the loader.
+
 Set `"import_removals": {}` on a manifest to look for required Python imports
 of removed modules. This checks callers of files deleted by the patch and
 new imports of module paths present in earlier Git history. Use

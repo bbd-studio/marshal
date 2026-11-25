@@ -21,6 +21,7 @@ from marshal_core.review_launch_context import LaunchCompatibilitySpec, discover
 from marshal_core.review_launch_values import HelmDurationSpec, discover_helm_duration_conflicts
 from marshal_core.review_native_imports import NativeImportSpec, discover_native_imports
 from marshal_core.review_output_contracts import OutputWriteSpec, discover_output_writes
+from marshal_core.review_revision_affinity import RevisionAffinitySpec, discover_revision_affinity
 from marshal_core.review_value_fixtures import ValueFixtureSet, build_value_fixture_evidence
 
 
@@ -63,6 +64,7 @@ class ReviewEvidenceManifest(BaseModel):
     dependency_import_compatibility: DependencyImportSpec | None = None
     requirement_import_compatibility: RequirementImportSpec | None = None
     readonly_output_compatibility: OutputWriteSpec | None = None
+    revision_affinity: RevisionAffinitySpec | None = None
 
 
 def _git(checkout: Path, *args: str, allow_no_match: bool = False) -> str:
@@ -226,6 +228,13 @@ def prepare_review_evidence(
         )
         sources.extend(excerpts)
 
+    revision_affinity = None
+    if (affinity := manifest.revision_affinity) is not None:
+        revision_affinity, excerpts = discover_revision_affinity(
+            patch, manifest.repository, pair["base"], pair["head"], affinity, tracked=tracked, read=read,
+        )
+        sources.extend(excerpts)
+
     checks, observations = [], []
     if fixtures is not None:
         if (fixtures.base_revision, fixtures.head_revision) != (pair["base"], pair["head"]):
@@ -239,5 +248,5 @@ def prepare_review_evidence(
         base_revision=pair["base"], head_revision=pair["head"], sources=sources,
         observations=observations, checks=checks, removed_imports=removed_imports, call_candidates=call_candidates,
         launch_candidates=launch_candidates, native_imports=native_imports, versioned_imports=versioned_imports,
-        output_writes=output_writes,
+        output_writes=output_writes, revision_affinity=revision_affinity,
     )
