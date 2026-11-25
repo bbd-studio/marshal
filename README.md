@@ -162,6 +162,21 @@ and inclusive `start_line` and `end_line`. Add `revision` for a dependency
 and `paths` to associate the excerpt with changed files. The bundle records
 the resolved commit and content digest for each excerpt.
 
+Set `import_trace` on the manifest to collect Python import context from
+changed import statements. Supply `anchors` such as an operator name from a
+traceback. Optional `conditions` map Python guard expressions to observed
+Boolean values for the environment, and `dependency_revisions` pins additional
+repositories listed in `checkouts`. For example:
+
+```json
+{"anchors":["torch.ops._C.rms_norm_static_fp8_quant"],"conditions":{"current_platform.is_rocm()":false}}
+```
+
+The tracer reads tracked Python at the selected commits and follows standard
+imports and package initializers. Keep the selected commits' Python blobs
+available in the local checkouts. Use the paired runtime results to verify
+the failure under the intended conditions.
+
 ```bash
 python -m marshal_core.cli review-evidence change.diff manifest.json --value-fixtures fixtures.json > evidence.json
 python -m marshal_core.cli review-api change.diff --evidence-bundle evidence.json --prioritize-impact

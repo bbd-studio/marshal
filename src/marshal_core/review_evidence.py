@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from marshal_core.review_api import ReviewEvidenceBundle, ReviewSourceExcerpt, _validate_paths
+from marshal_core.review_import_context import ImportTraceSpec, discover_import_context
 from marshal_core.review_value_fixtures import ValueFixtureSet, build_value_fixture_evidence
 
 
@@ -42,15 +43,20 @@ class ReviewEvidenceManifest(BaseModel):
     head_revision: str = Field(pattern=r"^\S+$")
     checkouts: dict[str, str]
     sources: list[SourceSelection] = Field(default_factory=list)
+    import_trace: ImportTraceSpec | None = None
 
 
-def _git(checkout: Path, *args: str) -> str:
+def _git(checkout: Path, *args: str, allow_no_match: bool = False) -> str:
     try:
         result = subprocess.run(
             ["git", "-C", str(checkout), *args],
             check=True, capture_output=True, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
         )
     except subprocess.CalledProcessError as error:
+        if allow_no_match and error.returncode == 1:
+            return ""
+        if b"lazy fetching disabled" in error.stderr:
+            raise ValueError(f"pinned Git source objects are missing in {checkout}") from error
         raise ValueError(f"cannot read {args[0]} from local checkout {checkout}") from error
     return result.stdout.decode()
 
@@ -91,6 +97,27 @@ def prepare_review_evidence(
         sources.append(ReviewSourceExcerpt(
             repository=request.repository, revision=revision, role=request.role, path=request.path,
             start_line=request.start_line, text=text, sha256=sha256(text.encode()).hexdigest(), paths=request.paths,
+        ))
+    if manifest.import_trace is not None:
+        spec = manifest.import_trace
+        if manifest.repository in spec.dependency_revisions:
+            raise ValueError("the patch repository is already included in import tracing")
+        dependencies = {repo: commit(repo, ref) for repo, ref in spec.dependency_revisions.items()}
+
+        def tracked(repo, revision):
+            return _git(checkout(repo), "ls-tree", "-r", "--name-only", "-z", revision).split("\0")
+
+        def read(repo, revision, source_path):
+            return _git(checkout(repo), "show", f"{revision}:{source_path}")
+
+        def search(repo, revision, terms):
+            patterns = [arg for term in terms for arg in ("-e", term)]
+            matches = _git(checkout(repo), "grep", "-l", "-z", "-F", *patterns, revision, "--", "*.py",
+                           allow_no_match=True)
+            return [match.removeprefix(f"{revision}:") for match in matches.split("\0") if match]
+
+        sources.extend(discover_import_context(
+            patch, manifest.repository, pair["head"], dependencies, spec, tracked=tracked, read=read, search=search,
         ))
 
     checks, observations = [], []
