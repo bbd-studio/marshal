@@ -134,17 +134,23 @@ def review_git(
             return None
         start = max(1, line - 8)
         text = "".join(snapshot[start - 1:line + 15])[:3000]
-        cost = len(text) + len(path) + 100
-        if text and source_chars + cost <= limit and not any(
+        if not any(
             item.role == side and item.path == path
             and item.start_line <= line < item.start_line + len(item.text.splitlines())
             for item in sources
         ):
-            sources.append(ReviewSourceExcerpt(
-                repository=repository, revision=revisions[side], role=side,
-                path=path, start_line=start, text=text, sha256=sha256(text.encode()).hexdigest(),
-            ))
-            source_chars += cost
+            remaining = limit - source_chars - len(path) - 100
+            for before, after in ((8, 15), (4, 7), (2, 3), (0, 0)):
+                excerpt_start = max(1, line - before)
+                excerpt = "".join(snapshot[excerpt_start - 1:line + after])[:3000]
+                if not excerpt or len(excerpt) > remaining:
+                    continue
+                sources.append(ReviewSourceExcerpt(
+                    repository=repository, revision=revisions[side], role=side,
+                    path=path, start_line=excerpt_start, text=excerpt, sha256=sha256(excerpt.encode()).hexdigest(),
+                ))
+                source_chars += len(excerpt) + len(path) + 100
+                break
         return {"start_line": start, "text": text}
 
     if dependencies and source_limit >= 500:

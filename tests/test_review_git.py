@@ -3,6 +3,7 @@ import subprocess
 
 import marshal_core.review_git as git_review
 from marshal_core.review_git import review_git
+from marshal_core.review_patch_units import review_input
 
 
 def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path, monkeypatch):
@@ -108,3 +109,37 @@ def test_review_git_infers_build_pins_for_a_changed_import(tmp_path):
     row, = report["versioned_import_candidates"]
     assert (row["profile"], row["member"], row["version"]) == ("engine/cpu", "Fast", "v1.0")
     assert row["present_members"] == ["Stable"]
+
+
+def test_search_attaches_a_smaller_excerpt_when_context_is_tight(tmp_path):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True)
+
+    git("init", "-q")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.test")
+    (tmp_path / "support.txt").write_text(("other detail " * 15 + "\n") * 12 + "release resource\n"
+                                          + ("other detail " * 15 + "\n") * 12)
+    changed = tmp_path / "example.txt"
+    changed.write_text("before\n")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    changed.write_text("after\n")
+    git("commit", "-qam", "head")
+    patch = git("diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD^", "HEAD", "--")
+
+    class Model:
+        name = "test"
+
+        def complete(self, system, user, max_tokens):
+            if "requests array" in system:
+                return '{"requests":[{"kind":"search","term":"release resource"}]}', {}
+            assert "support.txt:13" in user
+            assert "Pinned head source" in user
+            assert "other detail" not in user
+            return '{"findings":[]}', {}
+
+    report = review_git(tmp_path, "HEAD^", "HEAD", Model(), max_calls=2,
+                        max_input_chars=len(review_input(patch, "")) + 1500)
+    assert report["status"] == "complete"
+    assert report["investigation"]["source_count"] == 1
