@@ -731,7 +731,9 @@ Use `--call-argument-inputs base.py` to plan examples for changed arguments.
 It compares the same bound values and arithmetic as assignment planning. For
 a unique call with matching argument slots, it prioritizes inputs that change
 multiple slots together. It also matches single changed arguments using their
-unchanged neighbors. Use `--call-signatures signatures.json` to align positional
+unchanged neighbors. It can follow preceding function-body assignments to
+locals with a single write. Explicitly bound inputs take precedence over
+assignment expansion. Use `--call-signatures signatures.json` to align positional
 and keyword arguments using a known signature, for example
 `{"adapter.send":["label","count"]}`. Supply signatures for callees whose listed
 parameters can be passed either positionally or by keyword. Calls with expanded

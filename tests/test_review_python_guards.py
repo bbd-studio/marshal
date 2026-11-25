@@ -268,6 +268,47 @@ def test_call_argument_inputs_use_explicit_signature_for_position_to_keyword(tmp
     assert json.loads(capsys.readouterr().out) == [{"label": "a", "count": "b"}]
 
 
+def test_call_argument_inputs_follow_local_values_into_the_outer_iterable():
+    from marshal_core.review_python_guards import python_call_argument_inputs
+
+    before = """
+def run(shape, chunk):
+    count = chunk
+    stop = count * chunk
+    return [item for item in fetch(stop)]
+"""
+    after = before.replace("count = chunk", "count = min(shape[0], chunk)")
+    fields = {"shape": "shape", "chunk": "chunk"}
+    domain = {"shape": [[3], [1], []], "chunk": [2]}
+    assert python_call_argument_inputs(before, after, "run", fields, domain) == [
+        {"shape": [1], "chunk": 2},
+    ]
+    assert python_call_argument_inputs(before, after, "run", {
+        **fields, "captured": "count",
+    }, {**domain, "captured": [1]}) == []
+    inner_before, inner_after = (
+        source.replace("[item for item in fetch(stop)]", "[fetch(item) for item in shape]")
+        for source in (before, after)
+    )
+    assert python_call_argument_inputs(inner_before, inner_after, "run", fields, domain) == []
+
+
+def test_call_argument_inputs_skip_conditional_and_reassigned_local_values():
+    from marshal_core.review_python_guards import python_call_argument_inputs
+
+    before = """
+def run(x, switch):
+    early = x
+    if switch:
+        early = x + 1
+        branch = x
+        branch_send(branch)
+    send(early)
+"""
+    after = before.replace("early = x\n", "early = x + 2\n").replace("branch = x", "branch = x + 2")
+    assert python_call_argument_inputs(before, after, "run", {"x": "x"}, {"x": [1, 2]}) == []
+
+
 def test_guard_inputs_cover_both_directions_and_guard_against_ambiguous_bodies():
     base = 'def choose(mode, tag):\n    if tag is not None and mode == "legacy": return 1\n'
     head = 'def choose(mode, tag):\n    if tag is not None and mode == "new": return 1\n'

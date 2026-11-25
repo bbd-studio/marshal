@@ -1,12 +1,14 @@
 """Suggest bounded input combinations for Python guards and local assignments."""
 
 import ast
-from collections import defaultdict
+from collections import Counter, defaultdict
+from copy import copy
 from itertools import product
 from math import isfinite, prod
 import operator
 
 from marshal_core.review_python_boundaries import (
+    _NESTED_SCOPES,
     _defined_names,
     _field_bindings,
     _find_function,
@@ -121,9 +123,88 @@ def _assignment_values(source, function):
     return assignments
 
 
-def _call_arguments(source, function, signatures):
+def _call_aliases(body, bindings):
+    nodes = [node for statement in body for node in ast.walk(statement)]
+    writes = Counter(node.id for node in nodes if isinstance(node, ast.Name)
+                     and isinstance(node.ctx, (ast.Store, ast.Del)))
+    excluded = set()
+    for node in nodes:
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            excluded.update(node.names)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            excluded.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                               ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+            excluded.add(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            excluded.add(node.rest)
+    aliases = {}
+    for statement in body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target = statement.targets[0]
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            target = statement.target
+        else:
+            continue
+        if (isinstance(target, ast.Name) and writes[target.id] == 1
+                and target.id not in excluded and target.id not in bindings):
+            aliases[target.id] = statement
+    return aliases
+
+
+class _CallAliasExpansion(ast.NodeTransformer):
+    def __init__(self, aliases, bindings):
+        self.aliases = aliases
+        self.bindings = bindings
+        self.remaining = 128
+
+    def visit(self, node):
+        self.remaining -= 1
+        if self.remaining < 0:
+            raise ValueError("call argument expansion exceeded its node limit")
+        if isinstance(node, _NESTED_SCOPES):
+            return node
+        if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)) and ast.unparse(node) in self.bindings:
+            return node
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            statement = self.aliases.get(node.id)
+            if statement and (statement.end_lineno, statement.end_col_offset) <= (node.lineno, node.col_offset):
+                return self.visit(statement.value)
+        return super().visit(node)
+
+    def generic_visit(self, node):
+        result = copy(node)
+        for name, value in ast.iter_fields(node):
+            if isinstance(value, ast.AST):
+                setattr(result, name, self.visit(value))
+            elif isinstance(value, list):
+                setattr(result, name, [self.visit(item) if isinstance(item, ast.AST) else item for item in value])
+        return result
+
+
+def _resolve_call_argument(value, aliases, bindings):
+    if not aliases:
+        return value
+    try:
+        return _CallAliasExpansion(aliases, bindings).visit(value)
+    except ValueError:
+        return value
+
+
+def _call_site_nodes(statements):
+    for node in statements:
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # Python evaluates the first iterable in the surrounding scope.
+            yield from _call_site_nodes((node.generators[0].iter,))
+        elif not isinstance(node, _NESTED_SCOPES):
+            yield node
+            yield from _call_site_nodes(ast.iter_child_nodes(node))
+
+
+def _call_arguments(source, function, signatures, bindings):
     body = _find_function(_parse(source), function).body
-    for node in _nodes(body):
+    aliases = _call_aliases(body, bindings) if bindings else {}
+    for node in _call_site_nodes(body):
         if not isinstance(node, ast.Call):
             continue
         if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
@@ -145,23 +226,25 @@ def _call_arguments(source, function, signatures):
             operands = [(name, by_name[name]) for name in names if name in by_name]
         else:
             operands = list(enumerate(node.args)) + keywords
-        yield callee, operands
+        resolved = [_resolve_call_argument(term, aliases, bindings) for _, term in operands]
+        yield callee, operands, resolved
 
 
-def _call_argument_values(source, function, signatures):
+def _call_argument_values(calls, *, resolved=False):
     arguments = defaultdict(list)
-    for callee, operands in _call_arguments(source, function, signatures):
-        for slot, value in operands:
+    for callee, operands, aliases in calls:
+        for index, (slot, value) in enumerate(operands):
             neighbors = tuple((key, ast.dump(term)) for key, term in operands if key != slot)
-            arguments[(callee, slot, neighbors)].append(value)
+            arguments[(callee, slot, neighbors)].append(aliases[index] if resolved else value)
     return arguments
 
 
-def _call_vectors(source, function, signatures):
-    calls = defaultdict(list)
-    for callee, operands in _call_arguments(source, function, signatures):
-        calls[(callee, tuple(slot for slot, _ in operands))].append([term for _, term in operands])
-    return calls
+def _call_vectors(calls, *, resolved=False):
+    by_slots = defaultdict(list)
+    for callee, operands, aliases in calls:
+        identity = callee, tuple(slot for slot, _ in operands)
+        by_slots[identity].append(aliases if resolved else [value for _, value in operands])
+    return by_slots
 
 
 def _call_signatures(signatures):
@@ -180,12 +263,7 @@ def _call_signatures(signatures):
     return signatures
 
 
-def _vector_input_changes(base_source, head_source, function, fields, domain, signatures, max_combinations):
-    values, expressions = _planning_domain(fields, domain, max_combinations, allow_calls=False)
-    base = _call_vectors(base_source, function, signatures)
-    head = _call_vectors(head_source, function, signatures)
-    old_shadowed = _assignment_shadowed(base_source, function)
-    new_shadowed = _assignment_shadowed(head_source, function)
+def _vector_input_changes(base, head, values, expressions, old_shadowed, new_shadowed):
     witnesses = []
     for identity, after_calls in head.items():
         if len(after_calls) != 1 or len(base.get(identity, ())) != 1:
@@ -229,6 +307,10 @@ def _operand(node, expressions):
     if len(names) == 1:
         field = names[0]
         return {field}, operator.itemgetter(field)
+    if isinstance(node, ast.Subscript) and type(index := _number(node.slice)) is int:
+        container = _operand(node.value, expressions)
+        if container is not None:
+            return container[0], lambda row: _indexed_value(container[1](row), index)
     if _literal(node):
         return set(), lambda _: node.value
     if (number := _number(node)) is not None:
@@ -239,6 +321,12 @@ def _operand(node, expressions):
         values = ast.literal_eval(node)
         return set(), lambda _: values
     return None
+
+
+def _indexed_value(container, index):
+    if type(container) not in (list, tuple, str) or not -len(container) <= index < len(container):
+        raise ValueError("expected an in-range index into a finite sequence")
+    return container[index]
 
 
 def _short_circuit(row, operands, stop_on_truthy):
@@ -400,9 +488,12 @@ def _changed_inputs(
 
     base = collect(base_source, function)
     head = collect(head_source, function)
-    if not guard:
-        base_shadowed = _assignment_shadowed(base_source, function)
-        head_shadowed = _assignment_shadowed(head_source, function)
+    base_shadowed = _assignment_shadowed(base_source, function) if not guard else ()
+    head_shadowed = _assignment_shadowed(head_source, function) if not guard else ()
+    return _matched_input_changes(base, head, values, expressions, base_shadowed, head_shadowed, guard=guard)
+
+
+def _matched_input_changes(base, head, values, expressions, base_shadowed, head_shadowed, *, guard):
     targets = {}
     for identity, after_nodes in head.items():
         before_nodes = base.get(identity, ())
@@ -625,12 +716,19 @@ def python_call_argument_inputs(
 ) -> list[dict[str, object]]:
     """Find nearby inputs that change the actual argument values of matched calls."""
     signatures = _call_signatures(signatures)
-    vectors = _vector_input_changes(
-        base_source, head_source, function, fields, domain, signatures, max_combinations,
-    )
-    single = _changed_inputs(
-        base_source, head_source, function, fields, domain,
-        collect=lambda source, symbol: _call_argument_values(source, symbol, signatures),
-        guard=False, max_combinations=max_combinations,
-    )
-    return list({_value_key(row): row for row in vectors + single}.values())
+    values, expressions = _planning_domain(fields, domain, max_combinations, allow_calls=False)
+    base, head = (list(_call_arguments(source, function, signatures, expressions))
+                  for source in (base_source, head_source))
+    old_shadowed, new_shadowed = (_assignment_shadowed(source, function) for source in (base_source, head_source))
+    witnesses = {}
+    for resolved in (False, True):
+        vectors = _vector_input_changes(
+            _call_vectors(base, resolved=resolved), _call_vectors(head, resolved=resolved),
+            values, expressions, old_shadowed, new_shadowed,
+        )
+        single = _matched_input_changes(
+            _call_argument_values(base, resolved=resolved), _call_argument_values(head, resolved=resolved),
+            values, expressions, old_shadowed, new_shadowed, guard=False,
+        )
+        witnesses.update((_value_key(row), row) for row in vectors + single)
+    return list(witnesses.values())
