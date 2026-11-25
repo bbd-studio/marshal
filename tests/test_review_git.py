@@ -42,7 +42,9 @@ def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path,
                 assert "print(compute(3))" not in user
                 return ('{"requests":[{"kind":"search","term":"compute"},'
                         '{"kind":"search","term":"compute","path":"caller.py"},'
-                        '{"kind":"search","term":"missing-symbol"},{"kind":"unknown"}]}'), {}
+                        '{"kind":"search","term":"missing-symbol"},{"kind":"unknown"}],'
+                        '"questions":[{"file":"api.py","line":2,"question":"Does a normal call now shift the value?"},'
+                        '{"file":"api.py","line":42,"question":"Should an absent line be ignored?"}]}'), {}
             if self.calls == 2:
                 assert "caller.py:1:from api import compute" in user
                 assert "caller.py:2:print(compute(3))" in user
@@ -51,6 +53,9 @@ def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path,
             assert "unchanged result path" in user
             assert "uncommitted replacement" not in user
             assert "source unavailable" in user
+            assert "Does a normal call now shift the value?" in user
+            assert "Should an absent line be ignored?" not in user
+            assert "An unsupported question is not a finding." in user
             return json.dumps({"findings": []}), {}
 
     model = Model()

@@ -17,6 +17,7 @@ from marshal_core.review_git_dependencies import (
 )
 from marshal_core.review_git_zero_flow import git_zero_flows
 from marshal_core.review_git_option_defaults import git_option_defaults
+from marshal_core.review_patch_locations import patch_locations
 from marshal_core.review_patch_units import review_input
 
 
@@ -33,7 +34,12 @@ _INVESTIGATE = (
     "Include a path on search to find multiple occurrences within one tracked file. "
     "Read returns a bounded excerpt. "
     "Request no more than eight lookups and avoid repeating previous requests. "
-    "Use an empty requests array when you have enough evidence."
+    "Use an empty requests array when you have enough evidence. "
+    'Add a "questions" array of up to three objects '
+    '{"file":"head/path","line":12,"question":"What should be verified?"}. '
+    "Use a head line shown in the patch and describe the ordinary execution path, the assumption that could fail, "
+    "and the impact to verify. Look for paths that report success without updating state, "
+    "and resource lifetimes on both successful and early exits."
 )
 _DEPENDENCIES = (
     'Use {"kind":"dependency_search","package":"name","ref":"available tag","term":"literal"} '
@@ -68,6 +74,14 @@ class _DependencySearch(BaseModel):
     term: str = Field(min_length=3, max_length=120, pattern=r"^[^\r\n\x00]+$")
 
 
+class _Question(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    file: str = Field(min_length=1, max_length=1024)
+    line: int = Field(ge=1, le=1_000_000)
+    question: str = Field(min_length=12, max_length=360, pattern=r"^[^\r\n\x00]+$")
+
+
 _REQUEST = TypeAdapter(_Search | _Read | _DependencySearch)
 
 
@@ -81,7 +95,14 @@ def _requests(reply):
             accepted.append(_REQUEST.validate_python(item))
         except ValidationError:
             rejected += 1
-    return accepted, rejected
+    questions = []
+    if isinstance(raw.get("questions"), list):
+        for item in raw["questions"][:3]:
+            try:
+                questions.append(_Question.model_validate(item))
+            except ValidationError:
+                continue
+    return accepted, rejected, questions
 
 
 def review_git(
@@ -126,6 +147,8 @@ def review_git(
     unavailable = []
     source_chars = 0
     catalog = {}
+    questions = {}
+    locations = patch_locations(patch)
 
     def attach_excerpt(side, path, line, *, limit):
         nonlocal source_chars
@@ -241,11 +264,14 @@ def review_git(
             investigated.append({"status": "error", "error": str(error), "usage": error.usage or {}})
             break
         try:
-            requests, rejected = _requests(reply)
+            requests, rejected, proposed_questions = _requests(reply)
         except ValueError:
             investigated.append({"status": "error", "error": "invalid investigation request", "usage": usage})
             continue
         investigated.append({"status": "complete", "usage": usage, "requests": len(requests), "rejected": rejected})
+        for proposal in proposed_questions:
+            if proposal.line in locations.get(proposal.file, {}):
+                questions[(proposal.file, proposal.line)] = proposal.model_dump()
         previous = len(history)
         for request in requests:
             identity = request.model_dump_json(exclude_none=True)
@@ -304,12 +330,24 @@ def review_git(
     ) if sources or versions else None
     context = json.dumps([row for row in history if "matches" in row or "status" in row], ensure_ascii=False)
     context = context if context != "[]" and len(context) <= source_limit else ""
-    result = review_patch(patch, model, context="\n\n".join(filter(None, (static_context, context))),
+    overview = "\n\n".join(filter(None, (static_context, context)))
+    carried_questions = []
+    for question in reversed(questions.values()):
+        trial = [*carried_questions, question]
+        guidance = ("Unverified questions from the investigation. Check the source and reachability. "
+                    "An unsupported question is not a finding.\n" + json.dumps(trial, ensure_ascii=False))
+        candidate = "\n\n".join(filter(None, (guidance, overview)))
+        if len(guidance) <= source_limit and len(review_input(patch, candidate)) + 2 * source_chars <= max_input_chars:
+            carried_questions = trial
+            context = candidate
+    result = review_patch(patch, model, context=context if carried_questions else overview,
                           evidence=evidence, lenses=("correctness",), max_calls=1,
                           max_input_chars=max_input_chars, max_output_tokens=max_output_tokens, prioritize_impact=True)
     result["investigation"] = {"base_revision": revisions["base"], "head_revision": revisions["head"],
                                "calls": investigated, "lookups": history, "source_count": len(sources),
                                "unavailable": unavailable}
+    if carried_questions:
+        result["investigation"]["questions"] = carried_questions
     if dependencies:
         result["investigation"]["dependency_releases_available"] = catalog
     if static_candidates:
