@@ -12,6 +12,7 @@ from marshal_core.review_api import ReviewEvidenceBundle, ReviewSourceExcerpt, _
 from marshal_core.review_import_context import (
     ImportRemovalSpec, ImportTraceSpec, discover_import_context, discover_removed_imports,
 )
+from marshal_core.review_import_exports import discover_removed_exports
 from marshal_core.review_value_fixtures import ValueFixtureSet, build_value_fixture_evidence
 
 
@@ -141,11 +142,20 @@ def prepare_review_evidence(
                 return commit(manifest.repository, f"{deletion}^"), source_path
             return None
 
+        pinned = dependencies(removal.dependency_revisions)
         removed_imports, excerpts = discover_removed_imports(
-            patch, manifest.repository, pair["base"], pair["head"], dependencies(removal.dependency_revisions),
+            patch, manifest.repository, pair["base"], pair["head"], pinned,
             removal, tracked=tracked, read=read, search=search, history=history,
         )
         sources.extend(excerpts)
+        remaining = removal.max_candidates - len(removed_imports)
+        if removal.include_exports and remaining:
+            members, excerpts = discover_removed_exports(
+                patch, manifest.repository, pair["base"], pair["head"], pinned,
+                removal.model_copy(update={"max_candidates": remaining}), tracked=tracked, read=read, search=search,
+            )
+            removed_imports.extend(members)
+            sources.extend(excerpts)
 
     checks, observations = [], []
     if fixtures is not None:

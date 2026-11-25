@@ -184,6 +184,12 @@ new imports of module paths present in earlier Git history. Use
 consume the removed module. Optional `conditions` select known environment
 branches.
 
+Set `import_removals.include_exports` to `true` to also compare named
+exports in changed Python providers. This follows explicit imports in the
+selected caller repositories and recognizes ordinary assignments,
+re-exports and supported literal lazy registries. An explicit import can
+still resolve a name that was removed from `__all__`.
+
 The bundle and review result retain these source-backed candidates alongside
 the original import line and former module revision. A paired runtime check
 can confirm whether an import actually fails. The scan focuses on explicit

@@ -146,11 +146,12 @@ class ReviewSourceExcerpt(BaseModel):
 
 
 class RemovedImportCandidate(BaseModel):
-    """An eager import of a module removed from the pinned source tree."""
+    """An eager import of a removed module or member in the pinned source."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     module: str = Field(min_length=1)
+    member: str | None = Field(default=None, min_length=1)
     removed_path: str
     former_revision: str = Field(pattern=r"^\S+$")
     anchor_path: str
@@ -165,6 +166,13 @@ class RemovedImportCandidate(BaseModel):
         _validate_paths([self.anchor_path])
         _validate_paths([self.caller_path])
         return self
+
+    @model_serializer(mode="wrap")
+    def omit_unused_member(self, handler):
+        data = handler(self)
+        if self.member is None:
+            data.pop("member", None)
+        return data
 
 
 class ReviewEvidenceBundle(BaseModel):
@@ -566,8 +574,8 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         if imports:
             data = [item.model_dump() for item in imports]
             blocks.append(
-                "Pinned source import candidates. A head caller references a previously tracked Python module "
-                "whose file is absent from head. Check runtime reachability and compatibility before "
+                "Pinned source import candidates. A caller references a Python module or member "
+                "that appears absent from the head snapshot. Check runtime reachability and compatibility before "
                 "reporting an import failure.\n" + json.dumps(data),
             )
         for source in excerpts:

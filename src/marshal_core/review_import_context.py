@@ -30,6 +30,7 @@ class ImportRemovalSpec(BaseModel):
     conditions: dict[str, bool] = Field(default_factory=dict)
     max_files: int = Field(default=240, ge=1, le=1000)
     max_candidates: int = Field(default=24, ge=1, le=100)
+    include_exports: bool = False
 
 
 @dataclass(frozen=True)
