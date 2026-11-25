@@ -270,8 +270,23 @@ class NativeImportCandidate(BaseModel):
         return self
 
 
+class PinnedImportSite(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    repository: str = Field(pattern=r"^\S+$")
+    revision: str = Field(pattern=r"^\S+$")
+    path: str
+    line: int = Field(ge=1)
+
+    @field_validator("path")
+    @classmethod
+    def validate_path(cls, value):
+        _validate_paths([value])
+        return value
+
+
 class VersionedImportCandidate(BaseModel):
-    """A new required import unavailable in a declared dependency profile."""
+    """A required import unavailable in a declared dependency version."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -286,6 +301,14 @@ class VersionedImportCandidate(BaseModel):
     config_line: int = Field(ge=1)
     anchor_path: str
     line: int = Field(ge=1)
+    consumer: PinnedImportSite | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_missing_consumer(self, handler):
+        data = handler(self)
+        if self.consumer is None:
+            data.pop("consumer", None)
+        return data
 
     @model_validator(mode="after")
     def validate_locations(self):
@@ -714,8 +737,8 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         blocks = [context] if context else []
         if versioned:
             blocks.append(
-                "Pinned dependency profile candidates. A required import is available in one pinned "
-                "dependency version and unavailable in the version configured for the named profile. "
+                "Pinned dependency import candidates. A required import is available in the prior "
+                "dependency pin or another build profile and unavailable in the affected version. "
                 "Confirm the import boundary and its operational impact.\n"
                 + json.dumps([item.model_dump() for item in versioned]),
             )

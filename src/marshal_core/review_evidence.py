@@ -10,7 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from marshal_core.review_api import ReviewEvidenceBundle, ReviewSourceExcerpt, _validate_paths
 from marshal_core.review_call_context import CallCompatibilitySpec, discover_call_compatibility
-from marshal_core.review_dependency_profiles import DependencyImportSpec, discover_dependency_imports
+from marshal_core.review_dependency_profiles import (
+    DependencyImportSpec, RequirementImportSpec, discover_dependency_imports, discover_requirement_imports,
+)
 from marshal_core.review_import_context import (
     ImportRemovalSpec, ImportTraceSpec, discover_import_context, discover_removed_imports,
 )
@@ -58,6 +60,7 @@ class ReviewEvidenceManifest(BaseModel):
     helm_duration_compatibility: HelmDurationSpec | None = None
     native_import_compatibility: NativeImportSpec | None = None
     dependency_import_compatibility: DependencyImportSpec | None = None
+    requirement_import_compatibility: RequirementImportSpec | None = None
 
 
 def _git(checkout: Path, *args: str, allow_no_match: bool = False) -> str:
@@ -203,6 +206,14 @@ def prepare_review_evidence(
             patch, manifest.repository, pair["base"], pair["head"], profiles,
             tracked=tracked, read=read, resolve=commit,
         )
+        sources.extend(excerpts)
+
+    if (requirements := manifest.requirement_import_compatibility) is not None:
+        rows, excerpts = discover_requirement_imports(
+            patch, manifest.repository, pair["base"], pair["head"], requirements,
+            tracked=tracked, read=read, resolve=commit,
+        )
+        versioned_imports = [*(versioned_imports or ()), *rows]
         sources.extend(excerpts)
 
     checks, observations = [], []

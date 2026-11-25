@@ -201,6 +201,16 @@ is absent from one pinned version's source and explicitly bound in another.
 The scan covers changed import lines and attaches the configuration and
 dependency source to each candidate.
 
+Use `requirement_import_compatibility` to check a dependency pin change in
+an existing pip requirements file. Supply `config_path`, the upgraded
+`distribution` and its Python `package` prefix, `dependency_repository`,
+and a `versions` map for the old and new pins. Each entry in `consumers`
+supplies its `distribution`, local `repository` identifier, a `revisions`
+map from pins to Git revisions, and Python `paths` to scan. The check
+requires unique, unconditional exact pins for both distributions and
+the same consumer pin on both sides. It anchors the candidate to the
+changed requirement and attaches the consumer import and provider source.
+
 Set `"import_removals": {}` on a manifest to look for required Python imports
 of removed modules. This checks callers of files deleted by the patch and
 new imports of module paths present in earlier Git history. Use
