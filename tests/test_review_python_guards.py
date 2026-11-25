@@ -378,6 +378,57 @@ def test_mapping_access_inputs_match_pop_with_default_and_ignore_stores(tmp_path
     assert json.loads(capsys.readouterr().out) == [{"payload": {"other": True}}]
 
 
+def test_new_guard_pairs_follow_filtered_reassignment_of_a_bound_parameter():
+    from marshal_core.review_python_guards import python_new_guard_pairs
+
+    before = "def first(rows):\n    return rows[0]\n"
+    after = """def first(rows):
+    rows = [item for item in rows if len(item["tokens"]) > 0]
+    if not rows:
+        raise ValueError("no tokens")
+    return rows[0]
+"""
+    retained = [{"tokens": [1]}]
+    removed = [{"tokens": []}]
+    assert python_new_guard_pairs(before, after, "first", {"batch": "rows"}, {
+        "batch": [retained, removed],
+    }) == [{"guard": "not rows", "reference": {"batch": retained}, "candidate": {"batch": removed}}]
+
+
+def test_guard_path_inputs_follow_a_changed_index_bound_from_a_local():
+    from marshal_core.review_python_guards import python_guard_path_inputs
+
+    before = """
+def select(values, idx):
+    allowed = idx <= len(values)
+    if bool(allowed):
+        return values[idx]
+"""
+    after = before.replace("<= len", "< len")
+    fields = {"items": "values", "index": "idx"}
+    values = {"items": [[3], [3, 4]], "index": [0, 1, 2]}
+    assert python_guard_path_inputs(before, after, "select", fields, values) == [
+        {"items": [3], "index": 1},
+    ]
+    assert python_guard_path_inputs(
+        "from custom import bool\n" + before, "from custom import bool\n" + after, "select", fields, values,
+    ) == []
+
+
+def test_guard_path_inputs_skip_reconstructing_a_mutated_container():
+    from marshal_core.review_python_guards import python_guard_path_inputs
+
+    before = """
+def select(extra):
+    values = extra
+    values.append(7)
+    if values:
+        return values[0]
+"""
+    after = before.replace("values = extra", "values = [1]")
+    assert python_guard_path_inputs(before, after, "select", {"value": "extra"}, {"value": [[2], []]}) == []
+
+
 def test_guard_inputs_cover_both_directions_and_guard_against_ambiguous_bodies():
     base = 'def choose(mode, tag):\n    if tag is not None and mode == "legacy": return 1\n'
     head = 'def choose(mode, tag):\n    if tag is not None and mode == "new": return 1\n'

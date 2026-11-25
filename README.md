@@ -701,9 +701,10 @@ targets and clear the retry request.
 
 Use `--guard-path-inputs base.py` with the same domain to account for enclosing
 `if` and `else` conditions. This can also find a guard whose body and own test
-stay the same but whose enclosing conditions change. Bind each condition to
-declared data. A bound zero-argument call represents a recorded value. The
-planner evaluates no application code. Run the actual callable to check earlier
+stay the same but whose enclosing conditions change. The planner can follow
+preceding local assignments into the condition. Bind the source inputs and
+recorded values used by those assignments. A bound zero-argument call represents
+a recorded value. The planner evaluates no application code. Run the actual callable to check earlier
 returns and other runtime dependencies. Python callers can use
 `python_guard_path_inputs`.
 
@@ -716,7 +717,9 @@ Python callers can use `python_changed_branch_inputs`.
 Use `--new-guard-pairs base.py` to plan two inputs for a new `if` path ending
 in `return` or `raise`. The `candidate` takes the exit and the `reference`
 bypasses it under the same enclosing conditions. The planner accounts for
-earlier exits it can evaluate and chooses a nearby bypass. Verify the actual
+earlier exits it can evaluate and chooses a nearby bypass. It can also
+track a bound input through a simple filtering list comprehension, such as a
+batch becoming empty after filtering. Verify the actual
 callable, including any earlier exit or side effect outside the bound predicates.
 Python callers can use `python_new_guard_pairs`.
 

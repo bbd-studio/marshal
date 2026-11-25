@@ -32,6 +32,10 @@ _ARITHMETIC = {
 }
 _EXTREMA = {"min": min, "max": max}
 _MAX_ALIAS_NODES = 128
+_MUTATING_METHODS = {
+    "add", "append", "clear", "difference_update", "discard", "extend", "insert", "intersection_update",
+    "pop", "popitem", "remove", "reverse", "setdefault", "sort", "symmetric_difference_update", "update",
+}
 
 
 def _bounded_power(base, exponent):
@@ -48,21 +52,38 @@ def _guard_bodies(source, function):
     return guards
 
 
-def _guard_paths(source, function):
+def _if_sites(body, aliases, names, bindings, *, stop_at_exit=False):
+    aliases = aliases.copy()
+    for node in body:
+        if stop_at_exit and isinstance(node, (ast.Return, ast.Raise)):
+            break
+        if isinstance(node, ast.If):
+            yield node, _resolve_aliases(node.test, aliases, bindings), aliases
+        if names:
+            _update_aliases(node, aliases, names, bindings)
+
+
+def _guard_alias_names(target, bindings):
+    if not bindings:
+        return ()
+    return _alias_names(target.body, bindings.keys() - _parameters(target))
+
+
+def _guard_paths(source, function, bindings=()):
     guards = defaultdict(list)
+    target = _find_function(_parse(source), function)
+    names = _guard_alias_names(target, bindings)
 
-    def visit(body, enclosing):
-        for node in body:
-            if not isinstance(node, ast.If):
-                continue
+    def visit(body, enclosing, aliases):
+        for node, test, current in _if_sites(body, aliases, names, bindings):
             identity = tuple(ast.dump(statement) for statement in node.body)
-            taken = (*enclosing, node.test)
-            effective = ast.BoolOp(op=ast.And(), values=list(taken)) if enclosing else node.test
+            taken = (*enclosing, test)
+            effective = ast.BoolOp(op=ast.And(), values=list(taken)) if enclosing else test
             guards[identity].append(effective)
-            visit(node.body, taken)
-            visit(node.orelse, (*enclosing, ast.UnaryOp(op=ast.Not(), operand=node.test)))
+            visit(node.body, taken, current)
+            visit(node.orelse, (*enclosing, ast.UnaryOp(op=ast.Not(), operand=test)), current)
 
-    visit(_find_function(_parse(source), function).body, ())
+    visit(target.body, (), {})
     return guards
 
 
@@ -90,29 +111,27 @@ def _branch_effects(source, function):
     return branches
 
 
-def _exit_guard_sites(source, function):
+def _exit_guard_sites(source, function, bindings=()):
     sites = defaultdict(list)
+    target = _find_function(_parse(source), function)
+    names = _guard_alias_names(target, bindings)
 
-    def visit(body, enclosing, earlier):
+    def visit(body, enclosing, original, earlier, aliases):
         prior_tests = list(earlier)
-        for node in body:
-            if isinstance(node, (ast.Return, ast.Raise)):
-                break
-            if not isinstance(node, ast.If):
-                continue
-            path = (*enclosing, node.test)
-            opposite = ast.UnaryOp(op=ast.Not(), operand=node.test)
-            key = tuple(ast.dump(test) for test in path)
+        for node, test, current in _if_sites(body, aliases, names, bindings, stop_at_exit=True):
+            key = (*original, ast.dump(node.test))
+            opposite = ast.UnaryOp(op=ast.Not(), operand=test)
             exits = isinstance(node.body[-1], (ast.Return, ast.Raise))
-            sites[key].append((enclosing, tuple(prior_tests), node.test, exits))
-            visit(node.body, path, prior_tests)
-            visit(node.orelse, (*enclosing, opposite), prior_tests)
+            sites[key].append((enclosing, tuple(prior_tests), test, exits))
+            visit(node.body, (*enclosing, test), key, prior_tests, current)
+            other_key = (*original, ast.dump(ast.UnaryOp(op=ast.Not(), operand=node.test)))
+            visit(node.orelse, (*enclosing, opposite), other_key, prior_tests, current)
             if exits:
-                prior_tests.append(node.test)
+                prior_tests.append(test)
             if node.orelse and isinstance(node.orelse[-1], (ast.Return, ast.Raise)):
                 prior_tests.append(opposite)
 
-    visit(_find_function(_parse(source), function).body, (), ())
+    visit(target.body, (), (), (), {})
     return sites
 
 
@@ -161,6 +180,18 @@ def _alias_writes(body):
                 yield from _alias_writes(branch)
 
 
+def _mutation_owner(node):
+    if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        owner = node.value
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATING_METHODS:
+        owner = node.func.value
+    else:
+        return None
+    while isinstance(owner, (ast.Attribute, ast.Subscript)):
+        owner = owner.value
+    return owner.id if isinstance(owner, ast.Name) else None
+
+
 def _alias_names(body, bindings):
     nodes = [node for statement in body for node in ast.walk(statement)]
     writes = Counter(node.id for node in nodes if isinstance(node, ast.Name)
@@ -176,11 +207,13 @@ def _alias_names(body, bindings):
             excluded.add(node.name)
         elif isinstance(node, ast.MatchMapping):
             excluded.add(node.rest)
+        elif (owner := _mutation_owner(node)) is not None:
+            excluded.add(owner)
     return {name for name, count in Counter(_alias_writes(body)).items()
             if writes[name] == count and name not in excluded and name not in bindings}
 
 
-class _CallAliasExpansion(ast.NodeTransformer):
+class _AliasExpansion(ast.NodeTransformer):
     def __init__(self, aliases, bindings):
         self.aliases = aliases
         self.bindings = bindings
@@ -192,14 +225,14 @@ class _CallAliasExpansion(ast.NodeTransformer):
             raise ValueError("call argument expansion exceeded its node limit")
         if isinstance(node, _NESTED_SCOPES):
             return node
-        if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)) and ast.unparse(node) in self.bindings:
-            return node
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             if (value := self.aliases.get(node.id)) is not None:
                 self.remaining -= sum(1 for _ in islice(ast.walk(value), self.remaining + 1)) - 1
                 if self.remaining < 0:
                     raise ValueError("call argument expansion exceeded its node limit")
                 return value
+        if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)) and ast.unparse(node) in self.bindings:
+            return node
         return super().visit(node)
 
     def generic_visit(self, node):
@@ -212,28 +245,28 @@ class _CallAliasExpansion(ast.NodeTransformer):
         return result
 
 
-def _resolve_call_argument(value, aliases, bindings):
+def _resolve_aliases(value, aliases, bindings):
     if not aliases:
         return value
     try:
-        return _CallAliasExpansion(aliases, bindings).visit(value)
+        return _AliasExpansion(aliases, bindings).visit(value)
     except ValueError:
         return value
 
 
-def _update_call_aliases(statement, aliases, names, bindings):
+def _update_aliases(statement, aliases, names, bindings):
     if assignment := _local_assignment(statement):
         name, value = assignment
         if name in names:
-            aliases[name] = _resolve_call_argument(value, aliases, bindings)
+            aliases[name] = _resolve_aliases(value, aliases, bindings)
         return
     if not (branches := _alias_branches(statement)):
         return
     paths = [aliases.copy(), aliases.copy()]
     for body, path in zip(branches, paths, strict=True):
         for item in body:
-            _update_call_aliases(item, path, names, bindings)
-    test = _resolve_call_argument(statement.test, aliases, bindings)
+            _update_aliases(item, path, names, bindings)
+    test = _resolve_aliases(statement.test, aliases, bindings)
     yes, no = paths
     for name in dict.fromkeys((*yes, *no)):
         taken, skipped = yes.get(name), no.get(name)
@@ -267,7 +300,7 @@ def _calls_with_aliases(body, bindings):
             if isinstance(node, ast.Call):
                 yield node, aliases
         if names:
-            _update_call_aliases(statement, aliases, names, bindings)
+            _update_aliases(statement, aliases, names, bindings)
 
 
 def _call_arguments(source, function, signatures, bindings):
@@ -292,7 +325,7 @@ def _call_arguments(source, function, signatures, bindings):
             operands = [(name, by_name[name]) for name in names if name in by_name]
         else:
             operands = list(enumerate(node.args)) + keywords
-        resolved = [_resolve_call_argument(term, aliases, bindings) for _, term in operands]
+        resolved = [_resolve_aliases(term, aliases, bindings) for _, term in operands]
         yield callee, operands, resolved
 
 
@@ -373,10 +406,12 @@ def _operand(node, expressions):
     if len(names) == 1:
         field = names[0]
         return {field}, operator.itemgetter(field)
-    if isinstance(node, ast.Subscript) and type(index := _number(node.slice)) is int:
-        container = _operand(node.value, expressions)
-        if container is not None:
-            return container[0], lambda row: _indexed_value(container[1](row), index)
+    if isinstance(node, ast.Subscript):
+        index = node.slice.value if isinstance(node.slice, ast.Constant) else _number(node.slice)
+        if type(index) in (int, str):
+            container = _operand(node.value, expressions)
+            if container is not None:
+                return container[0], lambda row: _indexed_value(container[1](row), index)
     if _literal(node):
         return set(), lambda _: node.value
     if (number := _number(node)) is not None:
@@ -390,6 +425,10 @@ def _operand(node, expressions):
 
 
 def _indexed_value(container, index):
+    if isinstance(index, str):
+        if type(container) is not dict or index not in container:
+            raise ValueError("expected a present key in a finite mapping")
+        return container[index]
     if type(container) not in (list, tuple, str) or not -len(container) <= index < len(container):
         raise ValueError("expected an in-range index into a finite sequence")
     return container[index]
@@ -425,7 +464,7 @@ def _arithmetic_operation(node, shadowed):
 
 def _numeric_expression(node, expressions, shadowed):
     if isinstance(node, ast.IfExp):
-        condition = _expression(node.test, expressions)
+        condition = _expression(node.test, expressions, shadowed)
         left = _numeric_expression(node.body, expressions, shadowed)
         right = _numeric_expression(node.orelse, expressions, shadowed)
         if condition is None or left is None or right is None:
@@ -451,22 +490,63 @@ def _numeric_expression(node, expressions, shadowed):
 def _assignment_expression(node, expressions, shadowed):
     if _arithmetic_operation(node, shadowed) is not None:
         return _numeric_expression(node, expressions, shadowed)
-    expression = _expression(node, expressions)
+    expression = _expression(node, expressions, shadowed)
     if expression is None and isinstance(node, ast.IfExp):
         return _numeric_expression(node, expressions, shadowed)
     return expression
 
 
-def _assignment_shadowed(source, function):
-    module = _parse(source)
-    target = _find_function(module, function)
+def _parameters(target):
     arguments = target.args
     parameters = {arg.arg for arg in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)}
     parameters.update(arg.arg for arg in (arguments.vararg, arguments.kwarg) if arg is not None)
-    return parameters | _defined_names(module.body) | _defined_names(target.body)
+    return parameters
 
 
-def _expression(node, expressions):
+def _assignment_shadowed(source, function):
+    module = _parse(source)
+    target = _find_function(module, function)
+    return _parameters(target) | _defined_names(module.body) | _defined_names(target.body)
+
+
+def _filtered_sequence(node, expressions, shadowed):
+    if len(node.generators) != 1:
+        return None
+    generator, = node.generators
+    if (generator.is_async or not isinstance(generator.target, ast.Name)
+            or not isinstance(node.elt, ast.Name) or node.elt.id != generator.target.id or not generator.ifs):
+        return None
+    source = _expression(generator.iter, expressions, shadowed)
+    if source is None:
+        return None
+    name = generator.target.id
+    element = object()
+    scope = {term: fields for term, fields in expressions.items()
+             if term != name and not term.startswith((name + ".", name + "["))}
+    scope[name] = [element]
+    filters = [_expression(test, scope, shadowed | {name}) for test in generator.ifs]
+    if any(test is None for test in filters):
+        return None
+    fields = source[0].union(*(test[0] for test in filters)) - {element}
+
+    def evaluate(row):
+        values = source[1](row)
+        if type(values) not in (list, tuple) or len(values) > 4096:
+            raise ValueError("expected a bounded sequence for a filter")
+        scope = row.copy()
+        result = []
+        for value in values:
+            scope[element] = value
+            if all(test(scope) for _, test in filters):
+                result.append(value)
+        return result
+
+    return fields, evaluate
+
+
+def _expression(node, expressions, shadowed=frozenset()):
+    if isinstance(node, ast.ListComp):
+        return _filtered_sequence(node, expressions, shadowed)
     if isinstance(node, ast.JoinedStr):
         terms = []
         for part in node.values:
@@ -483,10 +563,12 @@ def _expression(node, expressions):
             lambda row: "".join(str(term[1](row)) for term in terms),
         )
     if isinstance(node, ast.Call) and not node.keywords:
-        if isinstance(node.func, ast.Name) and node.func.id == "len" and len(node.args) == 1:
-            value = _operand(node.args[0], expressions)
+        if (isinstance(node.func, ast.Name) and node.func.id in {"bool", "len"}
+                and node.func.id not in shadowed and len(node.args) == 1):
+            value = _expression(node.args[0], expressions, shadowed)
             if value is not None:
-                return value[0], lambda row: len(value[1](row))
+                operation = bool if node.func.id == "bool" else len
+                return value[0], lambda row: operation(value[1](row))
         if (isinstance(node.func, ast.Name) and node.func.id == "isinstance"
                 and len(node.args) == 2 and isinstance(node.args[1], ast.Name)
                 and node.args[1].id in _TYPES):
@@ -497,14 +579,14 @@ def _expression(node, expressions):
         if (isinstance(node.func, ast.Attribute) and node.func.attr in {"endswith", "startswith"}
                 and len(node.args) == 1):
             value = _operand(node.func.value, expressions)
-            part = _expression(node.args[0], expressions)
+            part = _expression(node.args[0], expressions, shadowed)
             if value is not None and part is not None:
                 method = getattr(str, node.func.attr)
                 return value[0] | part[0], lambda row: method(value[1](row), part[1](row))
     if isinstance(node, ast.IfExp):
-        condition = _expression(node.test, expressions)
-        body = _expression(node.body, expressions)
-        otherwise = _expression(node.orelse, expressions)
+        condition = _expression(node.test, expressions, shadowed)
+        body = _expression(node.body, expressions, shadowed)
+        otherwise = _expression(node.orelse, expressions, shadowed)
         if condition is None or body is None or otherwise is None:
             return None
         return (
@@ -512,14 +594,14 @@ def _expression(node, expressions):
             lambda row: body[1](row) if condition[1](row) else otherwise[1](row),
         )
     if isinstance(node, ast.BoolOp):
-        terms = [_expression(value, expressions) for value in node.values]
+        terms = [_expression(value, expressions, shadowed) for value in node.values]
         if any(term is None for term in terms):
             return None
         fields, evaluate = zip(*terms)
         stop_on_truthy = isinstance(node.op, ast.Or)
         return set().union(*fields), lambda row: _short_circuit(row, evaluate, stop_on_truthy)
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-        child = _expression(node.operand, expressions)
+        child = _expression(node.operand, expressions, shadowed)
         if child is not None:
             fields, evaluate = child
             return fields, lambda row: not evaluate(row)
@@ -532,7 +614,7 @@ def _expression(node, expressions):
             _literal(item) and type(item.value) is not str for item in (left, right)
         ):
             compare = _IDENTITY.get(operation)
-        a, b = _expression(left, expressions), _expression(right, expressions)
+        a, b = _expression(left, expressions, shadowed), _expression(right, expressions, shadowed)
         if compare is not None and a is not None and b is not None:
             return a[0] | b[0], lambda row: compare(a[1](row), b[1](row))
         return None
@@ -556,9 +638,16 @@ def _changed_inputs(
 
     base = collect(base_source, function)
     head = collect(head_source, function)
-    base_shadowed = _assignment_shadowed(base_source, function) if not guard else ()
-    head_shadowed = _assignment_shadowed(head_source, function) if not guard else ()
-    return _matched_input_changes(base, head, values, expressions, base_shadowed, head_shadowed, guard=guard)
+    base_shadowed = _assignment_shadowed(base_source, function)
+    head_shadowed = _assignment_shadowed(head_source, function)
+    inputs = _matched_input_changes(base, head, values, expressions, base_shadowed, head_shadowed, guard=guard)
+    if collect is not _guard_paths:
+        return inputs
+    resolved = _matched_input_changes(
+        collect(base_source, function, expressions), collect(head_source, function, expressions),
+        values, expressions, base_shadowed, head_shadowed, guard=guard,
+    )
+    return list({_value_key(row): row for row in inputs + resolved}.values())
 
 
 def _matched_input_changes(base, head, values, expressions, base_shadowed, head_shadowed, *, guard):
@@ -571,7 +660,8 @@ def _matched_input_changes(base, head, values, expressions, base_shadowed, head_
         if ast.dump(before) == ast.dump(after):
             continue
         if guard:
-            a, b = _expression(before, expressions), _expression(after, expressions)
+            a = _expression(before, expressions, base_shadowed)
+            b = _expression(after, expressions, head_shadowed)
         else:
             a = _assignment_expression(before, expressions, base_shadowed)
             b = _assignment_expression(after, expressions, head_shadowed)
@@ -709,17 +799,27 @@ def python_new_guard_pairs(
     values, expressions = _planning_domain(fields, domain, max_combinations, allow_calls=True)
     prior = _exit_guard_sites(base_source, function)
     updated = _exit_guard_sites(head_source, function)
+    resolved = _exit_guard_sites(head_source, function, expressions)
+    shadowed = _assignment_shadowed(head_source, function)
     pairs = []
     seen = set()
     for key, sites in updated.items():
         if key in prior or len(sites) != 1:
             continue
         (path, earlier, node, exits), = sites
-        guard = _expression(node, expressions)
-        enclosing = [_expression(test, expressions) for test in path]
+        (resolved_path, resolved_earlier, resolved_test, _), = resolved[key]
+        guard = _expression(resolved_test, expressions, shadowed)
+        enclosing = [_expression(test, expressions, shadowed) for test in resolved_path]
+        if guard is None or any(term is None for term in enclosing):
+            guard = _expression(node, expressions, shadowed)
+            enclosing = [_expression(test, expressions, shadowed) for test in path]
         if not exits or guard is None or not guard[0] or any(term is None for term in enclosing):
             continue
-        previous = [term for test in earlier if (term := _expression(test, expressions)) is not None]
+        previous = [
+            term for raw, current in zip(earlier, resolved_earlier, strict=True)
+            if (term := _expression(current, expressions, shadowed) or _expression(raw, expressions, shadowed))
+            is not None
+        ]
         used = guard[0].union(*(term[0] for term in enclosing + previous))
         selected = [field for field in values if field in used]
         taken, bypassed = [], []
