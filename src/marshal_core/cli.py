@@ -1276,7 +1276,7 @@ def build_parser() -> argparse.ArgumentParser:
     api.add_argument("--scope", choices=("patch", "file", "hunk"), default="patch")
     api.add_argument("--max-calls", type=int, default=12)
     api.add_argument("--disable-thinking", action="store_true",
-                     help="send enable_thinking=false to providers that support it")
+                     help="disable thinking using the provider's request field")
     api.add_argument("--trace-edge-cases", action="store_true",
                      help="ask the edge-case lens for explicit base/head behavior comparisons")
     api.add_argument("--prioritize-impact", action="store_true",

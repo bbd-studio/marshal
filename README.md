@@ -145,6 +145,10 @@ git diff --no-ext-diff HEAD -- | python -m marshal_core.cli review-api - --disab
 unset MARSHAL_API_KEY
 ```
 
+For DeepSeek's direct API, set `MARSHAL_API_BASE_URL=https://api.deepseek.com`
+and `MARSHAL_MODEL=deepseek-flash`. The same `--disable-thinking` option
+sends DeepSeek's native thinking control.
+
 Use `--context path/to/excerpts.txt` to supply caller or contract code. Each lens receives the
 selected diff and excerpts. The caller chooses what source to send to the provider. Libraries can
 import `marshal_core.review_api.review_patch` and supply a model adapter implementing

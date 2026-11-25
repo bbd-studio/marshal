@@ -427,6 +427,7 @@ class ChatCompletionsModel:
         self._api_key = api_key
         self._timeout = timeout
         self._disable_thinking = disable_thinking
+        self._deepseek = url.host == "api.deepseek.com"
         self._client = client
 
     def complete(self, system: str, user: str, max_tokens: int) -> tuple[str, dict]:
@@ -438,7 +439,10 @@ class ChatCompletionsModel:
                          {"role": "user", "content": user}],
         }
         if self._disable_thinking:
-            payload["enable_thinking"] = False
+            if self._deepseek:
+                payload["thinking"] = {"type": "disabled"}
+            else:
+                payload["enable_thinking"] = False
         try:
             response = request(
                 self._url, timeout=self._timeout, follow_redirects=False,

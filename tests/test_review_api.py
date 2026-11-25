@@ -507,9 +507,15 @@ def test_hunk_budget_uses_only_observations_for_the_candidate_unit():
                          observations=untagged, max_input_chars=limit, max_calls=2)
 
 
-def test_output_limit_keeps_token_usage():
+@pytest.mark.parametrize(("base_url", "thinking_field", "expected"), [
+    ("https://review.example/v1", "enable_thinking", False),
+    ("https://api.deepseek.com", "thinking", {"type": "disabled"}),
+])
+def test_output_limit_keeps_token_usage(base_url, thinking_field, expected):
     def handle(request):
-        assert json.loads(request.content)["enable_thinking"] is False
+        payload = json.loads(request.content)
+        assert payload[thinking_field] == expected
+        assert {"thinking", "enable_thinking"} & payload.keys() == {thinking_field}
         return httpx.Response(200, json={
             "choices": [{"finish_reason": "length"}],
             "usage": {"completion_tokens": 8,
@@ -518,7 +524,7 @@ def test_output_limit_keeps_token_usage():
         })
 
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
-        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key",
+        model = ChatCompletionsModel("mock", base_url, "test-key",
                                      disable_thinking=True, client=client)
         result = review_patch(PATCH, model, lenses=("correctness",), max_output_tokens=8)
     assert result["status"] == "degraded"
