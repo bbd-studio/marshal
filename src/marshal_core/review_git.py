@@ -13,7 +13,6 @@ from marshal_core.review_evidence import _git
 from marshal_core.review_git_dependencies import (
     dependency_commit, dependency_tags, discover_git_dependency_imports, find_dependency_source,
 )
-from marshal_core.review_git_flow import git_state_sources
 from marshal_core.review_patch_units import review_input
 
 
@@ -144,16 +143,6 @@ def review_git(
         history.append({"dependency_profile_candidates": [row.model_dump() for row in versions]})
     if catalog:
         history.append({"dependency_releases_available": catalog})
-    state_sources = git_state_sources(
-        checkout, patch, revisions["head"], byte_limit=min(6500, source_limit // 2 - source_chars),
-    )
-    for source in state_sources:
-        source_chars += len(source.text) + len(source.path) + 110
-        sources.append(source)
-    if state_sources:
-        history.append({"changed_call_argument_origins": [
-            {"path": item.path, "line": item.start_line, "text": item.text} for item in state_sources
-        ]})
     for _ in range(max_calls - 1):
         context = json.dumps(history, ensure_ascii=False)
         user = review_input(patch, context)
@@ -232,6 +221,4 @@ def review_git(
                                "unavailable": unavailable}
     if dependencies:
         result["investigation"]["dependency_releases_available"] = catalog
-    if state_sources:
-        result["investigation"]["automatic_state_sources"] = len(state_sources)
     return result
