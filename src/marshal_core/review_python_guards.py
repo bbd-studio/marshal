@@ -3,7 +3,7 @@
 import ast
 from collections import Counter, defaultdict
 from copy import copy
-from itertools import product
+from itertools import islice, product
 from math import isfinite, prod
 import operator
 
@@ -31,6 +31,13 @@ _ARITHMETIC = {
     ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
 }
 _EXTREMA = {"min": min, "max": max}
+_MAX_ALIAS_NODES = 128
+
+
+def _bounded_power(base, exponent):
+    if abs(exponent) > 16 or (type(base) is int and base.bit_length() > 256):
+        raise ValueError("power exceeds the numeric planning bounds")
+    return base ** exponent
 
 
 def _guard_bodies(source, function):
@@ -123,7 +130,38 @@ def _assignment_values(source, function):
     return assignments
 
 
-def _call_aliases(body, bindings):
+def _local_assignment(statement):
+    if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+        target = statement.targets[0]
+    elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+        target = statement.target
+    else:
+        return None
+    if isinstance(target, ast.Name):
+        return target.id, statement.value
+    return None
+
+
+def _alias_branches(statement):
+    if not isinstance(statement, ast.If) or any(
+        isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue))
+        for node in _nodes((*statement.body, *statement.orelse))
+    ):
+        return None
+    return statement.body, statement.orelse
+
+
+def _alias_writes(body):
+    for statement in body:
+        assignment = _local_assignment(statement)
+        if assignment:
+            yield assignment[0]
+        elif branches := _alias_branches(statement):
+            for branch in branches:
+                yield from _alias_writes(branch)
+
+
+def _alias_names(body, bindings):
     nodes = [node for statement in body for node in ast.walk(statement)]
     writes = Counter(node.id for node in nodes if isinstance(node, ast.Name)
                      and isinstance(node.ctx, (ast.Store, ast.Del)))
@@ -138,25 +176,15 @@ def _call_aliases(body, bindings):
             excluded.add(node.name)
         elif isinstance(node, ast.MatchMapping):
             excluded.add(node.rest)
-    aliases = {}
-    for statement in body:
-        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
-            target = statement.targets[0]
-        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-            target = statement.target
-        else:
-            continue
-        if (isinstance(target, ast.Name) and writes[target.id] == 1
-                and target.id not in excluded and target.id not in bindings):
-            aliases[target.id] = statement
-    return aliases
+    return {name for name, count in Counter(_alias_writes(body)).items()
+            if writes[name] == count and name not in excluded and name not in bindings}
 
 
 class _CallAliasExpansion(ast.NodeTransformer):
     def __init__(self, aliases, bindings):
         self.aliases = aliases
         self.bindings = bindings
-        self.remaining = 128
+        self.remaining = _MAX_ALIAS_NODES
 
     def visit(self, node):
         self.remaining -= 1
@@ -167,9 +195,11 @@ class _CallAliasExpansion(ast.NodeTransformer):
         if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)) and ast.unparse(node) in self.bindings:
             return node
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            statement = self.aliases.get(node.id)
-            if statement and (statement.end_lineno, statement.end_col_offset) <= (node.lineno, node.col_offset):
-                return self.visit(statement.value)
+            if (value := self.aliases.get(node.id)) is not None:
+                self.remaining -= sum(1 for _ in islice(ast.walk(value), self.remaining + 1)) - 1
+                if self.remaining < 0:
+                    raise ValueError("call argument expansion exceeded its node limit")
+                return value
         return super().visit(node)
 
     def generic_visit(self, node):
@@ -191,6 +221,34 @@ def _resolve_call_argument(value, aliases, bindings):
         return value
 
 
+def _update_call_aliases(statement, aliases, names, bindings):
+    if assignment := _local_assignment(statement):
+        name, value = assignment
+        if name in names:
+            aliases[name] = _resolve_call_argument(value, aliases, bindings)
+        return
+    if not (branches := _alias_branches(statement)):
+        return
+    paths = [aliases.copy(), aliases.copy()]
+    for body, path in zip(branches, paths, strict=True):
+        for item in body:
+            _update_call_aliases(item, path, names, bindings)
+    test = _resolve_call_argument(statement.test, aliases, bindings)
+    yes, no = paths
+    for name in dict.fromkeys((*yes, *no)):
+        taken, skipped = yes.get(name), no.get(name)
+        if taken is skipped:
+            if taken is not aliases.get(name):
+                aliases[name] = taken
+            continue
+        value = None
+        if taken is not None and skipped is not None:
+            merged = ast.IfExp(test=test, body=taken, orelse=skipped)
+            if sum(1 for _ in islice(ast.walk(merged), _MAX_ALIAS_NODES + 1)) <= _MAX_ALIAS_NODES:
+                value = merged
+        aliases[name] = value
+
+
 def _call_site_nodes(statements):
     for node in statements:
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
@@ -201,12 +259,20 @@ def _call_site_nodes(statements):
             yield from _call_site_nodes(ast.iter_child_nodes(node))
 
 
+def _calls_with_aliases(body, bindings):
+    names = _alias_names(body, bindings)
+    aliases = {}
+    for statement in body:
+        for node in _call_site_nodes((statement,)):
+            if isinstance(node, ast.Call):
+                yield node, aliases
+        if names:
+            _update_call_aliases(statement, aliases, names, bindings)
+
+
 def _call_arguments(source, function, signatures, bindings):
     body = _find_function(_parse(source), function).body
-    aliases = _call_aliases(body, bindings) if bindings else {}
-    for node in _call_site_nodes(body):
-        if not isinstance(node, ast.Call):
-            continue
+    for node, aliases in _calls_with_aliases(body, bindings):
         if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
             item.arg is None for item in node.keywords
         ):
@@ -344,6 +410,8 @@ def _finite_numeric(value):
 
 
 def _arithmetic_operation(node, shadowed):
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+        return _bounded_power, (node.left, node.right)
     if isinstance(node, ast.BinOp) and type(node.op) in _ARITHMETIC:
         return _ARITHMETIC[type(node.op)], (node.left, node.right)
     if (

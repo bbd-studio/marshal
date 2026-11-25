@@ -293,20 +293,59 @@ def run(shape, chunk):
     assert python_call_argument_inputs(inner_before, inner_after, "run", fields, domain) == []
 
 
-def test_call_argument_inputs_skip_conditional_and_reassigned_local_values():
+def test_call_argument_inputs_skip_unbound_branches_and_loop_writes():
     from marshal_core.review_python_guards import python_call_argument_inputs
 
     before = """
 def run(x, switch):
     early = x
-    if switch:
+    for item in switch:
         early = x + 1
+    if switch:
         branch = x
         branch_send(branch)
     send(early)
 """
     after = before.replace("early = x\n", "early = x + 2\n").replace("branch = x", "branch = x + 2")
     assert python_call_argument_inputs(before, after, "run", {"x": "x"}, {"x": [1, 2]}) == []
+
+
+def test_call_argument_inputs_follow_nested_branch_writes_and_keep_prior_values():
+    from marshal_core.review_python_guards import python_call_argument_inputs
+
+    before = """
+def run(active, special, size, width):
+    count = size
+    if active:
+        count = count - 1
+    send(count)
+"""
+    after = before.replace("        count = count - 1", """        if special:
+            whole = (count - 1) // width
+            count = whole * width
+        else:
+            count = count - 1""")
+    domain = {"active": [False, True], "special": [False, True], "size": [8], "width": [4]}
+    assert python_call_argument_inputs(before, after, "run", {name: name for name in domain}, domain) == [
+        {"active": True, "special": True, "size": 8, "width": 4},
+    ]
+
+
+def test_call_argument_inputs_skip_branches_with_an_early_exit():
+    from marshal_core.review_python_guards import python_call_argument_inputs
+
+    before = """
+def run(active, size):
+    count = size
+    if active:
+        count = size - 1
+        return count
+    send(count)
+"""
+    after = before.replace("size - 1", "size - 2")
+    assert python_call_argument_inputs(
+        before, after, "run", {"active": "active", "size": "size"}, {"active": [True, False], "size": [8]},
+    ) == []
 
 
 def test_guard_inputs_cover_both_directions_and_guard_against_ambiguous_bodies():
