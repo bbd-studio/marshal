@@ -1,5 +1,6 @@
 import subprocess
 
+from marshal_core.review_git import review_git
 from marshal_core.review_git_flow import git_state_sources
 
 
@@ -22,9 +23,12 @@ def test_state_source_follows_the_writer_into_an_unchanged_provider(tmp_path):
         "    def publish(self):\n"
     )
     controller.write_text(unchanged + "        self.sink.update()\n")
+    another = tmp_path / "other.txt"
+    another.write_text("preexisting documentation\n")
     git("add", ".")
     git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "before")
     controller.write_text(unchanged + "        self.sink.update(eligible=self.state)\n")
+    another.write_text("unrelated change\n")
     git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qam", "after")
     head = git("rev-parse", "HEAD").strip()
     provider.write_text("uncommitted version\n")
@@ -35,3 +39,20 @@ def test_state_source_follows_the_writer_into_an_unchanged_provider(tmp_path):
     assert "self.provider.members()" in findings[0].text
     assert "self.live_nodes" in findings[1].text
     assert "unrelated" not in findings[1].text
+
+    class Model:
+        name = "mock"
+        calls = 0
+
+        def complete(self, system, user, max_tokens):
+            self.calls += 1
+            if self.calls == 1:
+                assert "self.provider.members()" in user
+                assert "unrelated change" not in user
+                return '{"requests":[],"hypothesis":"Check whether publishing changes provider membership."}', {}
+            assert "unrelated change" in user
+            assert "Tentative state-flow hypothesis" in user
+            return '{"findings":[]}', {}
+
+    result = review_git(tmp_path, "HEAD^", head, Model())
+    assert result["investigation"]["automatic_state_sources"] == 2

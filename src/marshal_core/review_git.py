@@ -14,7 +14,8 @@ from marshal_core.review_git_dependencies import (
     dependency_commit, dependency_tags, discover_git_dependency_imports, find_dependency_source,
 )
 from marshal_core.review_git_flow import git_state_sources
-from marshal_core.review_patch_units import review_input
+from marshal_core.review_patch_locations import patch_file_paths
+from marshal_core.review_patch_units import file_sections, review_input
 
 
 _INVESTIGATE = (
@@ -32,6 +33,12 @@ _DEPENDENCIES = (
     'Use {"kind":"dependency_search","package":"name","ref":"available tag","term":"literal"} '
     "to read source from listed local dependencies. An available tag describes that release; "
     "establish from project source whether the release can be selected."
+)
+_STATE_FLOW = (
+    "Follow the changed argument to its writer and the state the writer reads. Trace the new "
+    "consumer's changes back to that state across successive calls, including cleanup and "
+    "empty-state transitions. Use the supplied source. Return a short tentative hypothesis "
+    "in the optional hypothesis string, even if no more lookups are needed."
 )
 
 
@@ -73,7 +80,8 @@ def _requests(reply):
             accepted.append(_REQUEST.validate_python(item))
         except ValidationError:
             rejected += 1
-    return accepted, rejected
+    hypothesis = raw.get("hypothesis")
+    return accepted, rejected, hypothesis[:650] if isinstance(hypothesis, str) else ""
 
 
 def review_git(
@@ -154,19 +162,27 @@ def review_git(
         history.append({"changed_call_argument_origins": [
             {"path": item.path, "line": item.start_line, "text": item.text} for item in state_sources
         ]})
-    for _ in range(max_calls - 1):
+    focused_patch = ""
+    if state_sources:
+        anchors = {path for item in state_sources for path in item.paths}
+        focused_patch = "".join(section for section in file_sections(patch) if patch_file_paths(section) & anchors)
+    hypothesis = ""
+    for round_number in range(max_calls - 1):
+        focus = bool(focused_patch) and round_number == 0
         context = json.dumps(history, ensure_ascii=False)
-        user = review_input(patch, context)
+        user = review_input(focused_patch if focus else patch, context)
         if len(user) > max_input_chars or source_chars >= source_limit:
             break
         try:
             prompt = f"{_INVESTIGATE}\n{_DEPENDENCIES}" if catalog else _INVESTIGATE
+            if focus:
+                prompt = f"{prompt}\n{_STATE_FLOW}"
             reply, usage = model.complete(prompt, user, min(1_400, max_output_tokens))
         except ReviewError as error:
             investigated.append({"status": "error", "error": str(error), "usage": error.usage or {}})
             break
         try:
-            requests, rejected = _requests(reply)
+            requests, rejected, lead = _requests(reply)
         except ValueError:
             investigated.append({"status": "error", "error": "invalid investigation request", "usage": usage})
             continue
@@ -215,6 +231,8 @@ def review_git(
                 answer["status"] = "source unavailable"
             if len(review_input(patch, json.dumps([*history, answer], ensure_ascii=False))) <= max_input_chars:
                 history.append(answer)
+        if focus and lead.strip():
+            hypothesis = lead
         if len(history) == previous:
             break
 
@@ -224,7 +242,11 @@ def review_git(
         versioned_imports=versions if dependencies else None,
     ) if sources or versions else None
     context = json.dumps([row for row in history if "matches" in row or "status" in row], ensure_ascii=False)
-    result = review_patch(patch, model, context=context if context != "[]" and len(context) <= source_limit else "",
+    context = context if context != "[]" and len(context) <= source_limit else ""
+    if hypothesis:
+        lead_context = "Tentative state-flow hypothesis. Verify from source before reporting.\n" + hypothesis
+        context = lead_context + "\n\n" + context if len(lead_context) + len(context) + 2 <= source_limit else lead_context
+    result = review_patch(patch, model, context=context,
                           evidence=evidence, lenses=("correctness",), max_calls=1,
                           max_input_chars=max_input_chars, max_output_tokens=max_output_tokens, prioritize_impact=True)
     result["investigation"] = {"base_revision": revisions["base"], "head_revision": revisions["head"],
@@ -234,4 +256,5 @@ def review_git(
         result["investigation"]["dependency_releases_available"] = catalog
     if state_sources:
         result["investigation"]["automatic_state_sources"] = len(state_sources)
+        result["investigation"]["state_hypothesis"] = hypothesis
     return result
