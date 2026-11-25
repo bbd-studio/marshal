@@ -56,3 +56,47 @@ def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path,
     assert result["investigation"]["base_revision"] == base
     assert result["investigation"]["calls"][0]["rejected"] == 1
     assert len(result["investigation"]["unavailable"]) == 1
+
+
+def test_review_git_infers_build_pins_for_a_changed_import(tmp_path):
+    app, dependency = tmp_path / "app", tmp_path / "dependency"
+    for checkout in (app, dependency):
+        checkout.mkdir()
+
+    def commit(checkout):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(checkout), *args], text=True).strip()
+
+        git("init", "-q")
+        git("add", ".")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "snapshot")
+        return git("rev-parse", "HEAD")
+
+    (dependency / "engine").mkdir()
+    module = dependency / "engine" / "api.py"
+    module.write_text("Stable = 1\n")
+    old = commit(dependency)
+    subprocess.run(["git", "-C", str(dependency), "tag", "v1.0", old], check=True)
+    module.write_text("Stable = 1\nFast = 2\n")
+    new = commit(dependency)
+    subprocess.run(["git", "-C", str(dependency), "tag", "v2.0", new], check=True)
+
+    (app / "build.yml").write_text("engine:\n  cpu:\n    ref: v1.0\n  gpu:\n    ref: v2.0\n")
+    caller = app / "run.py"
+    caller.write_text("from engine.api import Stable\n")
+    base = commit(app)
+    caller.write_text("from engine.api import Stable, Fast\n")
+    head = commit(app)
+
+    class Model:
+        name = "test"
+
+        def complete(self, system, user, max_tokens):
+            assert old in user and new in user
+            assert "engine/cpu" in user
+            return '{"findings":[]}', {}
+
+    report = review_git(app, base, head, Model(), max_calls=1, dependency_sources={"engine": dependency})
+    row, = report["versioned_import_candidates"]
+    assert (row["profile"], row["member"], row["version"]) == ("engine/cpu", "Fast", "v1.0")
+    assert row["present_members"] == ["Stable"]

@@ -10,6 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from marshal_core.review_api import ReviewError, ReviewEvidenceBundle, ReviewSourceExcerpt, review_patch
 from marshal_core.review_evidence import _git
+from marshal_core.review_git_dependencies import (
+    dependency_commit, dependency_tags, discover_git_dependency_imports, find_dependency_source,
+)
 from marshal_core.review_patch_units import review_input
 
 
@@ -23,6 +26,11 @@ _INVESTIGATE = (
     "The side may be base or head. Search returns matching locations; read returns a bounded excerpt. "
     "Request no more than eight lookups and avoid repeating previous requests. "
     "Use an empty requests array when you have enough evidence."
+)
+_DEPENDENCIES = (
+    'Use {"kind":"dependency_search","package":"name","ref":"available tag","term":"literal"} '
+    "to read source from listed local dependencies. An available tag describes that release; "
+    "establish from project source whether the release can be selected."
 )
 
 
@@ -42,8 +50,16 @@ class _Read(BaseModel):
     line: int = Field(default=1, ge=1, le=1_000_000)
     side: Literal["base", "head"] = "head"
 
+class _DependencySearch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
 
-_REQUEST = TypeAdapter(_Search | _Read)
+    kind: Literal["dependency_search"]
+    package: str = Field(min_length=1, max_length=80)
+    ref: str = Field(min_length=1, max_length=80)
+    term: str = Field(min_length=3, max_length=120, pattern=r"^[^\r\n\x00]+$")
+
+
+_REQUEST = TypeAdapter(_Search | _Read | _DependencySearch)
 
 
 def _requests(reply):
@@ -62,6 +78,7 @@ def _requests(reply):
 def review_git(
     checkout: Path, base: str, head: str, model, *, max_calls: int = 3,
     max_input_chars: int = 95_000, max_output_tokens: int = 4_700,
+    dependency_sources: dict[str, Path] | None = None,
 ) -> dict:
     """Resolve revisions, investigate tracked source and review within a shared API call budget."""
     if min(max_calls, max_input_chars, max_output_tokens) < 1:
@@ -92,17 +109,48 @@ def review_git(
     available_chars = max_input_chars - len(review_input(patch, ""))
     source_limit = min(20_000, available_chars // 3)
     repository = "local"
-    sources, history, investigated = [], [], []
+    dependencies = dependency_sources or {}
+    if len(dependencies) > 16 or any(not name.isidentifier() or name == repository for name in dependencies):
+        raise ValueError("supply at most 16 dependency checkouts identified by Python import roots")
+    sources, history, investigated, versions = [], [], [], []
     seen = set()
     unavailable = []
     source_chars = 0
+    catalog = {}
+    if dependencies and source_limit >= 500:
+        for name, source in sorted(dependencies.items()):
+            try:
+                catalog[name] = dependency_tags(source)
+            except ValueError as error:
+                unavailable.append({"dependency": name, "error": str(error)})
+        candidates, snippets, errors = discover_git_dependency_imports(
+            checkout, {name: dependencies[name] for name in catalog}, patch, revisions["base"], revisions["head"],
+        )
+        unavailable.extend(errors)
+        for candidate in candidates[:20]:
+            cost = len(candidate.model_dump_json()) + 20
+            if source_chars + cost > source_limit // 2:
+                break
+            versions.append(candidate)
+            source_chars += cost
+        for source in snippets:
+            cost = len(source.text) + len(source.path) + 100
+            if source_chars + cost > source_limit // 2:
+                break
+            sources.append(source)
+            source_chars += cost
+    if versions:
+        history.append({"dependency_profile_candidates": [row.model_dump() for row in versions]})
+    if catalog:
+        history.append({"dependency_releases_available": catalog})
     for _ in range(max_calls - 1):
         context = json.dumps(history, ensure_ascii=False)
         user = review_input(patch, context)
         if len(user) > max_input_chars or source_chars >= source_limit:
             break
         try:
-            reply, usage = model.complete(_INVESTIGATE, user, min(1_400, max_output_tokens))
+            prompt = f"{_INVESTIGATE}\n{_DEPENDENCIES}" if catalog else _INVESTIGATE
+            reply, usage = model.complete(prompt, user, min(1_400, max_output_tokens))
         except ReviewError as error:
             investigated.append({"status": "error", "error": str(error), "usage": error.usage or {}})
             break
@@ -125,7 +173,7 @@ def review_git(
                                 "-e", request.term, revisions[request.side], "--", allow_no_match=True)
                     prefix = revisions[request.side] + ":"
                     answer["matches"] = [line.removeprefix(prefix)[:300] for line in hits.splitlines()[:12]]
-                else:
+                elif isinstance(request, _Read):
                     snapshot = lines(request.side, request.path)
                     start = max(1, request.line - 8)
                     text = "".join(snapshot[start - 1:request.line + 15])[:3000] if request.line <= len(snapshot) else ""
@@ -136,6 +184,21 @@ def review_git(
                             path=request.path, start_line=start, text=text, sha256=sha256(text.encode()).hexdigest(),
                         ))
                     answer.update(start_line=start, text=text)
+                elif request.package in catalog and (commit := dependency_commit(
+                    dependencies[request.package], request.ref,
+                )):
+                    found = find_dependency_source(dependencies[request.package], commit, request.term,
+                                                   source_limit - source_chars)
+                    answer["dependency_sources"] = []
+                    for path, start, text, digest in found:
+                        sources.append(ReviewSourceExcerpt(
+                            repository=request.package, revision=commit, role="dependency",
+                            path=path, start_line=start, text=text, sha256=digest,
+                        ))
+                        source_chars += len(text) + len(path) + 100
+                        answer["dependency_sources"].append({"path": path, "commit": commit, "start_line": start, "text": text})
+                else:
+                    answer["status"] = "dependency release unavailable"
             except ValueError as error:
                 unavailable.append({"request": answer["request"], "error": str(error)})
                 answer["status"] = "source unavailable"
@@ -147,7 +210,8 @@ def review_git(
     evidence = ReviewEvidenceBundle(
         repository=repository, patch_sha256=sha256(patch.encode()).hexdigest(),
         base_revision=revisions["base"], head_revision=revisions["head"], sources=sources,
-    ) if sources else None
+        versioned_imports=versions if dependencies else None,
+    ) if sources or versions else None
     context = json.dumps([row for row in history if "matches" in row or "status" in row], ensure_ascii=False)
     result = review_patch(patch, model, context=context if context != "[]" and len(context) <= source_limit else "",
                           evidence=evidence, lenses=("correctness",), max_calls=1,
@@ -155,4 +219,6 @@ def review_git(
     result["investigation"] = {"base_revision": revisions["base"], "head_revision": revisions["head"],
                                "calls": investigated, "lookups": history, "source_count": len(sources),
                                "unavailable": unavailable}
+    if dependencies:
+        result["investigation"]["dependency_releases_available"] = catalog
     return result

@@ -155,6 +155,11 @@ literal searches and source excerpts from the tracked files at either pinned
 revision. The last call reviews the patch and retrieved evidence. `--max-calls`
 counts both investigation and review calls, and the result includes the lookups
 and investigation usage. The checkout must have the relevant Git objects locally.
+Add `--dependency-source PACKAGE=CHECKOUT` for a reusable local source checkout
+with release tags. Marshal compares newly required named Python imports against
+exact pins it finds in tracked build YAML. Model investigations can also search
+the supplied tagged releases. Available tags describe source access and do not
+imply that a project deploys each version.
 
 Use `--context path/to/excerpts.txt` to supply caller or contract code. Each lens receives the
 selected diff and excerpts. The caller chooses what source to send to the provider. Libraries can

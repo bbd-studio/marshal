@@ -323,9 +323,16 @@ def cmd_review_git(a) -> int:
     key = os.environ.get("MARSHAL_API_KEY")
     if not (name and base_url and key):
         return _fail("set MARSHAL_API_KEY and supply a model and API base URL")
+    dependencies = {}
+    for entry in a.dependency_source:
+        package, separator, checkout = entry.partition("=")
+        if not (separator and package and checkout) or package in dependencies:
+            return _fail("dependency sources must be distinct PACKAGE=CHECKOUT pairs")
+        dependencies[package] = Path(checkout)
     result = review_git(
         Path(a.checkout), a.base, a.head, ChatCompletionsModel(name, base_url, key, disable_thinking=a.disable_thinking),
         max_calls=a.max_calls, max_input_chars=a.max_input_chars, max_output_tokens=a.max_output_tokens,
+        dependency_sources=dependencies,
     )
     _emit(result)
     return 0 if result["status"] == "complete" else 2
@@ -1310,6 +1317,8 @@ def build_parser() -> argparse.ArgumentParser:
     git_review.add_argument("--max-input-chars", type=int, default=95_000)
     git_review.add_argument("--max-output-tokens", type=int, default=4700)
     git_review.add_argument("--disable-thinking", action="store_true")
+    git_review.add_argument("--dependency-source", action="append", default=[], metavar="PACKAGE=CHECKOUT",
+                            help="local tagged dependency source, reusable across reviews")
     git_review.set_defaults(func=cmd_review_git)
 
     evidence = sub.add_parser("review-evidence", help="assemble pinned source and runtime observations")

@@ -303,6 +303,7 @@ class VersionedImportCandidate(BaseModel):
     line: int = Field(ge=1)
     consumer: PinnedImportSite | None = None
     missing_module: bool = False
+    present_members: list[str] = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
     def omit_unused_metadata(self, handler):
@@ -311,6 +312,8 @@ class VersionedImportCandidate(BaseModel):
             data.pop("consumer", None)
         if not self.missing_module:
             data.pop("missing_module", None)
+        if not self.present_members:
+            data.pop("present_members", None)
         return data
 
     @model_validator(mode="after")
@@ -812,7 +815,9 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
             blocks.append(
                 "Pinned dependency import candidates. A required import is available in the prior "
                 "dependency pin or another build profile and unavailable in the affected version. "
-                "Confirm the import boundary and its operational impact.\n"
+                "Confirm the import boundary and its operational impact. When present_members are listed, "
+                "the affected version declares those names in the same module. Attribute a missing export "
+                "only to the member shown as absent.\n"
                 + json.dumps([item.model_dump() for item in versioned]),
             )
         if native:

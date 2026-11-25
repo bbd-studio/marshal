@@ -175,7 +175,8 @@ def discover_dependency_imports(patch, repository, base, head, spec, *, tracked,
             conditions = spec.profiles[profile].conditions
             previous = {name for name, _, _ in _named_imports(before, conditions, spec.package)}
             revision = revisions[version]
-            for (module, member), line, header in _named_imports(after, conditions, spec.package):
+            required = list(_named_imports(after, conditions, spec.package))
+            for (module, member), line, header in required:
                 if locations.get(line) != "changed_line":
                     line = header
                 identity = path, profile, module, member
@@ -190,10 +191,14 @@ def discover_dependency_imports(patch, repository, base, head, spec, *, tracked,
                     newer = surface(other, module, possible=False)
                     if newer is None or member not in newer[2]:
                         continue
+                    declared = surface(profile, module, possible=False)
+                    neighbors = sorted({name for (provider, name), _, start in required
+                                        if start == header and provider == module and declared and name in declared[2]})
                     candidates.append(VersionedImportCandidate(
                         profile=profile, dependency_repository=dependency, dependency_revision=revision,
                         version=version, compatible_version=compatible, module=module, member=member,
                         config_path=spec.config_path, config_line=config_line, anchor_path=path, line=line,
+                        present_members=neighbors,
                     ))
                     reported.add(identity)
                     excerpt(repository, head, "head", path, code, max(1, line - 2), line + 2, path)
