@@ -160,6 +160,10 @@ with release tags. Marshal compares newly required named Python imports against
 exact pins it finds in tracked build YAML. Model investigations can also search
 the supplied tagged releases. Available tags describe source access and do not
 imply that a project deploys each version.
+Git review also traces newly returned zero values through a bounded set of
+Python callers to operations that divide by them. The raw
+`static_value_candidates` include pinned source locations for the trace.
+They are separate from model findings and require a reachable runtime scenario.
 
 Use `--context path/to/excerpts.txt` to supply caller or contract code. Each lens receives the
 selected diff and excerpts. The caller chooses what source to send to the provider. Libraries can

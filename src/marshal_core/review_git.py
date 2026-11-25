@@ -13,6 +13,7 @@ from marshal_core.review_evidence import _git
 from marshal_core.review_git_dependencies import (
     dependency_commit, dependency_tags, discover_git_dependency_imports, find_dependency_source,
 )
+from marshal_core.review_git_zero_flow import git_zero_flows
 from marshal_core.review_patch_units import review_input
 
 
@@ -143,6 +144,37 @@ def review_git(
         history.append({"dependency_profile_candidates": [row.model_dump() for row in versions]})
     if catalog:
         history.append({"dependency_releases_available": catalog})
+
+    def callers(symbol):
+        try:
+            raw = _git(checkout, "grep", "-l", "-z", "-I", "-w", "-F", "-e", symbol, revisions["head"],
+                       "--", "*.py", allow_no_match=True)
+        except ValueError:
+            return []
+        return [item.removeprefix(f"{revisions['head']}:") for item in raw.split("\0") if item]
+
+    static_context = ""
+    static_candidates = []
+    if source_limit >= 500:
+        static_candidates, zero_sources = git_zero_flows(
+            patch, paths=paths("head"), read=lines, head=revisions["head"], callers=callers,
+        )
+        if static_candidates:
+            static_context = (
+                "Static value-flow candidates. Confirm that the source and operation can run in the same "
+                "scenario, and check guards and operational impact.\n" + json.dumps(static_candidates)
+            )
+            if source_chars + len(static_context) < source_limit:
+                source_chars += len(static_context)
+                history.append({"static_value_candidates": static_candidates})
+                for item in zero_sources:
+                    cost = len(item.text) + len(item.path) + 100
+                    if source_chars + cost > source_limit // 2:
+                        break
+                    sources.append(item)
+                    source_chars += cost
+            else:
+                static_context = ""
     for _ in range(max_calls - 1):
         context = json.dumps(history, ensure_ascii=False)
         user = review_input(patch, context)
@@ -213,7 +245,8 @@ def review_git(
         versioned_imports=versions if dependencies else None,
     ) if sources or versions else None
     context = json.dumps([row for row in history if "matches" in row or "status" in row], ensure_ascii=False)
-    result = review_patch(patch, model, context=context if context != "[]" and len(context) <= source_limit else "",
+    context = context if context != "[]" and len(context) <= source_limit else ""
+    result = review_patch(patch, model, context="\n\n".join(filter(None, (static_context, context))),
                           evidence=evidence, lenses=("correctness",), max_calls=1,
                           max_input_chars=max_input_chars, max_output_tokens=max_output_tokens, prioritize_impact=True)
     result["investigation"] = {"base_revision": revisions["base"], "head_revision": revisions["head"],
@@ -221,4 +254,6 @@ def review_git(
                                "unavailable": unavailable}
     if dependencies:
         result["investigation"]["dependency_releases_available"] = catalog
+    if static_candidates:
+        result["static_value_candidates"] = static_candidates
     return result
