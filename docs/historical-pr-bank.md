@@ -27,7 +27,7 @@ Keep the upstream issue, fix, severity, complexity, root cause and regression ev
 
 ## Run a blind PR replay
 
-Use a local checkout with both pre-fix revisions already present. Freeze the introducing change's base and head. The tool creates a new bare repository with two synthetic, parentless commits. It includes only the two source trees and their blobs. Check that source at those revisions does not already contain the answer. Keep paths and manifest names anonymous.
+Use a local checkout with both pre-fix revisions already present. Freeze the introducing change's base and head. The tool creates a new bare repository with two synthetic, parentless commits. It includes only the two source trees and their blobs. New manifests pin the synthetic commit IDs and patch digest so replay can verify the exact input. Check that source at those revisions does not already contain the answer. Keep paths and manifest names anonymous.
 
 ```sh
 python scripts/historical_pr_bank.py freeze /path/to/local-checkout BASE HEAD /tmp/case-01.git > case-01.json

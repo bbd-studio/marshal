@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter
 from datetime import date
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -118,6 +119,12 @@ def tree(repo, revision):
                capture_output=True, text=True).stdout.strip()
 
 
+def patch_digest(repo, base, head):
+    patch = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-color", base, head, "--",
+                capture_output=True).stdout
+    return sha256(patch).hexdigest()
+
+
 def freeze(checkout, base, head, output):
     """Package only two trees and their blobs, with synthetic orphan commits."""
     if output.exists():
@@ -134,15 +141,19 @@ def freeze(checkout, base, head, output):
         git(output, "index-pack", "--stdin", stdin=pack, stdout=subprocess.DEVNULL)
     env = {**git_environment(), "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
            "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z"}
+    commits = {}
     for name, source_tree in (("base", base_tree), ("head", head_tree)):
         result = subprocess.run(
             ["git", "-C", str(output), "-c", "user.name=Snapshot", "-c", "user.email=snapshot@example.invalid",
              "commit-tree", source_tree, "-m", name],
             check=True, text=True, capture_output=True, env=env, timeout=30,
         )
-        git(output, "update-ref", f"refs/heads/{name}", result.stdout.strip())
+        commits[name] = result.stdout.strip()
+        git(output, "update-ref", f"refs/heads/{name}", commits[name])
     git(output, "symbolic-ref", "HEAD", "refs/heads/head")
-    return {"checkout": str(output), "base": "refs/heads/base", "head": "refs/heads/head"}
+    return {"checkout": str(output), "base": "refs/heads/base", "head": "refs/heads/head",
+            "base_commit": commits["base"], "head_commit": commits["head"],
+            "patch_sha256": patch_digest(output, commits["base"], commits["head"])}
 
 
 def review(inputs, model, base_url, max_calls, max_input_chars, max_output_tokens):
@@ -156,15 +167,25 @@ def review(inputs, model, base_url, max_calls, max_input_chars, max_output_token
     if (refs != [inputs["base"], inputs["head"]] or len(roots) != 2 or any(" " in line for line in roots)
             or git(checkout, "remote", capture_output=True, text=True).stdout):
         raise ValueError("blind checkout must have exactly two orphan commits and no remotes")
+    revisions = [git(checkout, "rev-parse", inputs[side], capture_output=True, text=True).stdout.strip()
+                 for side in ("base", "head")]
+    if any(inputs.get(f"{side}_commit", commit) != commit for side, commit in zip(("base", "head"), revisions)):
+        raise ValueError("blind checkout revisions changed after freeze")
+    expected = inputs.get("patch_sha256")
+    if expected is not None and patch_digest(checkout, *revisions) != expected:
+        raise ValueError("blind checkout patch digest does not match the frozen manifest")
     command = [sys.executable, "-m", "marshal_core.cli", "review-git", str(checkout),
-               inputs["base"], inputs["head"], "--model", model, "--base-url", base_url,
+               *revisions, "--model", model, "--base-url", base_url,
                "--max-calls", str(max_calls), "--max-input-chars", str(max_input_chars),
                "--max-output-tokens", str(max_output_tokens), "--disable-thinking"]
     result = subprocess.run(command, env=git_environment(), capture_output=True, text=True, timeout=300)
     if result.returncode not in {0, 2} or not result.stdout:
         result.check_returncode()
         raise ValueError("Marshal returned no review report")
-    return json.loads(result.stdout)
+    report = json.loads(result.stdout)
+    if expected is not None and report.get("patch_sha256") != expected:
+        raise ValueError("review report does not match the frozen patch")
+    return report
 
 
 def score(rows):
