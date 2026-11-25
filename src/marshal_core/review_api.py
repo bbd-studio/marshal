@@ -35,7 +35,7 @@ SYSTEM = (
     '"trigger", "effect", "evidence" and "fix". Give the head location when known. '
     "Return an empty findings array when no issue has sufficient evidence."
 )
-PROMPT_VERSION = "functional-v1"
+PROMPT_VERSION = "functional-v2"
 TRACE_PROMPT = (
     "In addition to the findings, return a coverage array with one entry for each executable "
     "changed file. Each entry has file, input, base_result and head_result strings. Walk the "
@@ -58,7 +58,9 @@ OBSERVATION_CHECK_POLICY = (
 )
 IMPACT_PROMPT = (
     "Prioritize supported failures that block startup or an ordinary workflow, lose or corrupt "
-    "data, or silently produce materially wrong results. Explain the user-visible impact and "
+    "data, or silently produce materially wrong results. For resource exhaustion, trace "
+    "what is retained across normal operations and whether cleanup or bounds limit its "
+    "growth. Explain the user-visible impact and "
     "the environment where it occurs. Reserve high severity for demonstrated impact. Continue "
     "to report other distinct supported failures."
 )

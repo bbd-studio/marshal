@@ -40,9 +40,11 @@ def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path,
             if self.calls == 1:
                 assert "print(compute(3))" not in user
                 return ('{"requests":[{"kind":"search","term":"compute"},'
+                        '{"kind":"search","term":"compute","path":"caller.py"},'
                         '{"kind":"search","term":"missing-symbol"},{"kind":"unknown"}]}'), {}
             if self.calls == 2:
                 assert "caller.py:1:from api import compute" in user
+                assert "caller.py:2:print(compute(3))" in user
                 return '{"requests":[{"kind":"read","path":"caller.py","line":2}]}', {}
             assert "print(compute(3))" in user
             assert "uncommitted replacement" not in user
@@ -56,6 +58,11 @@ def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path,
     assert result["investigation"]["base_revision"] == base
     assert result["investigation"]["calls"][0]["rejected"] == 1
     assert len(result["investigation"]["unavailable"]) == 1
+    unscoped, scoped, *_ = result["investigation"]["lookups"]
+    assert [match for match in unscoped["matches"] if match.startswith("caller.py:")] == [
+        "caller.py:1:from api import compute",
+    ]
+    assert scoped["matches"] == ["caller.py:1:from api import compute", "caller.py:2:print(compute(3))"]
 
 
 def test_review_git_infers_build_pins_for_a_changed_import(tmp_path):
