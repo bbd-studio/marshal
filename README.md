@@ -160,6 +160,8 @@ with release tags. Marshal compares newly required named Python imports against
 exact pins it finds in tracked build YAML. Model investigations can also search
 the supplied tagged releases. Available tags describe source access and do not
 imply that a project deploys each version.
+For newly passed Python instance attributes, the review also follows local
+writes and links methods when the receiver's constructor identifies its class.
 
 Use `--context path/to/excerpts.txt` to supply caller or contract code. Each lens receives the
 selected diff and excerpts. The caller chooses what source to send to the provider. Libraries can
