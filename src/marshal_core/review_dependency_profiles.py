@@ -95,9 +95,13 @@ def _named_imports(body, conditions, package):
 
 def _binding_reader(dependency, tracked, read):
     @lru_cache
+    def paths(revision):
+        return tuple(tracked(dependency, revision))
+
+    @lru_cache
     def modules(revision):
         index = defaultdict(list)
-        for path in tracked(dependency, revision):
+        for path in paths(revision):
             if path.endswith(".py") and (owner := _module(dependency, revision, path)) is not None:
                 index[owner.name].append(path)
         return index
@@ -119,7 +123,7 @@ def _binding_reader(dependency, tracked, read):
         names = _export_bindings(body, dict(conditions), possible=possible)
         return (path, code, names) if names is not None else None
 
-    return bindings, modules
+    return bindings, modules, paths
 
 
 def _excerpt(repo, revision, role, path, code, start, end, anchor):
@@ -144,7 +148,7 @@ def discover_dependency_imports(patch, repository, base, head, spec, *, tracked,
     for version in sorted(versions - spec.versions.keys()):
         raise ValueError(f"no dependency revision declared for version {version}")
     revisions = {version: resolve(dependency, spec.versions[version]) for version in sorted(versions)}
-    bindings, modules = _binding_reader(dependency, tracked, read)
+    bindings, modules, _ = _binding_reader(dependency, tracked, read)
 
     def surface(profile, module, possible):
         version, _ = profiles[profile]
@@ -222,6 +226,24 @@ def _distribution(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def _parent_of_removed_module(revision, module, bindings, modules, paths):
+    parent, _, leaf = module.rpartition(".")
+    if not parent or module in modules(revision):
+        return None
+    package = bindings(revision, parent, (), True)
+    if package is None:
+        return None
+    path, code, exports = package
+    if (not path.endswith("/__init__.py") or leaf in exports
+            or any(marker in code for marker in ("__path__", "sys.modules", "extend_path"))):
+        return None
+    # A namespace directory, stub, or compiled module could supply the original name.
+    prefix = path.removesuffix("__init__.py") + leaf
+    if any(file.startswith((prefix + ".", prefix + "/")) for file in paths(revision)):
+        return None
+    return package
+
+
 def discover_requirement_imports(patch, repository, base, head, spec, *, tracked, read, resolve):
     """Find dependency pin changes that break an unchanged, exactly pinned consumer."""
     anchor = spec.config_path
@@ -246,7 +268,7 @@ def discover_requirement_imports(patch, repository, base, head, spec, *, tracked
     if before == after:
         return [], []
 
-    bindings, modules = _binding_reader(dependency, tracked, read)
+    bindings, modules, paths = _binding_reader(dependency, tracked, read)
     candidates, sources = [], {}
     reported = set()
 
@@ -273,21 +295,28 @@ def discover_requirement_imports(patch, repository, base, head, spec, *, tracked
                 continue
             for (module, member), import_line, _ in _named_imports(body, {}, spec.package):
                 identity = consumer.repository, consumer_revision, module, member
-                if identity in reported:
+                module_identity = consumer.repository, consumer_revision, module, None
+                if identity in reported or module_identity in reported:
                     continue
                 old = bindings(before, module, (), False)
+                if old is None or member not in old[2]:
+                    continue
                 new = bindings(after, module, (), True)
-                if old is None or new is None or member not in old[2] or member in new[2]:
+                removed_module = new is None
+                if removed_module:
+                    new = _parent_of_removed_module(after, module, bindings, modules, paths)
+                    if new is None:
+                        continue
+                elif member in new[2] or f"{module}.{member}" in modules(after):
                     continue
-                if f"{module}.{member}" in modules(after):
-                    continue
-                reported.add(identity)
+                reported.add(module_identity if removed_module else identity)
                 candidates.append(VersionedImportCandidate(
                     profile=spec.profile, dependency_repository=dependency, dependency_revision=after,
                     version=version, compatible_version=compatible, module=module, member=member,
                     config_path=anchor, config_line=line, anchor_path=anchor, line=line,
                     consumer=PinnedImportSite(repository=consumer.repository, revision=consumer_revision,
                                               path=path, line=import_line),
+                    missing_module=removed_module,
                 ))
                 for revision, role, config, provider_line, importer_line in (
                     (base, "base", base_config, base_line, old_consumer_line),

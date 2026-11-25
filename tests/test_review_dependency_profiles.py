@@ -88,6 +88,13 @@ def test_requirement_pin_bump_checks_an_unchanged_consumer_in_another_repository
         "org/client", "src/client/entry.py", 1,
     )
     assert {item.revision for item in excerpts} == {"base", "head", "client", "provider-old", "provider-new"}
+    trees["provider-new"] = {"src/dep/__init__.py": "VERSION = 2\n"}
+    removed, _ = scan()
+    missing_module, = removed
+    assert missing_module.module == "dep.api" and missing_module.missing_module
+    trees["provider-new"]["src/dep/api.abi3.so"] = ""
+    assert scan() == ([], [])
+    trees["provider-new"] = {"src/dep/api.py": "Stable = 2\n"}
     trees["head"]["requirements.txt"] += 'Provider==1.0; python_version < "3.10"\n'
     assert scan() == ([], [])
     trees["head"]["requirements.txt"] = "Client_Pkg==1.3\nprovider==2.0\n"

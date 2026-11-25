@@ -214,6 +214,8 @@ map from pins to Git revisions, and Python `paths` to scan. The check
 requires unique, unconditional exact pins for both distributions and
 the same consumer pin on both sides. It anchors the candidate to the
 changed requirement and attaches the consumer import and provider source.
+A missing provider submodule is also reported when its parent is a
+tracked package and the pinned source has no replacement for the module.
 
 Set `"import_removals": {}` on a manifest to look for required Python imports
 of removed modules. This checks callers of files deleted by the patch and

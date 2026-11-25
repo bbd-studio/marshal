@@ -302,12 +302,15 @@ class VersionedImportCandidate(BaseModel):
     anchor_path: str
     line: int = Field(ge=1)
     consumer: PinnedImportSite | None = None
+    missing_module: bool = False
 
     @model_serializer(mode="wrap")
-    def omit_missing_consumer(self, handler):
+    def omit_unused_metadata(self, handler):
         data = handler(self)
         if self.consumer is None:
             data.pop("consumer", None)
+        if not self.missing_module:
+            data.pop("missing_module", None)
         return data
 
     @model_validator(mode="after")
