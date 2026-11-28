@@ -570,9 +570,22 @@ def _read_trace(data) -> dict:
     return {"status": "reported" if len(entries) == len(raw) else "invalid", "entries": entries}
 
 
+def decode_review_json(body: str):
+    """Read strict JSON, allowing one enclosing Markdown JSON fence."""
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        opening, start, wrapped = body.strip().partition("\n")
+        payload, end, closing = wrapped.rpartition("\n")
+        if (not start or not end or opening.strip().lower() not in {"```", "```json"}
+                or closing.strip() != "```"):
+            raise
+        return json.loads(payload)
+
+
 def _read_findings(body: str, lens: str, trace: bool) -> dict:
     try:
-        data = json.loads(body)
+        data = decode_review_json(body)
     except (ValueError, RecursionError):
         raise ReviewError("reviewer returned invalid JSON") from None
     return _validate_findings(data, lens, trace)

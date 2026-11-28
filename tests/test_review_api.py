@@ -923,6 +923,28 @@ def test_other_finish_reasons_do_not_salvage_invalid_json(reason):
     assert "partial_response" not in reviewed["calls"][0]
 
 
+@pytest.mark.parametrize("prefix, suffix, status", [
+    ("```json\n", "\n```", "complete"),
+    ("```JSON\r\n", "\r\n```", "complete"),
+    ("```\n", "\n```", "complete"),
+    ("```json\n", "", "degraded"),
+    ("Intro\n```json\n", "\n```", "degraded"),
+    ("```json\n", "\n```\nfollow-up text", "degraded"),
+])
+def test_review_patch_accepts_one_complete_json_fence(prefix, suffix, status):
+    class Model:
+        name = "mock"
+
+        def complete(self, system, user, max_tokens):
+            return prefix + json.dumps({"findings": [FINDING]}) + suffix, {}
+
+    report = review_patch(PATCH, Model(), lenses=("correctness",))
+    assert report["status"] == status
+    assert [finding["title"] for finding in report["findings"]] == (
+        [FINDING["title"]] if status == "complete" else []
+    )
+
+
 @pytest.mark.parametrize(
     "body, expected_count",
     [

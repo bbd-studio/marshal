@@ -49,7 +49,7 @@ def test_review_git_discovers_an_unchanged_caller_from_the_pinned_tree(tmp_path,
             if self.calls == 2:
                 assert "caller.py:1:from api import compute" in user
                 assert "caller.py:2:print(compute(3))" in user
-                return '{"requests":[{"kind":"read","path":"caller.py","line":2}]}', {}
+                return '```json\n{"requests":[{"kind":"read","path":"caller.py","line":2}]}\n```', {}
             assert "print(compute(3))" in user
             assert "unchanged result path" in user
             assert "uncommitted replacement" not in user

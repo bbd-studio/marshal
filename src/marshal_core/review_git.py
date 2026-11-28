@@ -10,7 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from marshal_core.review_api import ReviewError, ReviewEvidenceBundle, ReviewSourceExcerpt, review_patch
+from marshal_core.review_api import ReviewError, ReviewEvidenceBundle, ReviewSourceExcerpt, decode_review_json, review_patch
 from marshal_core.review_evidence import _git
 from marshal_core.review_git_dependencies import (
     dependency_commit, dependency_tags, discover_git_dependency_imports, find_dependency_source,
@@ -86,7 +86,7 @@ _REQUEST = TypeAdapter(_Search | _Read | _DependencySearch)
 
 
 def _requests(reply):
-    raw = json.loads(reply)
+    raw = decode_review_json(reply)
     if not isinstance(raw, dict) or not isinstance(raw.get("requests"), list):
         raise ValueError("invalid investigation plan")
     accepted, rejected = [], max(0, len(raw["requests"]) - 8)
@@ -265,7 +265,7 @@ def review_git(
             break
         try:
             requests, rejected, proposed_questions = _requests(reply)
-        except ValueError:
+        except (ValueError, RecursionError):
             investigated.append({"status": "error", "error": "invalid investigation request", "usage": usage})
             continue
         investigated.append({"status": "complete", "usage": usage, "requests": len(requests), "rejected": rejected})
