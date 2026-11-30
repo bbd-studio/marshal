@@ -43,6 +43,104 @@ def reply(findings):
     })
 
 
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), -float("inf")])
+def test_provider_timeout_must_be_finite_and_positive(timeout):
+    with pytest.raises(ValueError, match="request timeout must be finite and positive"):
+        ChatCompletionsModel("mock", "https://review.example/v1", "test-key", timeout=timeout)
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_excessively_nested_provider_json_degrades_or_recovers(recover):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(200, content="[" * 20000 + "0" + "]" * 20000)
+        return reply([FINDING])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client,
+                                     review_timeout=30 if recover else None)
+        report = review_patch(PATCH, model, lenses=("correctness",))
+
+    call, = report["calls"]
+    assert report["status"] == ("complete" if recover else "degraded")
+    assert len(requests) == (2 if recover else 1)
+    assert call["first_failure_kind" if recover else "error_kind"] == "provider_invalid_completion"
+    assert len(report["findings"]) == int(recover)
+    if recover:
+        event, = model.retry_events
+        assert event["requests"] == 1 and event["status"] == "recovered"
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_malformed_completion_keeps_reported_usage(recover):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(200, json={
+                "choices": [], "usage": {"prompt_tokens": 123, "completion_tokens": 45},
+            })
+        return reply([])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client,
+                                     review_timeout=30 if recover else None)
+        report = review_patch(PATCH, model, lenses=("correctness",))
+
+    call, = report["calls"]
+    assert call["usage"] == {"prompt_tokens": 123, "completion_tokens": 45}
+    assert report["status"] == ("complete" if recover else "degraded")
+    assert len(requests) == (2 if recover else 1)
+    if recover:
+        assert call["recovery_usage"] == {"prompt_tokens": 100, "completion_tokens": 50}
+
+
+def test_invalid_transport_recovery_keeps_usage_and_does_not_retry_again(monkeypatch):
+    monkeypatch.setattr(review_api, "sleep", lambda _: None)
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            raise httpx.ReadTimeout("controlled timeout", request=request)
+        return httpx.Response(200, json={
+            "choices": [], "usage": {"prompt_tokens": 123, "completion_tokens": 45},
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client,
+                                     review_timeout=30)
+        report = review_patch(PATCH, model, lenses=("correctness",))
+
+    assert report["status"] == "degraded" and len(requests) == 2
+    call, = report["calls"]
+    event, = model.retry_events
+    assert event["status"] == "failed" and event["requests"] == 1
+    assert event["error_kind"] == call["error_kind"] == "provider_invalid_completion"
+    assert event["usage"] == call["usage"] == {"prompt_tokens": 123, "completion_tokens": 45}
+
+
+def test_invalid_provider_json_does_not_discard_other_lens_findings():
+    def handle(request):
+        system = json.loads(request.content)["messages"][0]["content"]
+        if "Review perspective: " + review_api.LENSES["correctness"] in system:
+            return httpx.Response(200, content="[" * 20000 + "0" + "]" * 20000)
+        return reply([FINDING])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        report = review_patch(PATCH, model, lenses=("correctness", "compatibility"))
+
+    assert report["status"] == "degraded"
+    assert [call["status"] for call in report["calls"]] == ["degraded", "complete"]
+    finding, = report["findings"]
+    assert finding["source"] == "compatibility" and finding["title"] == FINDING["title"]
+
+
 def test_review_retries_timeout_once_without_changing_request(monkeypatch):
     monkeypatch.setattr(review_api, "sleep", lambda _: None)
     payloads = []

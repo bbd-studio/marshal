@@ -1083,6 +1083,10 @@ In a grouped review with impact prioritization and a total deadline, groups with
 regressions that block startup or a workflow or cause data loss get first use of the shared
 recovery attempt for both incomplete output and transient provider failures.
 The call records its token usage.
+Malformed provider completion envelopes, including JSON that exceeds the parser's
+nesting limit, produce a degraded result and use the existing single recovery
+attempt when enabled. Reported usage is retained even when the completion envelope
+is invalid. The Python adapter requires a finite, positive per-request timeout.
 Per-call `patch_location_checks` link finding keys to changed lines, context lines, or locations
 outside the supplied head hunks. Findings stay available for review when their location is
 outside the patch. These checks describe the input shown to the lens.

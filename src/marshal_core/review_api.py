@@ -526,6 +526,8 @@ class ChatCompletionsModel:
                  reasoning_effort: str | None = None):
         if not name.strip() or not api_key.strip():
             raise ValueError("model and API key are required")
+        if not (0 < timeout < float("inf")):
+            raise ValueError("request timeout must be finite and positive")
         url = httpx.URL(base_url)
         if url.scheme not in {"http", "https"} or not url.host or url.userinfo or url.query or url.fragment:
             raise ValueError("invalid Chat Completions base URL")
@@ -719,10 +721,12 @@ class ChatCompletionsModel:
                 waiting.append((failure, perf_counter() + delay))
                 raise failure from None
             pending = (failure, delay)
+        usage = {}
         try:
             data = response.json()
+            if isinstance(data, dict):
+                usage = _usage_metrics(data.get("usage"))
             choice = data["choices"][0]
-            usage = _usage_metrics(data.get("usage"))
             reason = choice.get("finish_reason")
             if reason != "stop":
                 message = choice.get("message")
@@ -734,10 +738,11 @@ class ChatCompletionsModel:
             body = choice["message"]["content"]
             if not isinstance(body, str):
                 raise TypeError
-        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
-            failure = ReviewError("provider returned an invalid completion", kind="provider_invalid_completion")
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError):
+            failure = ReviewError("provider returned an invalid completion", kind="provider_invalid_completion",
+                                  usage=usage)
             if retry is not None:
-                retry.update(error_kind=failure.kind, elapsed_s=round(perf_counter() - started, 3))
+                retry.update(error_kind=failure.kind, usage=usage, elapsed_s=round(perf_counter() - started, 3))
             raise failure from None
         except ReviewError as error:
             if retry is not None:
