@@ -6,6 +6,16 @@ pre-merge gate through a deterministic CLI, a knowledge core, and executors.
 Cowboy is the first Domain Pack bundled in this repository, but it is not the
 boundary of the platform itself.
 
+The [bbd-studio fork](https://github.com/bbd-studio/marshal) develops the standalone
+functional PR reviewer on the
+[`product/standalone-review` branch](https://github.com/bbd-studio/marshal/tree/product/standalone-review).
+Use this branch for the cross-repository checks described below. Source collection and
+runtime controls have regression coverage, while independent PR evaluation is
+still needed to establish finding quality. Treat generated findings as candidates
+for reproduction and maintainer review.
+Standalone review uses the CLI and a model API. The brain service, worker and
+Cowboy integrations described later are optional for this workflow.
+
 This README is the complete guide — how Marshal works, how to install and use it
 locally, and how to deploy it (the brain service, the CI action, the reviewer
 skill, and the plan-gate MCP server).
@@ -59,6 +69,8 @@ resolution, and concept registry for the Cowboy L1 codebase.
 ## Install
 
 ```bash
+git clone --branch product/standalone-review https://github.com/bbd-studio/marshal.git
+cd marshal
 python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev,ci]"
@@ -70,6 +82,7 @@ The optional-dependency extras:
 | Extra | Pulls in | Needed for |
 |---|---|---|
 | `dev` | `pytest`, `pytest-asyncio`, `ruff` | running the test suite and linting |
+| `javascript` | Tree-sitter and JavaScript/TypeScript grammars | JS/TS cross-repository runtime-import checks |
 | `ci` | `zizmor` | the `ci-scan` command (GitHub Actions audit) |
 | `mcp` | `mcp` (official SDK) | the plan-gate MCP server |
 
@@ -148,6 +161,51 @@ unset MARSHAL_API_KEY
 For DeepSeek's direct API, set `MARSHAL_API_BASE_URL=https://api.deepseek.com`
 and `MARSHAL_MODEL=deepseek-flash`. The same `--disable-thinking` option
 sends DeepSeek's native thinking control.
+
+### Reviewing a PR with dependency source
+
+After configuring the provider variables above, install the JS/TS parsers and
+review a local target checkout with the relevant dependency release tags:
+
+```bash
+pip install -e '.[javascript]'
+python -m marshal_core.cli review-git /path/to/target BASE_SHA HEAD_SHA \
+  --dependency-source '@example/sdk=/path/to/sdk-source' \
+  --split-large-patch --max-calls 12 --review-timeout 300 > review.json
+```
+
+Replace the package alias with its actual npm name. Both target commits and the
+dependency's tagged source objects must already be available locally. Repeat
+`--dependency-source` for additional dependencies; source acquisition is manual.
+For Python build-profile checks, use the Python package name as the alias instead.
+No manifest is required for these automatic checks.
+
+Inspect both the overall `status` and `cross_repository` in `review.json`:
+
+| Cross-repository status | Meaning |
+|---|---|
+| `not_configured` | No dependency source checkouts were supplied. |
+| `not_applicable` | No supported changed import or dependency configuration was selected. |
+| `checked` | The selected supported checks completed within the declared scope. |
+| `partial` | Some checks or evidence were unavailable, unsupported, or omitted by budget. |
+
+`checked` does not mean all dependency behavior has been checked. Inspect `checks`
+for selected versions and source commits, `candidate_count` and `candidates_sent`
+for evidence delivery, and `omitted_candidates` for budget exclusions. Raw
+`versioned_import_candidates` describe source-backed compatibility candidates;
+they are separate from model `findings` and do not establish operational impact.
+The CLI exits with 0 for a complete report, 2 for a degraded report that must be
+inspected, and 1 for invalid input or configuration. A degraded report can retain
+useful findings; an empty report with partial coverage is not an all-clear.
+
+Before opening an issue, comment, or repair PR, reproduce the claimed failure,
+check a working control, and confirm that the current upstream PR head still
+contains the problem. The command generates a local report and does not publish
+to GitHub.
+
+Code checkpoint `3f25a83` passed 859 tests, with 17 skipped and one expected-failure
+test passing unexpectedly. This validates implementation behavior, not the
+reviewer's recall or precision on unseen PRs.
 
 Use `python -m marshal_core.cli review-git /path/to/checkout BASE HEAD` to
 investigate a revision pair without an evidence manifest. The model can request
