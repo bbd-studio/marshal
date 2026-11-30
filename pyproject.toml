@@ -17,6 +17,7 @@ dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff==0.15.15"]
 # zizmor: deterministic GitHub Actions security auditor — the backstop for `cli ci-scan`
 # (CI/CD gate). Without it ci-scan degrades to escalate. Install via `pip install -e .[ci]`.
 ci = ["zizmor>=1.0"]
+javascript = ["tree-sitter>=0.25,<0.26", "tree-sitter-javascript>=0.25,<0.26", "tree-sitter-typescript>=0.23,<0.24"]
 mcp = ["mcp>=1.2,<2"]
 
 [tool.pytest.ini_options]

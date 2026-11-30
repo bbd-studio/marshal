@@ -23,6 +23,7 @@ from pydantic import (
 from marshal_core.review import aggregate_review
 from marshal_core.review_binary_diff import prepare_review_input
 from marshal_core.review_checks import CheckComparison, CheckEvidence, combine_check_evidence, compare_checks
+from marshal_core.review_dependency_context import source_excerpt_guidance, versioned_import_guidance
 from marshal_core.review_css_contracts import CSS_CONTRACT_OBSERVATIONS, css_contracts
 from marshal_core.review_git_tuple_ordering import tuple_sort_guidance
 from marshal_core.review_go_numeric_contracts import go_numeric_guidance
@@ -1206,14 +1207,7 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
                 + json.dumps([item.model_dump() for item in writes]),
             )
         if versioned:
-            blocks.append(
-                "Pinned dependency import candidates. A required import is available in the prior "
-                "dependency pin or another build profile and unavailable in the affected version. "
-                "Confirm the import boundary and its operational impact. When present_members are listed, "
-                "the affected version declares those names in the same module. Attribute a missing export "
-                "only to the member shown as absent.\n"
-                + json.dumps([item.model_dump() for item in versioned]),
-            )
+            blocks.append(versioned_import_guidance(versioned))
         if native:
             blocks.append(
                 "Pinned native import candidates. New eager imports reach operators absent from the "
@@ -1240,8 +1234,7 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
                 "reporting an import failure.\n" + json.dumps(data),
             )
         for source in excerpts:
-            location = f"{source.repository}@{source.revision}/{source.path}:{source.start_line}"
-            blocks.append(f"Pinned {source.role} source {location}\n{source.text}")
+            blocks.append(source_excerpt_guidance(source))
         if text := render_observation_context(rows):
             if evidence is not None:
                 blocks.insert(0, text)

@@ -21,8 +21,9 @@ from marshal_core.review_checks import compare_checks
 from marshal_core.review_git_component_context import changed_components
 from marshal_core.review_evidence import _git
 from marshal_core.review_git_dependencies import (
-    dependency_commit, dependency_tags, discover_git_dependency_imports, find_dependency_source,
+    dependency_commit, dependency_tags, dependency_coverage, find_dependency_source, scan_git_dependencies,
 )
+from marshal_core.review_dependency_context import dependency_context
 from marshal_core.review_git_finding_examples import check_examples
 from marshal_core.review_git_js_examples import observe_js_examples
 from marshal_core.review_git_native_contracts import native_contract_observations
@@ -55,6 +56,7 @@ from marshal_core.review_markdown_contracts import (
 from marshal_core.review_git_zero_flow import git_zero_flows
 from marshal_core.review_git_option_defaults import git_option_defaults
 from marshal_core.review_patch_locations import patch_deletion_anchors, patch_file_paths, patch_locations
+from marshal_core.review_patch_units import hunk_units
 from marshal_core.review_value_fixtures import ValueFixtureSet, build_value_fixture_evidence
 from marshal_core.review_patch_units import review_input
 from marshal_core.review_yaml_contracts import yaml_literal_guidance, yaml_literal_observations
@@ -341,8 +343,15 @@ def review_git(
         return forwarding_observations(patch_locations(unit), lines)
 
     dependencies = dependency_sources or {}
-    if len(dependencies) > 16 or any(not name.isidentifier() or name == "local" for name in dependencies):
+    if len(dependencies) > 16 or any(
+        not re.fullmatch(r"(?:@[a-zA-Z0-9_.-]+/)?[a-zA-Z_][a-zA-Z0-9_.-]*", name) or name == "local"
+        for name in dependencies
+    ):
         raise ValueError("supply at most 16 dependency checkouts with distinct source aliases")
+    dependency_candidates, dependency_sources_found, dependency_errors, dependency_checks = (
+        scan_git_dependencies(checkout, dependencies, patch, revisions["base"], revisions["head"])
+        if dependencies else ([], [], [], [])
+    )
 
     def trait_observations(locations, read):
         return php_trait_observations(locations, read, dependencies)
@@ -365,9 +374,44 @@ def review_git(
             result["literal_example_observations"] = observations
 
     if oversized and split_large_patch:
+        selected, selected_sources = [], []
+        # Test the complete, path-routed request plan before any model calls.
+        # Evidence that cannot fit is retained as an explicit coverage gap.
+        for anchor in dict.fromkeys(row.anchor_path for row in dependency_candidates):
+            trial = [*selected, *(row for row in dependency_candidates if row.anchor_path == anchor)]
+            trial_sources = [*selected_sources, *(source for source in dependency_sources_found if anchor in source.paths)]
+
+            def related(unit):
+                unit_paths = patch_file_paths(unit)
+                rows = [row for row in trial if row.anchor_path in unit_paths]
+                excerpts = [source for source in trial_sources if unit_paths.intersection(source.paths)]
+                blocks = [dependency_context(rows, excerpts)]
+                if fixture_observations is not None:
+                    compared = compare_checks(fixture_checks.checks)
+                    observed = linked_observation_rows(fixture_observations.model_dump()["observations"], compared, patch)
+                    unit_lines = patch_locations(unit)
+                    applicable = [row for tags, line, row, _ in observed
+                                  if (not tags or tags & unit_paths)
+                                  and (line is None or line in unit_lines.get(next(iter(tags)), {}))]
+                    blocks.insert(0, render_observation_context(applicable))
+                return "\n\n".join(filter(None, blocks))
+
+            try:
+                planned = hunk_units(patch, "", max_input_chars, context_for_patch=related)
+            except ValueError:
+                continue
+            if len(planned) <= max_calls:
+                selected, selected_sources = trial, trial_sources
+        dependency_evidence = ReviewEvidenceBundle(
+            repository="local", patch_sha256=sha256(patch.encode()).hexdigest(),
+            base_revision=revisions["base"], head_revision=revisions["head"],
+            sources=selected_sources, versioned_imports=selected,
+            observations=fixture_observations.observations if fixture_observations is not None else [],
+        ) if selected else None
         result = review_patch(patch, model, scope="hunk", lenses=("correctness",), max_calls=max_calls,
                               max_input_chars=max_input_chars, max_output_tokens=max_output_tokens,
-                              checks=fixture_checks, observations=fixture_observations,
+                              checks=fixture_checks, observations=fixture_observations if dependency_evidence is None else None,
+                              evidence=dependency_evidence,
                               prioritize_impact=True, separate_support_files=True, check_css_contracts=check_css_contracts,
                               compact_binary_headers=compact_binary_headers,
                               tuple_ordering_for_patch=unit_tuple_sorts if check_stdlib_call_context else None,
@@ -390,9 +434,12 @@ def review_git(
             "status": result["status"], "mode": "full_patch_hunk_groups",
             "groups": len(result["units"]),
             "groups_completed": sum(call["status"] == "complete" for call in result["calls"]),
-            "calls": [], "source_count": 0,
-            "lookups": [], "unavailable": [],
+            "calls": [], "source_count": len(selected_sources),
+            "lookups": [], "unavailable": dependency_errors,
         }
+        result["cross_repository"] = dependency_coverage(dependencies, dependency_checks, dependency_candidates, selected)
+        if result["cross_repository"]["status"] == "partial":
+            result["status"] = "degraded"
         if check_finding_examples:
             attach_example_checks(result)
         return result
@@ -401,7 +448,7 @@ def review_git(
     repository = "local"
     sources, history, investigated, versions = [], [], [], []
     seen = set()
-    unavailable = []
+    unavailable = list(dependency_errors)
     source_chars = 0
     catalog = {}
     questions = {}
@@ -439,21 +486,15 @@ def review_git(
                 catalog[name] = dependency_tags(source)
             except ValueError as error:
                 unavailable.append({"dependency": name, "error": str(error)})
-        candidates, snippets, errors = discover_git_dependency_imports(
-            checkout, {name: dependencies[name] for name in catalog}, patch, revisions["base"], revisions["head"],
-        )
-        unavailable.extend(errors)
-        for candidate in candidates[:20]:
-            cost = len(candidate.model_dump_json()) + 20
-            if source_chars + cost > source_limit // 2:
-                break
-            versions.append(candidate)
-            source_chars += cost
-        for source in snippets:
-            cost = len(source.text) + len(source.path) + 100
-            if source_chars + cost > source_limit // 2:
-                break
-            sources.append(source)
+        for anchor in dict.fromkeys(row.anchor_path for row in dependency_candidates):
+            related = [row for row in dependency_candidates if row.anchor_path == anchor]
+            snippets = [source for source in dependency_sources_found if anchor in source.paths]
+            cost = sum(len(row.model_dump_json()) + 20 for row in related)
+            cost += sum(len(source.text) + len(source.path) + 100 for source in snippets)
+            if len(versions) + len(related) > 20 or source_chars + cost > source_limit // 2:
+                continue
+            versions.extend(related)
+            sources.extend(snippets)
             source_chars += cost
     if versions:
         history.append({"dependency_profile_candidates": [row.model_dump() for row in versions]})
@@ -752,6 +793,9 @@ def review_git(
                           evidence=evidence, checks=fixture_checks, lenses=("correctness",), max_calls=1,
                           max_input_chars=max_input_chars, max_output_tokens=max_output_tokens, prioritize_impact=True,
                           check_css_contracts=check_css_contracts, compact_binary_headers=compact_binary_headers)
+    result["cross_repository"] = dependency_coverage(dependencies, dependency_checks, dependency_candidates, versions)
+    if result["cross_repository"]["status"] == "partial":
+        result["status"] = "degraded"
     result["investigation"] = {"base_revision": revisions["base"], "head_revision": revisions["head"],
                                "calls": investigated, "lookups": history, "source_count": len(sources),
                                "unavailable": unavailable,

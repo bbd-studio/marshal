@@ -168,6 +168,46 @@ with release tags. Marshal compares newly required named Python imports against
 exact pins it finds in tracked build YAML. Model investigations can also search
 the supplied tagged releases. Available tags describe source access and do not
 imply that a project deploys each version.
+Cross-repository checks also run when `--split-large-patch` groups a large diff.
+Dependency candidates and their pinned source are routed to relevant changed files.
+When evidence cannot fit the character or call budget, it is listed under
+`cross_repository.omitted_candidates`; the review is degraded rather than silently
+claiming full coverage. Ordinary reviews report the same coverage information.
+
+For JavaScript and TypeScript, install `pip install -e '.[javascript]'` and supply
+the npm package name as its source alias, for example
+`--dependency-source @example/sdk=/path/to/sdk-source`.
+Marshal checks added static named/default imports and unchanged consumers affected
+by a dependency pin change. Configuration changes include consumers under the
+changed configuration directory. Large scans narrow the file list to quoted
+references to the dependency and prioritize modified source before applying the
+scan cap. The npm scanner resolves direct exact `package.json`
+versions or Node's nearest installation in npm `package-lock.json` v2/v3, including
+nested workspace installations. Supported locked ranges are exact versions, full
+three-component `^`/`~` ranges and `*`, with conservative prerelease handling.
+The provider checkout must contain the matching release tag and a root
+`package.json` with the same package name and version.
+
+The JS/TS check models Node ESM runtime exports: literal entries and subpaths,
+`import`/`default` conditions, and bounded relative named/star re-export graphs.
+Type-only imports are excluded. Published entry files must exist in the selected
+Git tree; Marshal does not build or execute dependency code to obtain them.
+The `cross_repository` report lists selected versions, source commits, checks,
+and explicit gaps. Missing parsers, source objects, unsupported resolution and
+budget omissions make configured coverage partial and the review degraded.
+CommonJS, browser-specific conditions, export patterns, pnpm/Bun lockfiles,
+provider monorepo package discovery, automatic repository downloads and installed
+npm artifact verification remain outside this check's scope. Local Git source is
+evidence of that source revision, not proof that an npm artifact is identical.
+
+Run `pytest -q tests/test_review_cross_repository.py` to replay the public-entry
+multi-repository controls, whole/grouped budget comparisons and an independent
+Node missing-export/working-export control. These tests validate evidence
+collection and routing; model recall still requires independent PR evaluation.
+
+For JavaScript workspace imports, Marshal can read exact npm resolutions from
+Yarn lockfile formats 8 and 10. It checks the owning workspace's direct
+declaration and uses the selected local dependency release for export checks.
 Git review also traces newly returned zero values through a bounded set of
 Python callers to operations that divide by them. The raw
 `static_value_candidates` include pinned source locations for the trace.

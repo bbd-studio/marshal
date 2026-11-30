@@ -76,7 +76,7 @@ def _yaml_paths(checkout, commit, package, changed):
             yield path
 
 
-def discover_git_dependency_imports(checkout, sources, patch, base, head):
+def discover_git_dependency_imports(checkout, sources, patch, base, head, *, coverage=None):
     """Infer a profile scan from source access, named imports, and tracked YAML."""
     locations = patch_locations(patch)
     checkouts = {"local": checkout, **sources}
@@ -98,7 +98,8 @@ def discover_git_dependency_imports(checkout, sources, patch, base, head):
                 continue
             try:
                 body = _parse(read("local", head, path))
-            except ValueError:
+            except (ValueError, RecursionError) as error:
+                unavailable.append({"dependency": package, "path": path, "error": str(error)})
                 continue
             if body and any(
                 lines.get(line) == "changed_line" or lines.get(header) == "changed_line"
@@ -111,6 +112,8 @@ def discover_git_dependency_imports(checkout, sources, patch, base, head):
     for package, dependency in sources.items():
         if not imports_changed(package):
             continue
+        checked_profiles = 0
+        checked_pins = []
         try:
             files = list(dict.fromkeys(_yaml_paths(checkout, head, package, locations)))[:16]
         except ValueError as error:
@@ -135,6 +138,11 @@ def discover_git_dependency_imports(checkout, sources, patch, base, head):
                 found, snippets = discover_dependency_imports(
                     patch, "local", base, head, spec, tracked=tracked, read=read, resolve=lambda repo, commit: commit,
                 )
+                checked_profiles += len(profiles)
+                for name, profile in profiles.items():
+                    pin = next(pin for path, pin in pins if list(path) == profile["version_path"])
+                    checked_pins.append({"config_path": file, "profile": name, "version": pin,
+                                         "revision": versions[pin]})
             except (ValueError, yaml.YAMLError, RecursionError) as error:
                 unavailable.append({"dependency": package, "path": file, "error": str(error)})
                 continue
@@ -142,12 +150,56 @@ def discover_git_dependency_imports(checkout, sources, patch, base, head):
             for source in snippets:
                 key = source.repository, source.revision, source.path, source.start_line, source.sha256, tuple(source.paths)
                 excerpts[key] = source
+        if coverage is not None:
+            coverage.append({
+                "dependency": package, "mechanism": "python_build_profiles",
+                "status": "checked" if checked_profiles else "unavailable",
+                "profiles_checked": checked_profiles,
+                "pins": checked_pins,
+                **({"reason": "no locally resolvable pair of exact YAML build pins"} if not checked_profiles else {}),
+            })
     return candidates, list(excerpts.values()), unavailable
+
+
+def scan_git_dependencies(checkout, sources, patch, base, head):
+    from marshal_core.review_js_dependencies import discover_js_dependency_imports
+
+    coverage = []
+    candidates, excerpts, unavailable = discover_git_dependency_imports(
+        checkout, sources, patch, base, head, coverage=coverage,
+    )
+    js_candidates, js_excerpts, js_coverage = discover_js_dependency_imports(
+        checkout, sources, patch, base, head, resolve=dependency_commit, tags=dependency_tags,
+    )
+    coverage.extend(js_coverage)
+    coverage.extend({**item, "status": "unavailable", "reason": item["error"]} for item in unavailable)
+    for package in sources:
+        if not any(row["dependency"] == package for row in coverage):
+            coverage.append({"dependency": package, "status": "not_applicable",
+                             "reason": "no supported changed import or npm pin change"})
+    return [*candidates, *js_candidates], [*excerpts, *js_excerpts], unavailable, coverage
+
+
+def dependency_coverage(sources, coverage, candidates, sent, *, omitted_reason="input budget"):
+    sent_keys = {item.model_dump_json() for item in sent}
+    omitted = [item for item in candidates if item.model_dump_json() not in sent_keys]
+    incomplete = omitted or any(row["status"] == "unavailable" for row in coverage)
+    return {
+        "status": ("not_configured" if not sources else "partial" if incomplete else
+                   "not_applicable" if all(row["status"] == "not_applicable" for row in coverage) else "checked"),
+        "scope": "configured local dependencies; supported static import contracts only",
+        "checks": coverage, "candidate_count": len(candidates), "candidates_sent": len(sent),
+        "omitted_candidates": [
+            {"dependency": item.dependency_repository, "anchor_path": item.anchor_path,
+             "line": item.line, "member": item.member, "reason": omitted_reason} for item in omitted
+        ],
+    }
 
 
 def find_dependency_source(checkout, commit, term, limit):
     matches = _git(checkout, "grep", "-n", "-z", "-I", "-F", "-m", "1", "-e", term, commit,
-                   "--", "*.py", "*.md", "*.rst", allow_no_match=True)
+                   "--", "*.py", "*.js", "*.mjs", "*.jsx", "*.ts", "*.mts", "*.tsx", "*.json",
+                   "*.md", "*.rst", allow_no_match=True)
     prefix = commit + ":"
     sources = []
     for entry in matches.split("\n"):
