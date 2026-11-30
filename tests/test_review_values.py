@@ -10,6 +10,7 @@ from marshal_core.review_values import (
     EquivalenceRunCheck,
     ObservedValue,
     PathObservations,
+    TimedOutValue,
     UnavailableValue,
     ValueCheck,
     ValueRun,
@@ -1531,6 +1532,58 @@ def test_application_outcome_changes_keep_status_and_ignore_exception_messages()
         "kind": "raised",
         "exception_type": "ValueError",
     }
+
+
+def test_pending_application_at_deadline_is_a_failure_and_not_a_measurement_error():
+    timeout = TimedOutValue(deadline_ms=700, progress={"completed": 0})
+    initial = pair("pending", 0, 0, 0).model_copy(update={"head": timeout})
+    harness_error = initial.model_copy(update={
+        "id": "harness",
+        "head": UnavailableValue(status="error", evidence="Verifier failed during setup."),
+    })
+    changed_deadline = initial.model_copy(update={
+        "id": "different-deadlines",
+        "base": timeout,
+        "head": TimedOutValue(deadline_ms=300),
+    })
+    report = compare_checks(evidence([initial, harness_error, changed_deadline]).checks)
+    assert report["regressions"] == ["pending"]
+    assert report["incomparable"] == ["harness", "different-deadlines"]
+    assert report["outcome_changes"] == ["pending"]
+    head = report["comparisons"][0]["head"]
+    assert head["outcome"] == {"kind": "timed_out", "deadline_ms": 700}
+    assert "did not complete within 700 ms" in head["evidence"]
+
+
+def test_pending_application_is_distinct_from_a_timeout_exception():
+    from marshal_core.review_values import ExceptionCheck, ExceptionSpec, RaisedValue
+
+    check = ExceptionCheck(
+        id="raised-timeout", title="Operation raises TimeoutError",
+        expected_exception=ExceptionSpec(exception_type="TimeoutError"),
+        base=RaisedValue(exception_type="TimeoutError"),
+        head=TimedOutValue(deadline_ms=700),
+    )
+    report = compare_checks(evidence([check]).checks)
+    assert report["regressions"] == ["raised-timeout"]
+    assert report["outcome_changes"] == ["raised-timeout"]
+
+
+def test_candidate_timeout_fails_equivalence_and_reference_timeout_is_indeterminate():
+    complete = ObservedValue(value=2)
+    timed_out = TimedOutValue(deadline_ms=700)
+    valid = PathObservations(reference=complete, candidate=complete)
+    absent = EquivalenceCheck(
+        id="candidate-pending", title="Candidate completes", base=valid,
+        head=PathObservations(reference=complete, candidate=timed_out),
+    )
+    bad_oracle = EquivalenceCheck(
+        id="reference-pending", title="Reference completes", base=valid,
+        head=PathObservations(reference=timed_out, candidate=complete),
+    )
+    report = compare_checks(evidence([absent, bad_oracle]).checks)
+    assert report["regressions"] == ["candidate-pending"]
+    assert report["incomparable"] == ["reference-pending"]
 
 
 def test_scoped_tolerance_matches_only_configured_numeric_fields():

@@ -14,6 +14,7 @@ from marshal_core.review_values import (
     NumericRelationCheck,
     PathObservations,
     RaisedValue,
+    TimedOutValue,
     UnavailableValue,
     ValueCheck,
     ValueObservation,
@@ -44,9 +45,16 @@ class ValueFixture(BaseModel):
     input: JsonValue
     check: ValueCheck | ExceptionCheck | EquivalenceCheck | NumericRelationCheck
     paths: list[str] = Field(default_factory=list)
+    head_line: int | None = Field(default=None, gt=0)
     verify: FixtureVerification | None = None
     environment: dict[str, JsonValue] | None = None
     impact: Literal["startup_blocked", "workflow_blocked", "data_loss", "wrong_result"] | None = None
+
+    @model_validator(mode="after")
+    def validate_head_line(self):
+        if self.head_line is not None and len(self.paths) != 1:
+            raise ValueError("a fixture head_line requires exactly one path")
+        return self
 
 
 class ValueFixtureSet(BaseModel):
@@ -75,6 +83,8 @@ def _observed_payload(observation: ValueObservation | PathObservations) -> JsonV
         }
     if isinstance(observation, UnavailableValue):
         return {"status": observation.status}
+    if isinstance(observation, TimedOutValue):
+        return observation.model_dump(exclude_none=True)
     if isinstance(observation, RaisedValue):
         return {
             "status": observation.status,
@@ -91,6 +101,13 @@ def _evaluate_fixture_checks(diff: str, fixtures: ValueFixtureSet) -> CheckEvide
         base_revision=fixtures.base_revision, head_revision=fixtures.head_revision,
         definition_sha256=fixtures.definition_sha256,
     )
+
+
+def _fixture_contract(check) -> dict[str, JsonValue]:
+    rules = check.model_dump(mode="json", exclude={"id", "title", "base", "head"}, exclude_defaults=True)
+    if isinstance(check, EquivalenceCheck):
+        return {"path_equivalence": True, **rules}
+    return rules
 
 
 def build_value_fixture_feedback(diff: str, fixtures: ValueFixtureSet) -> list[FixtureFeedback]:
@@ -142,9 +159,11 @@ def build_value_fixture_evidence(
     incomparable = set(compare_checks(evidence.checks)["incomparable"])
     rows = [
         ReviewObservation(
-            input=fixture.input, paths=fixture.paths, check_id=fixture.check.id, environment=fixture.environment,
+            input=fixture.input, paths=fixture.paths, head_line=fixture.head_line,
+            check_id=fixture.check.id, environment=fixture.environment,
             impact=fixture.impact,
             base=_observed_payload(fixture.check.base), head=_observed_payload(fixture.check.head),
+            contract=_fixture_contract(fixture.check),
         )
         for fixture in fixtures.fixtures
         if fixture.check.id not in incomparable

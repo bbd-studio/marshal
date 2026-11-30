@@ -292,13 +292,17 @@ def cmd_review_api(a) -> int:
         reports.append(fixture_checks)
     checks = reports[0] if len(reports) == 1 else reports or None
     evidence = ReviewEvidenceBundle.model_validate_json(Path(a.evidence_bundle).read_bytes()) if a.evidence_bundle else None
+    model = ChatCompletionsModel(name, base_url, key, disable_thinking=a.disable_thinking,
+                                 review_timeout=a.review_timeout)
     result = review_patch(
-        patch, ChatCompletionsModel(name, base_url, key, disable_thinking=a.disable_thinking),
+        patch, model,
         context=context, lenses=tuple(a.lens or LENSES), max_input_chars=a.max_input_chars,
         max_output_tokens=a.max_output_tokens, scope=a.scope, max_calls=a.max_calls, checks=checks,
         trace_edge_cases=a.trace_edge_cases, observations=observations,
         evidence=evidence, prioritize_impact=a.prioritize_impact,
     )
+    if model.retry_events:
+        result["provider_retries"] = model.retry_events
     _emit(result)
     return 0 if result["status"] == "complete" else 2
 
@@ -317,6 +321,7 @@ def cmd_review_evidence(a) -> int:
 def cmd_review_git(a) -> int:
     from marshal_core.review_api import ChatCompletionsModel
     from marshal_core.review_git import review_git
+    from marshal_core.review_value_fixtures import ValueFixtureSet
 
     name = a.model or os.environ.get("MARSHAL_MODEL")
     base_url = a.base_url or os.environ.get("MARSHAL_API_BASE_URL")
@@ -329,11 +334,31 @@ def cmd_review_git(a) -> int:
         if not (separator and package and checkout) or package in dependencies:
             return _fail("dependency sources must be distinct PACKAGE=CHECKOUT pairs")
         dependencies[package] = Path(checkout)
+    fallback = None
+    if a.fallback_model or a.fallback_base_url or a.fallback_reasoning_effort:
+        fallback_key = os.environ.get("MARSHAL_FALLBACK_API_KEY")
+        if not (a.fallback_model and a.fallback_base_url and fallback_key):
+            return _fail("supply --fallback-model, --fallback-base-url and MARSHAL_FALLBACK_API_KEY together")
+        fallback = ChatCompletionsModel(a.fallback_model, a.fallback_base_url, fallback_key,
+                                        disable_thinking=a.disable_thinking,
+                                        reasoning_effort=a.fallback_reasoning_effort)
+    model = ChatCompletionsModel(name, base_url, key, disable_thinking=a.disable_thinking,
+                                 review_timeout=a.review_timeout, fallback=fallback)
+    fixtures = ValueFixtureSet.model_validate_json(Path(a.value_fixtures).read_bytes()) if a.value_fixtures else None
     result = review_git(
-        Path(a.checkout), a.base, a.head, ChatCompletionsModel(name, base_url, key, disable_thinking=a.disable_thinking),
+        Path(a.checkout), a.base, a.head, model,
         max_calls=a.max_calls, max_input_chars=a.max_input_chars, max_output_tokens=a.max_output_tokens,
-        dependency_sources=dependencies,
+        dependency_sources=dependencies, check_native_contracts=a.check_native_contracts,
+        check_finding_examples=a.check_finding_examples,
+        check_stdlib=a.check_stdlib, check_stdlib_call_context=a.check_stdlib_call_context,
+        check_css_contracts=a.check_css_contracts,
+        compact_binary_headers=a.compact_binary_headers,
+        stdlib_interpreters=tuple(a.stdlib_python),
+        split_large_patch=a.split_large_patch,
+        value_fixtures=fixtures,
     )
+    if model.retry_events:
+        result["provider_retries"] = model.retry_events
     _emit(result)
     return 0 if result["status"] == "complete" else 2
 
@@ -1297,6 +1322,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="repeat to select perspectives; default runs all")
     api.add_argument("--max-input-chars", type=int, default=95_000)
     api.add_argument("--max-output-tokens", type=int, default=4700)
+    api.add_argument("--review-timeout", type=float,
+                     help="total review time in seconds, enabling one shared provider recovery attempt")
     api.add_argument("--scope", choices=("patch", "file", "hunk"), default="patch")
     api.add_argument("--max-calls", type=int, default=12)
     api.add_argument("--disable-thinking", action="store_true",
@@ -1311,11 +1338,35 @@ def build_parser() -> argparse.ArgumentParser:
     git_review.add_argument("checkout", help="local Git checkout")
     git_review.add_argument("base", help="Git base revision")
     git_review.add_argument("head", help="Git head revision")
+    git_review.add_argument("--value-fixtures", help="paired JSON results bound to the resolved Git revisions and diff")
     git_review.add_argument("--model", help="model ID (defaults to MARSHAL_MODEL)")
     git_review.add_argument("--base-url", help="Chat Completions base URL (defaults to MARSHAL_API_BASE_URL)")
-    git_review.add_argument("--max-calls", type=int, default=3)
+    git_review.add_argument("--max-calls", type=int, default=3,
+                            help="model calls for the planned review, excluding one shared recovery attempt")
     git_review.add_argument("--max-input-chars", type=int, default=95_000)
     git_review.add_argument("--max-output-tokens", type=int, default=4700)
+    git_review.add_argument("--review-timeout", type=float, default=300,
+                            help="seconds for review requests and one recovery attempt, with time reserved for final review")
+    git_review.add_argument("--check-native-contracts", action="store_true",
+                            help="include measured C, Rust YAML, Go numeric, and Markdown parser behavior")
+    git_review.add_argument("--check-finding-examples", action="store_true",
+                            help="check Python signatures and supported JavaScript string examples in findings")
+    git_review.add_argument("--check-stdlib", action="store_true",
+                            help="include measured standard-library examples from the review host")
+    git_review.add_argument("--check-css-contracts", action="store_true",
+                            help="attach measured browser behavior for matching CSS changes")
+    git_review.add_argument("--compact-binary-headers", action="store_true",
+                            help="send a reversible inventory of repetitive binary diff headers")
+    git_review.add_argument("--check-stdlib-call-context", action="store_true",
+                            help="include unchanged library calls and tuple ordering context in changed Python functions")
+    git_review.add_argument("--split-large-patch", action="store_true",
+                            help="review oversized Git diffs in complete hunk groups within the call limit")
+    git_review.add_argument("--stdlib-python", type=Path, action="append", default=[],
+                            help="absolute trusted Python executable for additional standard-library observations")
+    git_review.add_argument("--fallback-model", help="backup model for a transient provider failure")
+    git_review.add_argument("--fallback-base-url", help="backup HTTPS provider, using MARSHAL_FALLBACK_API_KEY")
+    git_review.add_argument("--fallback-reasoning-effort", choices=("minimal", "low", "medium", "high"),
+                            help="reasoning effort for the backup provider")
     git_review.add_argument("--disable-thinking", action="store_true")
     git_review.add_argument("--dependency-source", action="append", default=[], metavar="PACKAGE=CHECKOUT",
                             help="local tagged dependency source, reusable across reviews")

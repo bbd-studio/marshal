@@ -31,16 +31,20 @@ def _same_path(header: str) -> str | None:
     return None
 
 
-def _scan_patch(patch: str) -> tuple[dict[str, dict[int, str]], set[str]]:
+def _scan_patch(
+    patch: str, deletion_anchors: dict[str, set[int]] | None = None,
+) -> tuple[dict[str, dict[int, str]], set[str]]:
     by_file: dict[str, dict[int, str]] = {}
     paths: set[str] = set()
     current: dict[int, str] | None = None
+    current_path = None
     left = right = line_number = 0
     git_prefix: bool | None = None
     before_path = None
     for line in patch.splitlines():
         if line.startswith("diff --git "):
             current = None
+            current_path = None
             left = right = 0
             git_prefix = line[11:].startswith(("a/", '"a/'))
             before_path = None
@@ -50,6 +54,8 @@ def _scan_patch(patch: str) -> tuple[dict[str, dict[int, str]], set[str]]:
             marker = line[:1]
             if marker not in {" ", "-", "+"}:
                 continue
+            if marker == "-" and left and current_path is not None and deletion_anchors is not None:
+                deletion_anchors.setdefault(current_path, set()).add(line_number)
             if marker in {" ", "-"} and left:
                 left -= 1
             if marker in {" ", "+"} and right:
@@ -70,8 +76,10 @@ def _scan_patch(patch: str) -> tuple[dict[str, dict[int, str]], set[str]]:
                 head_path = path.removeprefix("b/") if prefixed else path
                 paths.add(head_path)
                 current = by_file.setdefault(head_path, {})
+                current_path = head_path
             else:
                 current = None
+                current_path = None
         elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
             if path := _path(line.split(" ", 2)[2]):
                 paths.add(path)
@@ -80,13 +88,21 @@ def _scan_patch(patch: str) -> tuple[dict[str, dict[int, str]], set[str]]:
             if hunk:
                 before, number, after = hunk.groups()
                 left, right = int(before or "1"), int(after or "1")
-                line_number = int(number)
+                # A zero-length head range names the line before the deletion boundary.
+                line_number = int(number) + (right == 0)
     return by_file, paths
 
 
 def patch_locations(patch: str) -> dict[str, dict[int, str]]:
     """Index lines in head hunks and retain files with empty hunks."""
     return _scan_patch(patch)[0]
+
+
+def patch_deletion_anchors(patch: str) -> dict[str, set[int]]:
+    """Return the next head-side line at each deletion boundary."""
+    anchors: dict[str, set[int]] = {}
+    _scan_patch(patch, anchors)
+    return anchors
 
 
 def patch_file_paths(patch: str) -> set[str]:

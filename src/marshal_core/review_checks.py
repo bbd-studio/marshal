@@ -20,7 +20,14 @@ class RaisedOutcome(BaseModel):
     exception_type: str = Field(min_length=1)
 
 
-ApplicationOutcome = Annotated[ReturnedOutcome | RaisedOutcome, Field(discriminator="kind")]
+class TimedOutOutcome(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal["timed_out"] = "timed_out"
+    deadline_ms: int = Field(gt=0)
+
+
+ApplicationOutcome = Annotated[ReturnedOutcome | RaisedOutcome | TimedOutOutcome, Field(discriminator="kind")]
 
 
 class CheckObservation(BaseModel):
@@ -94,10 +101,12 @@ def compare_checks(comparisons: list[CheckComparison]) -> dict:
         base, head = check.base, check.head
         status = "unchanged"
         if (base.revision == head.revision
-                or base.definition_sha256 != head.definition_sha256):
+                or base.definition_sha256 != head.definition_sha256
+                or (isinstance(base.outcome, TimedOutOutcome) and isinstance(head.outcome, TimedOutOutcome)
+                    and base.outcome.deadline_ms != head.outcome.deadline_ms)):
             status = "incomparable"
-        elif base.status == "not_applicable" and head.status == "fail":
-            status = "newly_applicable_failure"
+        elif base.status == "not_applicable" and head.status in {"pass", "fail"}:
+            status = "newly_applicable_pass" if head.status == "pass" else "newly_applicable_failure"
         elif {base.status, head.status} & {"error", "skipped", "not_applicable"}:
             status = "incomparable"
         elif base.status == "pass" and head.status == "fail":
@@ -107,7 +116,7 @@ def compare_checks(comparisons: list[CheckComparison]) -> dict:
         elif base.status == "fail" and head.status == "fail":
             persistent_failures.append(check.id)
         if (
-            status not in {"incomparable", "newly_applicable_failure"}
+            status not in {"incomparable", "newly_applicable_failure", "newly_applicable_pass"}
             and base.outcome is not None
             and head.outcome is not None
             and base.outcome != head.outcome

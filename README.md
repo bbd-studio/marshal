@@ -152,9 +152,17 @@ sends DeepSeek's native thinking control.
 Use `python -m marshal_core.cli review-git /path/to/checkout BASE HEAD` to
 investigate a revision pair without an evidence manifest. The model can request
 literal searches and source excerpts from the tracked files at either pinned
-revision. The last call reviews the patch and retrieved evidence. `--max-calls`
+revision. Repository-wide searches for a bare identifier give exact declarations
+and matching filenames priority in returned excerpts, even when a file contains
+earlier references. The last call reviews the
+patch and retrieved evidence. `--max-calls`
 counts both investigation and review calls, and the result includes the lookups
 and investigation usage. The checkout must have the relevant Git objects locally.
+Go investigations can specify `receiver` and a method name as `term` to look
+up a declaration on that receiver type.
+Use `review-git --value-fixtures fixtures.json` to include paired runtime results.
+The fixture file uses the same format as `review-api --value-fixtures` and must use
+the resolved base and head commit IDs and the digest of the full Git diff.
 Add `--dependency-source PACKAGE=CHECKOUT` for a reusable local source checkout
 with release tags. Marshal compares newly required named Python imports against
 exact pins it finds in tracked build YAML. Model investigations can also search
@@ -167,6 +175,86 @@ They are separate from model findings and require a reachable runtime scenario.
 Git review also traces boolean defaults introduced by omitted-option guards.
 When a related unchanged Python module reads the same flags, its pinned
 source and the two defaults are included as `static_option_candidates`.
+
+Use `--split-large-patch` to review a Git diff that exceeds the single-request
+character limit. Marshal keeps whole hunks, separates implementation and support
+files when the call budget allows, and reports the number of completed groups.
+Paired runtime evidence counts toward the character limit and follows its tagged
+files into the review groups.
+This path uses the diff in each group as its source. A failed group produces
+a degraded result, with findings retained from groups that finished.
+
+`review-git --compact-binary-headers` can send a reversible inventory of
+standard Git binary diff headers to reduce prompt size. Text diffs, original
+patch digests, and explicitly requested group boundaries stay intact. Without
+`--split-large-patch`, the compact request can qualify for the usual whole-patch
+investigation even when the raw diff exceeds the character limit. Git supplies binary
+metadata such as paths, modes, and object IDs. The output field
+`compacted_binary_headers` identifies which requests used the inventory.
+
+For whole-patch Git review, `--review-timeout` reserves time for a final
+request before investigation starts. The reserve is half the time then
+remaining, capped at the per-request timeout. Investigation requests and
+their transport recovery share the earlier deadline.
+
+For host-observed runtime evidence, use `--check-stdlib` or
+`--check-native-contracts`. The standard-library option includes
+`io.TextIOWrapper` observations for closing, releasing, or detaching a wrapper
+over another stream's buffer. The native option also supplies standalone
+YAML indentation measurements for matching changes to Rust literal block writers.
+It supplies Go decimal round-trip measurements when changed float formatting
+feeds a text unmarshaling callback.
+It also identifies matching Go value-map lookups that pass the address of a
+local struct field, supplies an independent mutation control, and shows
+recognized writebacks to the matching key in the current or base source.
+For matching TypeScript Promise trackers, it can trace Set registration and
+cleanup identities through a newly constructed local import.
+For matching TypeScript module walks with a Vite 7.3.1 dependency declaration,
+it can attach measured pending-transform reuse and shared-leaf controls.
+It includes pinned parameter order at recognized Rust constructor calls that
+reverse adjacent arguments with the same declared type.
+With a supplied tagged dependency checkout, it can also show PHP trait methods
+shared with a newly declared project method and direct trait imports of that method.
+For PHP formatting loops, it can trace a newly added prefix recount to the
+byte offsets captured before the loop.
+For matching Python expression wrappers, it can show inherited rewrites that
+replace false-valued children with `None`.
+It also supplies pandas label-alignment measurements at recognized
+`DataFrame.update` call sites. Whole-patch review can include a pinned
+cross-file call to the enclosing function when it resolves the import.
+For Python and Cython validation, it supplies measured NumPy behavior when
+a changed finiteness check reads the input after a recognized float64 conversion.
+For matching NumPy binary-membership checks on Series, it includes measured
+duration and numeric comparisons from two tested dependency combinations.
+For Markdown, it supplies closing-fence measurements when a changed JSX or TSX
+template adds a directive on the same line before Markdown rendering.
+If the template interpolates a directive label, separate label measurements
+may also fit the request budget.
+`--check-stdlib-call-context` also considers
+unchanged calls in edited Python functions. Changed `isinstance` guards for
+`io.BytesIO` and `http.client.HTTPResponse` can select fixed read sequences
+that distinguish reaching EOF from closing a stream. This option supplies pinned tuple ordering
+observations for matching list-building paths. In grouped reviews, ordering
+observations are sent only with the matching hunks and within the input limit.
+It can also trace a default selector's close and poll methods into a loop and
+attach the observed behavior of the local selector backend. When space allows,
+it includes the tuple shapes returned by directly resolved registration
+factories and the corresponding selector-entry unpacking. Grouped reviews can
+use spare calls to split complete hunks and make room for lifecycle evidence.
+The report's selector lifecycle observations include the source method that
+contains the loop.
+`--stdlib-python` accepts an
+absolute path to a trusted interpreter for cross-version observations.
+`--check-finding-examples` checks Python call signatures in report examples
+against the pinned source and adds the results to `example_validation`.
+It also records the result of supported JavaScript string examples in
+`literal_example_observations`. This covers `split` with unescaped,
+printable ASCII literals and direct split callbacks with a literal default input. A callback
+observation describes only the string operation inside the callback.
+`review-git --check-css-contracts` supplies fixed Chromium measurements for
+matching changes to intrinsic width and nested selectors. The measurements
+describe standalone fixtures. The reviewer checks whether the same style and
+element relationships apply in the patch.
 
 Use `--context path/to/excerpts.txt` to supply caller or contract code. Each lens receives the
 selected diff and excerpts. The caller chooses what source to send to the provider. Libraries can
@@ -311,7 +399,13 @@ python -m marshal_core.cli review-api change.diff --evidence-bundle evidence.jso
 Fixtures can record an `environment` and an `impact` of `startup_blocked`,
 `workflow_blocked`, `data_loss` or `wrong_result`. The result includes
 `verified_regressions` for linked checks that pass on base and fail on head.
-Each entry retains its observed inputs and environment. The impact option
+When any linked checks fail on both revisions, their observations appear under
+`verified_persistent_failures`. A linked check explicitly marked `not_applicable`
+on base and failing on head appears under `verified_newly_applicable_failures`.
+Each entry retains the input, results on both
+revisions, and any recorded environment and impact. For value fixtures, a local
+`contract` field retains the expected value, exception, or comparison rules.
+This field stays in the local evidence and report. The impact option
 prioritizes consequential fixtures and model findings, including when a
 model lens omits a verified check.
 
@@ -328,6 +422,8 @@ sends that row only to units containing one of its paths. Omit the field for a r
 every unit. Use exact repository-relative paths from the diff, including either name of a
 rename. The report includes the observation count and context digest for each unit when paths
 are supplied.
+An observation with one path can also set `head_line` to a line shown in that file's
+head-side patch. Marshal sends it only to the units that show that line.
 
 Use `--scope hunk` for a Git diff that exceeds the input limit. Marshal batches complete hunks in
 order and keeps their original file headers and line coordinates. The input limit includes
@@ -353,11 +449,16 @@ failure on head. The check's evidence text stays in the local report.
 Use `review-api change.diff --value-fixtures fixtures.json` when the test runner can
 produce both outcomes together. The file contains `patch_sha256`, `base_revision`,
 `head_revision`, `definition_sha256`, and a `fixtures` array. Each fixture has an
-`input`, optional `paths`, and a `check` in the format accepted by `checks-values`.
+`input`, optional `paths` and `head_line`, and a `check` in the format accepted by `checks-values`.
 Marshal evaluates the check and links the same recorded outcomes to its result. Checks
 whose outcomes are incomparable stay in the local report. Additional evidence files can
 still be supplied with `--checks`. Python callers can use `build_value_fixture_evidence`
 from `marshal_core.review_value_fixtures`.
+
+Direct fixtures and linked `--checks` with `--observations` also retain verified
+failures in the same `verified_*` report fields when present.
+Set `--review-timeout SECONDS` with `review-api` to set a total model review budget
+and enable one shared recovery attempt. Attempts are recorded under `provider_retries`.
 
 Repeat `--checks` to include independent evidence files in one review, or pass a sequence of
 `CheckEvidence` objects to `review_patch`. The files must refer to the same diff and distinct
@@ -382,7 +483,8 @@ Replay needs neither upstream checkouts nor an API key.
 
 Use a base status of `not_applicable` when a check covers a capability that is unavailable on
 base. Record the reason in its `evidence`. A matching check that fails on head appears under
-`checks.newly_applicable_failures`.
+`checks.newly_applicable_failures`. A matching check that passes on head has comparison
+status `newly_applicable_pass`, so linked observations can provide a passing control.
 
 Comparable checks that fail on both revisions appear under `checks.persistent_failures`.
 The list describes the check outcome across the patch. Use each side's evidence to determine
@@ -470,7 +572,10 @@ evidence = python_call_evidence(
 
 Use `checks-values` for tests that capture return values, output sequences or structured settings.
 An expected-value entry declares an `id`, `title`, `expected` and the `base` and `head`
-observations. An observed result uses `{"status":"observed","value":...}`. For an unavailable
+observations. An observed result uses `{"status":"observed","value":...}`. When the tested
+application is still pending at a measured deadline, use `{"status":"timed_out","deadline_ms":700}`.
+Optional `progress` records intermediate observations before the deadline. A timeout fails
+an expected-result, expected-exception, or numeric-relation check. For an unavailable
 observation, supply a status of `skipped`, `error`, or `not_applicable` with an `evidence` string.
 By default, results use exact JSON value comparison. Array order and string whitespace are significant.
 Object keys are compared in sorted order. Boolean, integer and decimal observations are distinct.
@@ -968,8 +1073,16 @@ review to verify the claim. The command exits with status 2 when it returns part
 status 1 when the input or configuration is invalid. Oversize input is reported before a model call.
 Cached input and reasoning token counts are included when the provider reports them.
 When a provider reports a length limit, Marshal retains complete, validated entries from the
-leading JSON findings array and marks the lens `partial_response`. The review remains
-degraded with exit status 2. Incomplete entries are left out, and the call retains its token usage.
+leading JSON findings array and marks the lens `partial_response` while it is degraded.
+A malformed response with closing findings delimiters can also retain validated leading entries.
+A successful recovery adds its validated findings and retains complete entries from the first
+response. The degraded review exits with status 2 if recovery also fails or is unavailable.
+When room remains in the input budget, output recovery sees those retained entries as context
+so it can focus on distinct findings, including problems reported on the same line.
+In a grouped review with impact prioritization and a total deadline, groups with verified
+regressions that block startup or a workflow or cause data loss get first use of the shared
+recovery attempt for both incomplete output and transient provider failures.
+The call records its token usage.
 Per-call `patch_location_checks` link finding keys to changed lines, context lines, or locations
 outside the supplied head hunks. Findings stay available for review when their location is
 outside the patch. These checks describe the input shown to the lens.

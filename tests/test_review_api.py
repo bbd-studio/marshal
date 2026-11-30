@@ -2,20 +2,23 @@ import json
 from hashlib import sha256
 from io import StringIO
 import subprocess
+from threading import Event
 
 import httpx
 import pytest
 
 from marshal_core import cli
+import marshal_core.review_api as review_api
 from marshal_core.review_api import (
     OBSERVATION_CHECK_POLICY, OBSERVATION_CONTEXT, ChatCompletionsModel,
-    ReviewEvidenceBundle, ReviewObservations, review_patch,
+    ReviewError, ReviewEvidenceBundle, ReviewObservations, review_patch,
 )
 from marshal_core.review_checks import (
     CheckEvidence, JUnitBaseNotApplicable, compare_checks, junit_check_evidence,
 )
 from marshal_core.review_patch_locations import patch_locations
 from marshal_core.review_patch_units import hunk_units, review_input
+from marshal_core.review_value_fixtures import ValueFixtureSet, build_value_fixture_evidence
 
 
 PATCH = "diff --git a/demo.py b/demo.py\n--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
@@ -38,6 +41,437 @@ def reply(findings):
         }}],
         "usage": {"prompt_tokens": 100, "completion_tokens": 50},
     })
+
+
+def test_review_retries_timeout_once_without_changing_request(monkeypatch):
+    monkeypatch.setattr(review_api, "sleep", lambda _: None)
+    payloads = []
+
+    def handle(request):
+        payloads.append(request.content)
+        if len(payloads) in {1, 3}:
+            raise httpx.ReadTimeout("test timeout", request=request)
+        return reply([FINDING])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key",
+                                     client=client, review_timeout=300)
+        report = review_patch(PATCH, model, lenses=("correctness",))
+        with pytest.raises(ReviewError) as failure:
+            model.complete("next stage", PATCH, 4700)
+
+    assert report["status"] == "complete"
+    assert len(payloads) == 3 and payloads[0] == payloads[1]
+    assert failure.value.kind == "provider_timeout"
+    assert failure.value.timeout_phase == "read"
+    event, = model.retry_events
+    assert event["kind"] == "provider_timeout" and event["status"] == "recovered"
+    assert event["initial_timeout_phase"] == "read"
+
+
+@pytest.mark.parametrize("error_type, phase", [
+    (httpx.ConnectTimeout, "connect"), (httpx.ReadTimeout, "read"),
+    (httpx.WriteTimeout, "write"), (httpx.PoolTimeout, "pool"),
+])
+def test_review_reports_timeout_phase_without_provider_diagnostics(error_type, phase):
+    def handle(request):
+        raise error_type("raw upstream diagnostic", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client)
+        report = review_patch(PATCH, model, lenses=("correctness",))
+
+    call, = report["calls"]
+    assert report["status"] == "degraded"
+    assert call["error_kind"] == "provider_timeout"
+    assert call["timeout_phase"] == phase
+    assert "raw upstream diagnostic" not in json.dumps(report)
+
+
+def test_failed_retry_records_initial_and_final_timeout_phases(monkeypatch):
+    monkeypatch.setattr(review_api, "sleep", lambda _: None)
+    timeouts = iter((httpx.ConnectTimeout, httpx.ReadTimeout))
+
+    def handle(request):
+        raise next(timeouts)("timeout", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key",
+                                     client=client, review_timeout=300)
+        report = review_patch(PATCH, model, lenses=("correctness",))
+
+    event, = model.retry_events
+    assert event["initial_timeout_phase"] == "connect"
+    assert event["timeout_phase"] == "read"
+    assert report["calls"][0]["timeout_phase"] == "read"
+
+
+@pytest.mark.parametrize("primary_status, fallback_status, expected", [
+    (429, 200, "recovered"), (503, 401, "failed"), (401, 200, None),
+])
+def test_fallback_uses_one_shared_attempt_and_separate_credentials(primary_status, fallback_status, expected):
+    calls = []
+
+    def handle(request):
+        data = json.loads(request.content)
+        calls.append((request.url.host, request.headers["Authorization"], data))
+        if request.url.host == "primary.example":
+            return httpx.Response(primary_status, headers={"Retry-After": "3600"})
+        return reply([FINDING]) if fallback_status == 200 else httpx.Response(fallback_status)
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        fallback = ChatCompletionsModel("backup", "https://backup.example/v1", "secondary-key",
+                                        client=client, reasoning_effort="low")
+        model = ChatCompletionsModel("main", "https://primary.example/v1", "primary-key",
+                                     client=client, review_timeout=300, fallback=fallback)
+        report = review_patch(PATCH, model, lenses=("correctness",))
+        second = review_patch(PATCH, model, lenses=("correctness",))
+
+    assert report["status"] == ("complete" if expected == "recovered" else "degraded")
+    assert second["status"] == "degraded"
+    assert [c[0] for c in calls] == (
+        ["primary.example", "backup.example", "primary.example"] if expected else ["primary.example"] * 2
+    )
+    assert calls[0][1] == "Bearer primary-key"
+    if expected:
+        assert calls[1][1] == "Bearer secondary-key"
+        assert calls[1][2]["model"] == "backup"
+        assert calls[1][2]["reasoning_effort"] == "low" and "reasoning_effort" not in calls[0][2]
+        assert calls[1][2]["messages"] == calls[0][2]["messages"]
+        assert calls[1][2]["max_tokens"] == calls[0][2]["max_tokens"]
+        event, = model.retry_events
+        assert (event["status"], event["fallback"], event["requests"]) == (expected, True, 1)
+        assert event["initial_provider_status"] == primary_status
+        assert "secondary-key" not in json.dumps(model.retry_events)
+    else:
+        assert model.retry_events == []
+
+
+def test_fallback_requires_https_and_a_distinct_host():
+    for url in ("http://backup.example/v1", "https://primary.example/alternative"):
+        fallback = ChatCompletionsModel("backup", url, "secondary-key")
+        with pytest.raises(ValueError, match="different HTTPS provider"):
+            ChatCompletionsModel("main", "https://primary.example/v1", "primary-key",
+                                 review_timeout=300, fallback=fallback)
+
+
+@pytest.mark.parametrize("status, retry_after, expected_calls", [(401, "0", 1), (429, "3600", 1), (503, "2", 2)])
+def test_only_transient_statuses_within_deadline_are_retried(monkeypatch, status, retry_after, expected_calls):
+    delays = []
+    monkeypatch.setattr(review_api, "sleep", delays.append)
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(status, headers={"Retry-After": retry_after})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key",
+                                     client=client, review_timeout=300)
+        with pytest.raises(ReviewError) as failure:
+            model.complete("review", PATCH, 4700)
+
+    assert failure.value.provider_status == status
+    assert len(requests) == expected_calls
+    assert delays == ([2] if expected_calls == 2 else [])
+    assert [event["status"] for event in model.retry_events] == (["failed"] if expected_calls == 2 else [])
+
+
+@pytest.mark.parametrize(("retry_after", "expected_delay"), [("3", 1), ("20", None)])
+def test_deferred_transport_retry_respects_original_retry_after_and_deadline(monkeypatch, retry_after, expected_delay):
+    now = 100.0
+    delays = []
+
+    def advance(delay):
+        nonlocal now
+        delays.append(delay)
+        now += delay
+
+    monkeypatch.setattr(review_api, "perf_counter", lambda: now)
+    monkeypatch.setattr(review_api, "sleep", advance)
+    requests = []
+
+    def handle(request):
+        requests.append(request.content)
+        if len(requests) == 1:
+            return httpx.Response(429, headers={"Retry-After": retry_after})
+        return reply([])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client, review_timeout=10)
+        with model._defer_transport_retry() as waiting, pytest.raises(ReviewError, match="HTTP 429"):
+            model.complete("review", PATCH, 4700)
+        pending, = waiting
+        assert not model.retry_events and len(requests) == 1
+        now += 2
+        if expected_delay is None:
+            with pytest.raises(ReviewError, match="HTTP 429"):
+                model._resume_transport_retry(pending, "review", PATCH, 4700)
+            assert not model.retry_events and len(requests) == 1 and not delays
+        else:
+            model._resume_transport_retry(pending, "review", PATCH, 4700)
+            assert requests == [requests[0], requests[0]]
+            assert delays == [expected_delay]
+            assert model.retry_events[0]["initial_provider_status"] == 429
+
+
+@pytest.mark.parametrize("reason, expected_limit, expected_kind", [
+    ("stop", 4700, "invalid_json"), ("length", 8000, "output_exhausted"),
+])
+def test_review_recovers_bad_output_with_one_focused_call(reason, expected_limit, expected_kind):
+    payloads = []
+
+    def handle(request):
+        payloads.append(json.loads(request.content))
+        if len(payloads) == 1:
+            return httpx.Response(200, json={
+                "choices": [{"finish_reason": reason, "message": {"content": '{"findings": ['}}],
+                "usage": {"completion_tokens": 55},
+            })
+        return reply([FINDING])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key",
+                                     client=client, review_timeout=300)
+        report = review_patch(PATCH, model, lenses=("correctness",))
+
+    call, = report["calls"]
+    assert report["status"] == "complete"
+    assert call["first_failure_kind"] == expected_kind
+    assert call["usage"]["completion_tokens"] == 55
+    assert call["recovery_usage"]["completion_tokens"] == 50
+    assert [payload["max_tokens"] for payload in payloads] == [4700, expected_limit]
+    assert payloads[0]["messages"][1] == payloads[1]["messages"][1]
+    assert "compact JSON object" in payloads[1]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("include_new_finding", [False, True])
+def test_truncated_output_recovery_preserves_complete_initial_findings(include_new_finding):
+    requests = []
+    recovered = [FINDING | {"title": "Additional failure"}] if include_new_finding else []
+
+    def handle(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            prefix = '{"findings": [' + json.dumps(FINDING) + ', {"title":'
+            return httpx.Response(200, json={
+                "choices": [{"finish_reason": "length", "message": {"content": prefix}}],
+                "usage": {"completion_tokens": 4700},
+            })
+        return reply(recovered)
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key",
+                                     client=client, review_timeout=300)
+        report = review_patch(PATCH, model, lenses=("correctness",), max_calls=1)
+
+    assert report["status"] == "complete"
+    assert report["calls"][0]["first_failure_kind"] == "output_exhausted"
+    assert [entry["title"] for entry in report["findings"]] == [
+        FINDING["title"], *[item["title"] for item in recovered],
+    ]
+    assert [request["max_tokens"] for request in requests] == [4700, 8000]
+
+
+@pytest.mark.parametrize("retry_enabled", [False, True])
+def test_malformed_json_retains_valid_leading_finding(retry_enabled):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            broken = '{"findings": [' + json.dumps(FINDING) + ', {"trigger": "broken" "text"}]}'
+            return httpx.Response(200, json={
+                "choices": [{"finish_reason":"stop","message":{"content":broken}}],
+            })
+        return reply([])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client,
+                                     review_timeout=300 if retry_enabled else None)
+        report = review_patch(PATCH, model, lenses=("correctness",), max_calls=1)
+    call, = report["calls"]
+    assert [item["title"] for item in report["findings"]] == [FINDING["title"]]
+    assert len(requests) == (2 if retry_enabled else 1)
+    if retry_enabled:
+        assert report["status"] == "complete"
+        assert call["first_failure_kind"] == "invalid_json"
+    else:
+        assert report["status"] == "degraded"
+        assert call["error_kind"] == "invalid_json"
+        assert call["partial_response"] is True
+
+
+@pytest.mark.parametrize("priority_initial_fails", [False, True])
+@pytest.mark.parametrize("ordinary_failure", ["length", "timeout", "timeout_with_fallback"])
+def test_shared_retry_prioritizes_verified_regression(priority_initial_fails, ordinary_failure, monkeypatch):
+    monkeypatch.setattr(review_api, "sleep", lambda _: None)
+    important = PATCH.replace("demo.py", "startup.py")
+    diff = PATCH + important
+    fixture_set = ValueFixtureSet.model_validate({
+        "patch_sha256": sha256(diff.encode()).hexdigest(),
+        "base_revision": "old", "head_revision": "new", "definition_sha256": "0" * 64,
+        "fixtures": [{
+            "input": "start with the default configuration", "paths": ["startup.py"], "head_line": 1,
+            "impact": "startup_blocked",
+            "check": {
+                "id": "startup", "title": "Startup completes", "expected": True,
+                "base": {"status": "observed", "value": True},
+                "head": {"status": "timed_out", "deadline_ms": 100},
+            },
+        }],
+    })
+    checks, observations = build_value_fixture_evidence(diff, fixture_set)
+    ordinary_started, ordinary_retry, priority_responded = Event(), Event(), Event()
+    retries = []
+    ordinary_hosts = []
+
+    def handle(request):
+        data = json.loads(request.content)
+        content = json.loads(data["messages"][1]["content"])
+        priority = content["patch"] == important
+        if not priority:
+            ordinary_hosts.append(request.url.host)
+        if data["max_tokens"] == 8000 or (
+            not priority and ordinary_failure != "length" and len(ordinary_hosts) == 2
+        ):
+            retries.append(content["patch"])
+            if not priority:
+                ordinary_retry.set()
+                assert priority_responded.is_set()
+            return reply([{**FINDING, "file": "startup.py" if priority else "demo.py"}])
+        if priority:
+            assert ordinary_started.wait(timeout=2)
+            ordinary_retry.wait(timeout=0.05)
+            priority_responded.set()
+            if not priority_initial_fails:
+                return reply([])
+        else:
+            ordinary_started.set()
+            if ordinary_failure != "length":
+                raise httpx.ReadTimeout("controlled timeout", request=request)
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "length", "message": {"content": '{"findings":['}}],
+            "usage": {"completion_tokens": 4700},
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        fallback = (ChatCompletionsModel("fallback", "https://fallback.example/v1", "fallback-key", client=client)
+                    if ordinary_failure == "timeout_with_fallback" else None)
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key",
+                                     client=client, review_timeout=30, fallback=fallback)
+        report = review_patch(diff, model, scope="file", lenses=("correctness",), max_calls=2,
+                              checks=checks, observations=observations, prioritize_impact=True)
+
+    assert retries == [important if priority_initial_fails else PATCH]
+    assert len(model.retry_events) == 1 and model.retry_events[0]["status"] == "recovered"
+    recovered = report["calls"][int(priority_initial_fails)]
+    if priority_initial_fails or ordinary_failure == "length":
+        assert model.retry_events[0]["mode"] == "output"
+        assert recovered["first_failure_kind"] == "output_exhausted"
+    else:
+        assert model.retry_events[0]["mode"] == "transport"
+        assert recovered["first_failure_kind"] == "provider_timeout"
+        assert recovered["first_failure_timeout_phase"] == "read"
+        assert ordinary_hosts == ["review.example", "fallback.example" if fallback else "review.example"]
+    assert list(recovered["patch_location_checks"].values()) == ["changed_line"]
+    assert report["status"] == ("degraded" if priority_initial_fails else "complete")
+
+
+@pytest.mark.parametrize("room", [0, 2000])
+def test_recovery_context_preserves_distinct_findings_on_the_same_line(room):
+    requests = []
+    distinct = FINDING | {"title": "Independent result corruption", "trigger": "A different input"}
+
+    def handle(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            prefix = '{"findings": [' + json.dumps(FINDING) + ', {"title":'
+            return httpx.Response(200, json={
+                "choices": [{"finish_reason":"length","message":{"content":prefix}}],
+            })
+        return reply([distinct])
+
+    budget = len(review_input(PATCH, "")) + room
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key", client=client, review_timeout=300)
+        report = review_patch(PATCH, model, lenses=("correctness",), max_calls=1, max_input_chars=budget)
+
+    assert report["status"] == "complete"
+    assert [row["title"] for row in report["findings"]] == [FINDING["title"], distinct["title"]]
+    original, recovered = [item["messages"][1]["content"] for item in requests]
+    payload = json.loads(recovered)
+    assert payload["patch"] == PATCH and len(recovered) <= budget
+    assert FINDING["title"] not in requests[1]["messages"][0]["content"]
+    if room:
+        assert "distinct problems at the same source location" in payload["related_source"]
+        assert FINDING["title"] in payload["related_source"]
+        assert report["calls"][0]["recovery_input_sha256"] == sha256(recovered.encode()).hexdigest()
+    else:
+        assert recovered == original
+        assert "recovery_input_sha256" not in report["calls"][0]
+
+
+@pytest.mark.parametrize("recovery_valid", [True, False])
+def test_partial_schema_recovery_keeps_valid_findings_and_uses_one_retry(recovery_valid):
+    payloads = []
+    invalid = FINDING | {"title": "Missing path", "file": None}
+    preserved = FINDING | {"title": "Valid finding omitted on retry"}
+    refined = FINDING | {"effect": "The validated replacement for the same finding"}
+    additional = FINDING | {"title": "Separate failure"}
+
+    def handle(request):
+        payloads.append(json.loads(request.content))
+        if len(payloads) == 1:
+            return reply([FINDING, preserved, invalid])
+        return reply([refined, additional] if recovery_valid else [invalid])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key",
+                                     client=client, review_timeout=300)
+        report = review_patch(PATCH, model, lenses=("correctness",), max_calls=1)
+
+    call, = report["calls"]
+    assert len(payloads) == 2
+    assert payloads[0]["messages"][1] == payloads[1]["messages"][1]
+    assert "concrete relative file path" in payloads[1]["messages"][0]["content"]
+    assert len(model.retry_events) == 1
+    assert model.retry_events[0]["kind"] == "invalid_findings"
+    assert model.retry_events[0]["requests"] == 1
+    if recovery_valid:
+        assert call["first_failure_kind"] == "invalid_findings"
+        assert call["first_rejected_findings"] == 1
+        assert call["rejected_findings"] == 0
+        assert report["status"] == "complete"
+        assert [item["title"] for item in report["findings"]] == [
+            FINDING["title"], preserved["title"], additional["title"],
+        ]
+        assert report["findings"][0]["effect"] == refined["effect"]
+    else:
+        assert call["error_kind"] == "invalid_findings"
+        assert call["rejected_findings"] == 1
+        assert report["status"] == "degraded"
+        assert [item["title"] for item in report["findings"]] == [FINDING["title"], preserved["title"]]
+
+
+def test_partial_schema_recovery_respects_the_original_deadline(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(review_api, "perf_counter", lambda: now)
+
+    def handle(_request):
+        nonlocal now
+        assert now == 0
+        now = 31.0
+        return reply([FINDING, FINDING | {"file": None}])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("mock", "https://review.example/v1", "test-key",
+                                     client=client, review_timeout=30)
+        report = review_patch(PATCH, model, lenses=("correctness",))
+
+    assert report["status"] == "degraded"
+    assert [item["title"] for item in report["findings"]] == [FINDING["title"]]
+    assert model.retry_events == []
 
 
 def test_review_preserves_distinct_nearby_candidates_and_failed_lens():
@@ -160,7 +594,12 @@ def test_review_evidence_from_local_repositories_keeps_verified_impact_without_m
                       "environment": {"backend": "cpu"}, "impact": "workflow_blocked",
                       "check": {"id": "cpu-run", "title": "CPU run must return a value", "expected": 1,
                                 "base": {"status": "observed", "value": 1},
-                                "head": {"status": "raised", "exception_type": "AttributeError"}}}],
+                                "head": {"status": "raised", "exception_type": "AttributeError"}}},
+                     {"input": {"x": 10}, "paths": ["demo.py"],
+                      "environment": {"backend": "cpu"}, "impact": "wrong_result",
+                      "check": {"id": "cpu-existing", "title": "CPU run must preserve the value", "expected": 10,
+                                "base": {"status": "observed", "value": 9},
+                                "head": {"status": "observed", "value": 8}}}],
     }))
     assert cli.main(["review-evidence", str(diff), str(manifest), "--value-fixtures", str(fixtures)]) == 0
     bundle = ReviewEvidenceBundle.model_validate_json(capsys.readouterr().out)
@@ -173,6 +612,12 @@ def test_review_evidence_from_local_repositories_keeps_verified_impact_without_m
     failure, = result["verified_regressions"]
     assert failure["check_id"] == "cpu-run" and failure["impact"] == "workflow_blocked"
     assert failure["environment"] == {"backend": "cpu"}
+    persistent, = result["verified_persistent_failures"]
+    assert result["checks"]["persistent_failures"] == [persistent["check_id"]] == ["cpu-existing"]
+    assert persistent["input"] == {"x": 10}
+    assert persistent["environment"] == {"backend": "cpu"}
+    assert persistent["impact"] == "wrong_result"
+    assert persistent["base"] != persistent["head"]
 
 
 def test_review_cli_sends_patch_bound_observations_and_records_provenance(
@@ -331,7 +776,21 @@ def test_review_cli_uses_same_fixture_for_observation_and_local_check(tmp_path, 
             }},
             {"input": {"size": 1}, "check": {
                 "id": "harness", "title": "Unavailable harness",
-                "expected": None, "base": private_result, "head": returned_null,
+                "expected": None, "base": private_result, "head": raised,
+            }},
+            {"input": {"size": 2}, "paths": ["demo.py"], "check": {
+                "id": "existing", "title": "An existing failure", "expected": None,
+                "base": raised, "head": raised,
+            }},
+            {"input": {"size": 3}, "paths": ["demo.py"], "impact": "wrong_result", "check": {
+                "id": "new-entry", "title": "A newly reachable operation preserves the value", "expected": None,
+                "base": {"status": "not_applicable", "evidence": "The public entry is absent on base"},
+                "head": {"status": "observed", "value": 3},
+            }},
+            {"input": {"size": 4}, "paths": ["demo.py"], "check": {
+                "id": "new-control", "title": "Control for a newly reachable operation", "expected": None,
+                "base": {"status": "not_applicable", "evidence": "The public entry is absent on base"},
+                "head": returned_null,
             }},
         ],
     }
@@ -356,13 +815,59 @@ def test_review_cli_uses_same_fixture_for_observation_and_local_check(tmp_path, 
     assert received == [{
         "input": {"size": 0}, "base": returned_null, "head": raised,
         "local_check": {"base": "pass", "head": "fail", "comparison": "regression"},
+    }, {
+        "input": {"size": 2}, "base": raised, "head": raised,
+        "local_check": {"base": "fail", "head": "fail", "comparison": "unchanged"},
+    }, {
+        "input": {"size": 3}, "base": {"status": "not_applicable"},
+        "head": {"status": "observed", "value": 3}, "impact": "wrong_result",
+        "local_check": {"base": "not_applicable", "head": "fail", "comparison": "newly_applicable_failure"},
+    }, {
+        "input": {"size": 4}, "base": {"status": "not_applicable"}, "head": returned_null,
+        "local_check": {"base": "not_applicable", "head": "pass", "comparison": "newly_applicable_pass"},
     }]
     assert report["checks"]["regressions"] == ["null"]
     assert report["checks"]["incomparable"] == ["harness"]
     assert report["checks"]["comparisons"][1]["base"]["evidence"] == private_result["evidence"]
+    regression, = report["verified_regressions"]
+    assert regression == {
+        "check_id": "null", "title": "Null remains valid", "paths": ["demo.py"],
+        "input": {"size": 0}, "base": returned_null, "head": raised, "contract": {"expected": None},
+    }
+    existing, = report["verified_persistent_failures"]
+    assert existing == {
+        "check_id": "existing", "title": "An existing failure", "paths": ["demo.py"],
+        "input": {"size": 2}, "base": raised, "head": raised, "contract": {"expected": None},
+    }
+    new_failure, = report["verified_newly_applicable_failures"]
+    assert new_failure == {
+        "check_id": "new-entry", "title": "A newly reachable operation preserves the value",
+        "paths": ["demo.py"], "input": {"size": 3}, "base": {"status": "not_applicable"},
+        "head": {"status": "observed", "value": 3}, "impact": "wrong_result",
+        "contract": {"expected": None},
+    }
+    limits = []
+
+    def interrupted(url, **kwargs):
+        limits.append(kwargs["json"]["max_tokens"])
+        if len(limits) == 1:
+            return httpx.Response(200, request=httpx.Request("POST", url), json={
+                "choices": [{"finish_reason": "length", "message": {"content": ""}}],
+            })
+        return post(url, **kwargs)
+
+    monkeypatch.setattr(httpx, "post", interrupted)
+    assert cli.main([*argv, "--review-timeout", "30"]) == 0
+    recovered = json.loads(capsys.readouterr().out)
+    retry, = recovered["provider_retries"]
+    assert limits == [4700, 8000]
+    assert retry["kind"] == "output_exhausted" and retry["status"] == "recovered"
+    assert recovered["verified_regressions"] == [regression]
+    assert recovered["verified_persistent_failures"] == [existing]
+    assert recovered["verified_newly_applicable_failures"] == [new_failure]
     diff.write_text(PATCH + "\n")
     assert cli.main(argv) != 0
-    assert len(received) == 1
+    assert len(received) == 8 and limits == [4700, 8000]
     assert "value fixtures refer to a different patch" in capsys.readouterr().out
 
 
@@ -505,6 +1010,39 @@ def test_hunk_budget_uses_only_observations_for_the_candidate_unit():
         with pytest.raises(ValueError, match="single hunk"):
             review_patch(patch, model, scope="hunk", lenses=("correctness",),
                          observations=untagged, max_input_chars=limit, max_calls=2)
+
+
+def test_observation_head_line_routes_between_hunks_in_the_same_file():
+    other_hunk = "@@ -20 +20 @@\n-old\n+" + "y" * 400 + "\n"
+    patch = PATCH + other_hunk
+    row = {"input": "near first hunk", "base": "a" * 600, "head": 1}
+    observed = ReviewObservations(
+        patch_sha256=sha256(patch.encode()).hexdigest(),
+        base_revision="old", head_revision="new",
+        observations=[{**row, "paths": ["demo.py"], "head_line": 1}],
+    )
+    measured = OBSERVATION_CONTEXT + json.dumps([row])
+    limit = len(review_input(PATCH, measured))
+    received = []
+
+    class Model:
+        name = "capture"
+
+        def complete(self, system, user, max_tokens):
+            assert len(user) <= limit
+            received.append(json.loads(user))
+            return '{"findings":[]}', {}
+
+    report = review_patch(patch, Model(), scope="hunk", lenses=("correctness",),
+                          observations=observed, max_input_chars=limit, max_calls=2)
+    assert [unit["related_source"] for unit in received] == [measured, ""]
+    assert [unit["count"] for unit in report["observations"]["units"]] == [1, 0]
+    outside = observed.model_copy(update={"observations": [
+        observed.observations[0].model_copy(update={"head_line": 10}),
+    ]})
+    with pytest.raises(ValueError, match="head_line demo.py:10 is absent"):
+        review_patch(patch, Model(), scope="hunk", lenses=("correctness",), observations=outside)
+    assert len(received) == 2
 
 
 @pytest.mark.parametrize(("base_url", "thinking_field", "expected"), [

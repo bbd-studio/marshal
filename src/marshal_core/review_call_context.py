@@ -215,24 +215,37 @@ def _wrapper_routes(body, aliases, conditions, public):
     return {name: routes[key] for name, key in visible.items() if key in routes}
 
 
-def _calls(body, aliases, *, inherited=None, local=()):
+def _calls(body, aliases, *, inherited=None, local=(), type_guards=()):
     available = {key: value for key, value in aliases.items() if key not in local}
     for node in _nodes(body):
         if not isinstance(node, ast.Call):
             continue
         called = _qualified(node.func, available)
+        if (
+            called is None and type_guards and "isinstance" not in local
+            and isinstance(node.func, ast.Name) and node.func.id == "isinstance"
+            and len(node.args) == 2 and not node.keywords
+            and not isinstance(node.args[0], ast.Starred)
+        ):
+            guarded = _qualified(node.args[1], available)
+            if guarded in type_guards:
+                called = guarded
         if called is None and inherited is not None and "super" not in local and "super" not in aliases:
             called = inherited if _implicit_super(node.func) else None
         if called is not None:
             yield called, node
 
 
-def _call_sites(body, aliases):
-    yield from _calls(body, aliases)
-    builtin_super = "super" not in _defined_names(body)
+def _call_sites(body, aliases, *, type_guards=()):
+    defined = _defined_names(body)
+    if "isinstance" in defined or "isinstance" in aliases:
+        type_guards = ()
+    yield from _calls(body, aliases, type_guards=type_guards)
+    builtin_super = "super" not in defined
     for item in body:
         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            yield from _calls(item.body, aliases, local=_params(item.args) | _defined_names(item.body))
+            yield from _calls(item.body, aliases, local=_params(item.args) | _defined_names(item.body),
+                              type_guards=type_guards)
         elif isinstance(item, ast.ClassDef):
             parent = (_qualified(item.bases[0], aliases)
                       if builtin_super and len(item.bases) == 1 and not item.keywords else None)
@@ -240,7 +253,8 @@ def _call_sites(body, aliases):
                 if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     inherited = parent if method.name == "__init__" and not method.decorator_list else None
                     yield from _calls(method.body, aliases, inherited=inherited,
-                                      local=_params(method.args) | _defined_names(method.body))
+                                      local=_params(method.args) | _defined_names(method.body),
+                                      type_guards=type_guards)
 
 
 def _definitions(body):

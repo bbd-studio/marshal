@@ -27,6 +27,7 @@ from marshal_core.review_checks import (
     CheckObservation,
     RaisedOutcome,
     ReturnedOutcome,
+    TimedOutOutcome,
 )
 
 
@@ -63,8 +64,18 @@ class RaisedValue(ExceptionSpec):
     status: Literal["raised"] = "raised"
 
 
+class TimedOutValue(BaseModel):
+    """The application was still pending at a measured deadline."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    status: Literal["timed_out"] = "timed_out"
+    deadline_ms: int = Field(gt=0)
+    progress: JsonValue = None
+
+
 ValueObservation = Annotated[
-    ObservedValue | RaisedValue | UnavailableValue, Field(discriminator="status")
+    ObservedValue | RaisedValue | TimedOutValue | UnavailableValue, Field(discriminator="status")
 ]
 AbsoluteTolerance = Annotated[float | None, Field(gt=0, allow_inf_nan=False)]
 FieldTolerance = Annotated[float, Field(gt=0, allow_inf_nan=False)]
@@ -733,7 +744,9 @@ def _compare(
     return "fail", evidence
 
 
-def _describe_outcome(outcome: JsonValue | ExceptionSpec) -> str:
+def _describe_outcome(outcome: JsonValue | ExceptionSpec | TimedOutValue) -> str:
+    if isinstance(outcome, TimedOutValue):
+        return f"did not complete within {outcome.deadline_ms} ms"
     if isinstance(outcome, ExceptionSpec):
         detail = f"raised {_preview(_canonical(outcome.exception_type))}"
         if outcome.message is not None:
@@ -746,7 +759,7 @@ def _describe_outcome(outcome: JsonValue | ExceptionSpec) -> str:
 
 def _compare_outcomes(
     expected: JsonValue | ExceptionSpec,
-    observed: ObservedValue | RaisedValue,
+    observed: ObservedValue | RaisedValue | TimedOutValue,
     check: _ValueCheckIdentity,
     left_label: str,
     right_label: str,
@@ -755,7 +768,7 @@ def _compare_outcomes(
 ) -> tuple[str, str]:
     if isinstance(observed, ObservedValue) and not isinstance(expected, ExceptionSpec):
         return _compare(expected, observed.value, check, left_label, right_label)
-    observed_outcome = observed if isinstance(observed, RaisedValue) else observed.value
+    observed_outcome = observed.value if isinstance(observed, ObservedValue) else observed
     evidence = (
         f"{left_label} {_describe_outcome(expected)}. "
         f"{right_label} {_describe_outcome(observed_outcome)}."
@@ -786,6 +799,8 @@ def _application_outcome(observed: ValueObservation) -> ApplicationOutcome | Non
         return ReturnedOutcome()
     if isinstance(observed, RaisedValue):
         return RaisedOutcome(exception_type=observed.exception_type)
+    if isinstance(observed, TimedOutValue):
+        return TimedOutOutcome(deadline_ms=observed.deadline_ms)
     return None
 
 
@@ -816,7 +831,9 @@ def _observe_paths(
     check: _ValueCheckIdentity,
 ) -> CheckObservation:
     reference, candidate = paths.reference, paths.candidate
-    if not isinstance(reference, UnavailableValue) and not isinstance(candidate, UnavailableValue):
+    if isinstance(reference, TimedOutValue):
+        status, evidence = "error", f"Reference {_describe_outcome(reference)}."
+    elif not isinstance(reference, UnavailableValue) and not isinstance(candidate, UnavailableValue):
         expected = reference if isinstance(reference, RaisedValue) else reference.value
         status, evidence = _compare_outcomes(
             expected, candidate, check, "Reference", "Candidate", exact_exception_message=True
@@ -1273,7 +1290,7 @@ def _observe_relation(
 ) -> CheckObservation:
     if isinstance(observed, UnavailableValue):
         status, evidence = observed.status, observed.evidence
-    elif isinstance(observed, RaisedValue):
+    elif isinstance(observed, (RaisedValue, TimedOutValue)):
         status = "fail"
         evidence = f"Expected a result with numeric fields. Observed {_describe_outcome(observed)}."
     elif relation.for_each is None:
