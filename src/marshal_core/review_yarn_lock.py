@@ -1,7 +1,10 @@
 """Read exact registry versions from a pinned Yarn workspace lockfile."""
 
+import csv
 from functools import lru_cache
+import json
 import re
+from urllib.parse import unquote, urlsplit
 
 import yaml
 
@@ -9,6 +12,7 @@ import yaml
 YARN_LOCK_MAX_BYTES = 2_000_000
 _VERSION = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\Z")
 _LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_CLASSIC_FIELD = re.compile(r'^  (version|resolved|integrity)\s+("(?:[^"\\]|\\.)*"|\S+)\s*$')
 
 
 def _fields(node):
@@ -63,7 +67,7 @@ def yarn_registry_pin(text, *, workspace, owner, package, declaration):
     descriptor = f"{package}@{requested}"
     if descriptor not in entries:
         raise ValueError("direct dependency descriptor is absent from Yarn lock")
-    key, node = entries[descriptor]
+    _, node = entries[descriptor]
     entry = _fields(node)
     version = _scalar(entry, "version")
     if (version is None or not _VERSION.fullmatch(version)
@@ -72,4 +76,52 @@ def yarn_registry_pin(text, *, workspace, owner, package, declaration):
     declared_version = declaration.removeprefix("npm:")
     if _VERSION.fullmatch(declared_version) and declared_version != version:
         raise ValueError("Yarn lock version does not match the exact declaration")
-    return version, key.start_mark.line + 1
+    return version, entry["version"][1].start_mark.line + 1
+
+
+@lru_cache(maxsize=2)
+def _classic_entries(text):
+    if len(text.encode()) > YARN_LOCK_MAX_BYTES:
+        raise ValueError("Yarn lock exceeds the configured size limit")
+    entries = {}
+    fields = None
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line or line.startswith("#"):
+            continue
+        if not line[0].isspace():
+            if not line.endswith(":"):
+                raise ValueError("invalid Yarn classic lock descriptor")
+            try:
+                [descriptors] = csv.reader([line[:-1]], skipinitialspace=True, strict=True)
+            except csv.Error as error:
+                raise ValueError("invalid Yarn classic lock descriptor") from error
+            fields = {}
+            for descriptor in descriptors:
+                if not descriptor or descriptor in entries:
+                    raise ValueError("ambiguous duplicate Yarn classic lock descriptor")
+                entries[descriptor] = fields
+            continue
+        match = _CLASSIC_FIELD.match(line)
+        if match is not None and fields is not None:
+            key, token = match.groups()
+            if key in fields:
+                raise ValueError("ambiguous duplicate Yarn classic lock field")
+            fields[key] = (json.loads(token) if token.startswith('"') else token, number)
+    return entries
+
+
+def yarn_classic_registry_pin(text, *, package, declaration):
+    """Resolve the direct descriptor in a v1 lock and retain its optional archive integrity."""
+    if "# yarn lockfile v1" not in text.splitlines()[:5]:
+        raise ValueError("missing Yarn classic lockfile marker")
+    entry = _classic_entries(text).get(f"{package}@{declaration}", {})
+    version, line = entry.get("version", (None, None))
+    if version is None or not _VERSION.fullmatch(version):
+        raise ValueError("Yarn classic lock does not resolve the direct descriptor to an exact version")
+    locator = urlsplit(entry.get("resolved", ("", None))[0])
+    archive_suffix = f"/-/{package.rsplit('/', 1)[-1]}-{version}.tgz"
+    if locator.scheme != "https" or not locator.hostname or locator.username or locator.password or (
+        not unquote(locator.path).endswith(archive_suffix)
+    ):
+        raise ValueError("Yarn classic lock does not identify an HTTPS npm archive for the exact version")
+    return version, line, entry.get("integrity", (None, None))[0]

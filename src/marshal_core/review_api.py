@@ -23,25 +23,40 @@ from pydantic import (
 from marshal_core.review import aggregate_review
 from marshal_core.review_binary_diff import prepare_review_input
 from marshal_core.review_checks import CheckComparison, CheckEvidence, combine_check_evidence, compare_checks
-from marshal_core.review_dependency_context import source_excerpt_guidance, versioned_import_guidance
+from marshal_core.review_dependency_context import (
+    dependency_evidence_for_patch, npm_lock_constraint_guidance, npm_lock_constraint_variants,
+    npm_lock_constraints_for_patch, package_constructor_guidance, source_excerpt_guidance, versioned_import_guidance,
+)
 from marshal_core.review_css_contracts import CSS_CONTRACT_OBSERVATIONS, css_contracts
 from marshal_core.review_git_tuple_ordering import tuple_sort_guidance
 from marshal_core.review_go_numeric_contracts import go_numeric_guidance
 from marshal_core.review_go_map_state import go_map_state_guidance
 from marshal_core.review_js_promise_identity import js_promise_identity_guidance
 from marshal_core.review_rust_forwarding import rust_forwarding_guidance
+from marshal_core.review_rust_slice_contract import rust_slice_contract_guidance
+from marshal_core.review_dotnet_configuration import (
+    dotnet_byte_rebind_guidance, dotnet_empty_array_guidance, dotnet_generated_empty_guidance,
+)
 from marshal_core.review_vite_pending import vite_pending_guidance
 from marshal_core.review_php_traits import php_trait_guidance
 from marshal_core.review_php_prefix import php_prefix_guidance
 from marshal_core.review_python_wrapper_contracts import python_wrapper_guidance
+from marshal_core.review_python_exception_flow import python_exception_flow_guidance
+from marshal_core.review_python_stream_contracts import python_stream_contract_guidance
 from marshal_core.review_git_stdlib_probes import selector_lifecycle_guidance, selector_lifecycle_variants
+from marshal_core.review_python_worker_recycle import worker_recycle_guidance
 from marshal_core.review_numpy_contracts import numpy_finiteness_guidance, numpy_membership_guidance
 from marshal_core.review_pandas_contracts import pandas_update_guidance
+from marshal_core.review_go_bucket_cleanup import bucket_cleanup_guidance
+from marshal_core.review_go_pull_lifecycle import pull_lifecycle_guidance
+from marshal_core.review_pandas_fwf import pandas_fwf_guidance
 from marshal_core.review_markdown_contracts import (
     markdown_fence_guidance, markdown_label_guidance, markdown_label_locations,
 )
 from marshal_core.review_patch_locations import patch_file_paths, patch_location_status, patch_locations
-from marshal_core.review_patch_units import file_sections, hunk_units, large_patch_units, reserve_hunk_context
+from marshal_core.review_patch_units import (
+    file_sections, plan_hunk_review, reserve_hunk_context, split_change_inventory,
+)
 from marshal_core.review_yaml_contracts import yaml_literal_guidance
 
 
@@ -81,6 +96,12 @@ OBSERVATION_CHECK_POLICY = (
     "as a finding. You may report an independent failure with a different trigger if the "
     "patch supports it.\n"
 )
+OBSERVATION_UNCHANGED_FAILURE_POLICY = (
+    "Use the check status for its specific fixture. Report a regression when the change introduces or "
+    "worsens the behavior. A fixture marked same_failed_outcome shows the same observed failure on base "
+    "and head. A fixed or passing fixture shows the measured failure is absent on head. "
+    "Use the patch to evaluate other inputs independently.\n"
+)
 IMPACT_PROMPT = (
     "Prioritize supported failures that block startup or an ordinary workflow, lose or corrupt "
     "data, or silently produce materially wrong results. For resource exhaustion, trace "
@@ -88,6 +109,15 @@ IMPACT_PROMPT = (
     "growth. Explain the user-visible impact and "
     "the environment where it occurs. Reserve high severity for demonstrated impact. Continue "
     "to report other distinct supported failures."
+)
+SCENARIO_PROMPT = (
+    "Start with a valid, representative call or workflow affected by each substantive change. "
+    "Trace its concrete values through the base and head paths using the same input. "
+    "When inputs vary naturally, check a representative non-default value as well, such as "
+    "unequal dimensions or a valid optional argument. For stateful changes, trace the next "
+    "operation after a transition, and for setup or fallback changes, trace the first use. "
+    "Use these comparisons to establish the trigger and user-visible result. "
+    "Treat investigation questions as leads and consider other paths in the patch."
 )
 
 
@@ -114,6 +144,7 @@ class ReviewObservation(BaseModel):
     environment: dict[str, JsonValue] | None = None
     impact: Literal["startup_blocked", "workflow_blocked", "data_loss", "wrong_result"] | None = None
     contract: dict[str, JsonValue] | None = None
+    recorded_details: dict[Literal["base", "head"], dict[str, JsonValue]] | None = None
 
     @field_validator("paths")
     @classmethod
@@ -141,6 +172,8 @@ class ReviewObservation(BaseModel):
             row.pop("impact", None)
         if self.contract is None:
             row.pop("contract", None)
+        if self.recorded_details is None:
+            row.pop("recorded_details", None)
         return row
 
 
@@ -174,14 +207,24 @@ class ReviewSourceExcerpt(BaseModel):
     text: str = Field(min_length=1)
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     paths: list[str] = Field(default_factory=list)
+    anchor_line: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def validate_source(self):
         _validate_paths([self.path])
         _validate_paths(self.paths)
+        if self.anchor_line is not None and len(self.paths) != 1:
+            raise ValueError("an excerpt anchor_line requires exactly one patch path")
         if sha256(self.text.encode()).hexdigest() != self.sha256:
             raise ValueError("source excerpt contents do not match their SHA-256")
         return self
+
+    @model_serializer(mode="wrap")
+    def omit_unused_anchor(self, handler):
+        row = handler(self)
+        if self.anchor_line is None:
+            row.pop("anchor_line", None)
+        return row
 
 
 class RemovedImportCandidate(BaseModel):
@@ -324,6 +367,100 @@ class PinnedImportSite(BaseModel):
         return value
 
 
+class ExportBindingFailure(BaseModel):
+    """An ESM export clause references an absent local or downstream binding."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: str
+    line: int = Field(ge=1)
+    binding: str
+    exported_name: str
+    target_path: str | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_unused_target(self, handler):
+        row = handler(self)
+        if self.target_path is None:
+            row.pop("target_path", None)
+        return row
+
+
+class ModulePathFailure(BaseModel):
+    """A static ESM module reference points to a path absent from a pinned tree."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: str
+    line: int = Field(ge=1)
+    target_path: str
+    reference: Literal["reexport", "import"] = "reexport"
+
+    @model_serializer(mode="wrap")
+    def omit_default_reference(self, handler):
+        row = handler(self)
+        if self.reference == "reexport":
+            row.pop("reference", None)
+        return row
+
+
+class ImportBindingFailure(BaseModel):
+    """A static ESM import names a member absent in its target's export surface."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: str
+    line: int = Field(ge=1)
+    target_path: str
+    binding: str
+    local_name: str
+
+
+class AmbiguousExport(BaseModel):
+    """An ESM export resolves to distinct bindings through star exports."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: str
+    member: str
+    bindings: list[tuple[str, str | None]]
+    reference_path: str | None = None
+    reference_line: int | None = Field(default=None, ge=1)
+
+    @model_serializer(mode="wrap")
+    def omit_unused_reference(self, handler):
+        row = handler(self)
+        if self.reference_path is None:
+            row.pop("reference_path", None)
+            row.pop("reference_line", None)
+        return row
+
+
+class BlockedPackageExport(BaseModel):
+    """A checked export map denies the requested package subpath."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: Literal["package.json"] = "package.json"
+    line: int = Field(ge=1)
+    subpath: str = Field(min_length=1)
+    conditions: list[str]
+    reason: Literal["null_target", "unexported_subpath", "unmatched_conditions", "empty_target_array"] = "null_target"
+    pattern: str | None = None
+    target_indices: list[int] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def omit_default_metadata(self, handler):
+        row = handler(self)
+        if self.reason == "null_target":
+            row.pop("reason", None)
+        if self.pattern is None:
+            row.pop("pattern", None)
+        if not self.target_indices:
+            row.pop("target_indices", None)
+        return row
+
+
 class VersionedImportCandidate(BaseModel):
     """A required import unavailable in a declared dependency version."""
 
@@ -343,6 +480,11 @@ class VersionedImportCandidate(BaseModel):
     consumer: PinnedImportSite | None = None
     missing_module: bool = False
     present_members: list[str] = Field(default_factory=list)
+    export_binding_failure: ExportBindingFailure | None = None
+    module_path_failure: ModulePathFailure | None = None
+    import_binding_failure: ImportBindingFailure | None = None
+    ambiguous_export: AmbiguousExport | None = None
+    blocked_package_export: BlockedPackageExport | None = None
 
     @model_serializer(mode="wrap")
     def omit_unused_metadata(self, handler):
@@ -353,12 +495,34 @@ class VersionedImportCandidate(BaseModel):
             data.pop("missing_module", None)
         if not self.present_members:
             data.pop("present_members", None)
+        if self.export_binding_failure is None:
+            data.pop("export_binding_failure", None)
+        if self.module_path_failure is None:
+            data.pop("module_path_failure", None)
+        if self.import_binding_failure is None:
+            data.pop("import_binding_failure", None)
+        if self.ambiguous_export is None:
+            data.pop("ambiguous_export", None)
+        if self.blocked_package_export is None:
+            data.pop("blocked_package_export", None)
         return data
 
     @model_validator(mode="after")
     def validate_locations(self):
         _validate_paths([self.config_path])
         _validate_paths([self.anchor_path])
+        if self.export_binding_failure is not None:
+            _validate_paths([self.export_binding_failure.path])
+            if self.export_binding_failure.target_path is not None:
+                _validate_paths([self.export_binding_failure.target_path])
+        if self.module_path_failure is not None:
+            _validate_paths([self.module_path_failure.path, self.module_path_failure.target_path])
+        if self.import_binding_failure is not None:
+            _validate_paths([self.import_binding_failure.path, self.import_binding_failure.target_path])
+        if ambiguous := self.ambiguous_export:
+            _validate_paths([ambiguous.path, *(path for path, _ in ambiguous.bindings)])
+            if ambiguous.reference_path is not None:
+                _validate_paths([ambiguous.reference_path])
         return self
 
 
@@ -539,6 +703,7 @@ class ChatCompletionsModel:
         self._disable_thinking = disable_thinking
         self._reasoning_effort = reasoning_effort
         self._deepseek = url.host == "api.deepseek.com"
+        self._minimax_m3 = url.host == "api.minimax.io" and name == "MiniMax-M3"
         self._client = client
         if fallback is not None and (
             review_timeout is None or httpx.URL(fallback._url).scheme != "https"
@@ -550,6 +715,7 @@ class ChatCompletionsModel:
             raise ValueError("review timeout must be finite and positive")
         self._deadline = None if review_timeout is None else perf_counter() + review_timeout
         self._stage_deadline: ContextVar[float | None] = ContextVar("review_stage_deadline", default=None)
+        self._direct_output_retry: ContextVar[bool] = ContextVar("direct_output_retry", default=False)
         self._transport_waiting: ContextVar[list[tuple[ReviewError, float]] | None] = ContextVar(
             "review_transport_waiting", default=None,
         )
@@ -598,6 +764,9 @@ class ChatCompletionsModel:
         if event is None:
             return None
         event["mode"] = "output"
+        use_direct_retry = self._minimax_m3
+        if use_direct_retry:
+            event["thinking"] = "disabled"
         system += ("\nReturn only a compact JSON object. Keep each finding brief and prioritize the most "
                    "important supported findings.")
         if kind == "invalid_findings":
@@ -605,6 +774,7 @@ class ChatCompletionsModel:
                        "is unknown and omit findings without a supported file location.")
         limit = max(max_tokens, min(8000, max_tokens * 2)) if kind == "output_exhausted" else max_tokens
         started = perf_counter()
+        token = self._direct_output_retry.set(use_direct_retry)
         try:
             if self._remaining() <= 0:
                 return None
@@ -625,6 +795,7 @@ class ChatCompletionsModel:
                 event["usage"] = error.usage
             return None
         finally:
+            self._direct_output_retry.reset(token)
             event["elapsed_s"] = round(perf_counter() - started, 3)
 
     def _request(self, system: str, user: str, max_tokens: int, remaining: float) -> httpx.Response:
@@ -635,10 +806,14 @@ class ChatCompletionsModel:
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": user}],
         }
-        if self._reasoning_effort is not None:
+        if self._minimax_m3:
+            payload["reasoning_split"] = True
+        if self._direct_output_retry.get():
+            payload["thinking"] = {"type": "disabled"}
+        elif self._reasoning_effort is not None:
             payload["reasoning_effort"] = self._reasoning_effort
         elif self._disable_thinking:
-            if self._deepseek:
+            if self._deepseek or self._minimax_m3:
                 payload["thinking"] = {"type": "disabled"}
             else:
                 payload["enable_thinking"] = False
@@ -945,9 +1120,12 @@ _OUTPUT_RECOVERY_KINDS = {
 
 
 def _lens_system(lens, trace, prioritize_impact):
-    system = f"{SYSTEM}\nReview perspective: {LENSES[lens]}"
+    perspective = LENSES["correctness" if lens == "scenarios" else lens]
+    system = f"{SYSTEM}\nReview perspective: {perspective}"
     if prioritize_impact:
         system = f"{system}\n{IMPACT_PROMPT}"
+    if lens == "scenarios":
+        system = f"{system}\n{SCENARIO_PROMPT}"
     if trace:
         system = f"{system}\n{TRACE_PROMPT}"
     return system
@@ -1041,6 +1219,7 @@ def linked_observation_rows(rows, check_results, patch):
                 raise ValueError(f"observation check ID {check_id!r} is absent from the evidence")
             if check["status"] == "incomparable":
                 raise ValueError(f"observation check ID {check_id!r} is incomparable")
+            row["check_id"] = check_id
             row["local_check"] = {
                 "base": check["base"]["status"],
                 "head": check["head"]["status"],
@@ -1053,15 +1232,67 @@ def render_observation_context(rows):
     """Render observed outcomes and verdicts for both model calls, omitting local contracts."""
     if not rows:
         return ""
-    linked = sum("local_check" in row for row in rows)
+    observations = []
+    linked = 0
+    has_unchanged_failure = False
+    has_measured_regression_details = False
+    for row in rows:
+        observation = {key: value for key, value in row.items() if key not in {"contract", "check_id"}}
+        if (check := row.get("local_check")) is not None:
+            linked += 1
+            if check["comparison"] == "regression" and row.get("recorded_details"):
+                has_measured_regression_details = True
+            if (check["comparison"] == "unchanged" and check["base"] == check["head"] == "fail"
+                    and json.dumps(row["base"], sort_keys=True) == json.dumps(row["head"], sort_keys=True)):
+                observation["local_check"] = {**check, "same_failed_outcome": True}
+                has_unchanged_failure = True
+        observations.append(observation)
     policy = ""
     if linked:
         intro = "A local contract check is attached to each observation. " if linked == len(rows) else (
             "Some observations include a local contract check. "
         )
-        policy = intro + OBSERVATION_CHECK_POLICY
-    observations = [{key: value for key, value in row.items() if key != "contract"} for row in rows]
+        guidance = OBSERVATION_UNCHANGED_FAILURE_POLICY if has_unchanged_failure else OBSERVATION_CHECK_POLICY
+        policy = intro + guidance
+    if has_measured_regression_details:
+        policy += (
+            "Prioritize explaining measured regressions. Preserve the observed entry point, operation and state "
+            "and trace the patch change that accounts for the result. Keep direct calls to lower-level helpers "
+            "distinct from the measured workflow. Use passing fixtures to bound the trigger and impact. "
+            "Support any broader claim with a separate source trace. Continue to report independently "
+            "supported defects. "
+        )
     return OBSERVATION_CONTEXT + policy + json.dumps(observations, allow_nan=False)
+
+
+def observation_rows_for_patch(rows, patch, *, line_tagged):
+    paths = patch_file_paths(patch)
+    lines = patch_locations(patch) if line_tagged else {}
+    return [
+        row for tags, head_line, row in rows
+        if (not tags or tags & paths)
+        and (head_line is None or head_line in lines.get(next(iter(tags)), {}))
+    ]
+
+
+def fit_linked_observations(patch, rows, render, max_input_chars, *, compact_binary_headers=False):
+    def fits(related):
+        request, _ = prepare_review_input(patch, related, compact=compact_binary_headers)
+        return len(request) <= max_input_chars
+
+    if fits(render(rows)):
+        return rows
+    selected = {index for index, row in enumerate(rows) if "local_check" not in row}
+    priorities = {"regression": 0, "newly_applicable_failure": 0, "fixed": 1}
+    ranked = sorted(
+        (index for index, row in enumerate(rows) if "local_check" in row),
+        key=lambda index: priorities.get(rows[index]["local_check"]["comparison"], 2),
+    )
+    for index in ranked:
+        trial = [rows[position] for position in sorted(selected | {index})]
+        if fits(render(trial)):
+            selected.add(index)
+    return [rows[index] for index in sorted(selected)]
 
 
 def review_patch(diff: str, model: ReviewModel, *, context: str = "",
@@ -1070,22 +1301,43 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
                  checks: CheckEvidence | Sequence[CheckEvidence] | None = None,
                  trace_edge_cases: bool = False, observations: ReviewObservations | None = None,
                  evidence: ReviewEvidenceBundle | None = None, prioritize_impact: bool = False,
+                 scenario_pass: bool = False,
                  separate_support_files: bool = False, check_css_contracts: bool = False,
                  compact_binary_headers: bool = False,
+                 npm_lock_checks: Sequence[dict] = (),
                  tuple_ordering_for_patch: Callable[[str], list[dict]] | None = None,
                  selector_lifecycle_for_patch: Callable[[str], list[dict]] | None = None,
+                 worker_recycle_for_patch: Callable[[str], list[dict]] | None = None,
                  yaml_literals_for_patch: Callable[[str], list[dict]] | None = None,
                  go_numeric_for_patch: Callable[[str], list[dict]] | None = None,
                  go_map_state_for_patch: Callable[[str], list[dict]] | None = None,
                  js_promise_identity_for_patch: Callable[[str], list[dict]] | None = None,
                  vite_pending_for_patch: Callable[[str], list[dict]] | None = None,
                  pandas_update_for_patch: Callable[[str], list[dict]] | None = None,
+                 bucket_cleanup_for_patch: Callable[[str], list[dict]] | None = None,
+                 pull_lifecycle_for_patch: Callable[[str], list[dict]] | None = None,
+                 pandas_fwf_for_patch: Callable[[str], list[dict]] | None = None,
                  numpy_finiteness_for_patch: Callable[[str], list[dict]] | None = None,
                  numpy_membership_for_patch: Callable[[str], list[dict]] | None = None,
                  rust_forwarding_for_patch: Callable[[str], list[dict]] | None = None,
+                 rust_slice_contract_for_patch: Callable[[str], list[dict]] | None = None,
+                 dotnet_empty_array_for_patch: Callable[[str], list[dict]] | None = None,
+                 dotnet_generated_empty_for_patch: Callable[[str], list[dict]] | None = None,
+                 dotnet_byte_rebind_for_patch: Callable[[str], list[dict]] | None = None,
                  php_traits_for_patch: Callable[[str], list[dict]] | None = None,
                  php_prefix_for_patch: Callable[[str], list[dict]] | None = None,
                  python_wrappers_for_patch: Callable[[str], list[dict]] | None = None,
+                 python_exception_flow_for_patch: Callable[[str], list[dict]] | None = None,
+                 python_stream_contracts_for_patch: Callable[[str], list[dict]] | None = None,
+                 package_constructor_for_patch: Callable[[str], list[dict]] | None = None,
+                 typeorm_columns_for_patch: Callable[[str], list[dict]] | None = None,
+                 include_split_change_inventory: bool = False,
+                 node_http_for_patch: Callable[[str], list[dict]] | None = None,
+                 async_state_for_patch: Callable[[str], list[dict]] | None = None,
+                 js_selectors_for_patch: Callable[[str], list[dict]] | None = None,
+                 js_value_contracts_for_patch: Callable[[str], list[dict]] | None = None,
+                 ts_constructor_arity_for_patch: Callable[[str], list[dict]] | None = None,
+                 state_reconciliation_for_patch: Callable[[str], list[dict]] | None = None,
                  markdown_fences_for_patch: Callable[[str], list[dict]] | None = None) -> dict:
     """Run independent perspectives on a caller-supplied patch and optional source excerpts."""
     if not lenses or len(set(lenses)) != len(lenses) or any(lens not in LENSES for lens in lenses):
@@ -1136,6 +1388,7 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     verified_regressions = []
     verified_persistent_failures = []
     verified_newly_applicable_failures = []
+    verified_controls = []
     verified_by_status = {
         "regression": verified_regressions,
         "persistent_failure": verified_persistent_failures,
@@ -1156,13 +1409,16 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
             if check is not None:
                 check_id = check["id"]
                 status = "persistent_failure" if check_id in persistent_check_ids else check["status"]
-                destination = verified_by_status.get(status)
+                passed_on_head = check["head"]["status"] == "pass"
+                destination = verified_controls if passed_on_head else verified_by_status.get(status)
                 if destination is not None:
                     destination.append({
                         "check_id": check_id, "title": check["title"], "paths": sorted(paths),
                         "input": row["input"], "base": row["base"], "head": row["head"],
+                        **({"comparison": check["status"]} if passed_on_head else {}),
                         **({"head_line": head_line} if head_line is not None else {}),
-                        **{key: row[key] for key in ("environment", "impact", "contract") if key in row},
+                        **{key: row[key] for key in ("environment", "impact", "contract", "recorded_details")
+                           if key in row},
                     })
                 linked_rows += 1
             observation_rows.append((paths, head_line, row))
@@ -1243,29 +1499,27 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         return "\n\n".join(blocks)
 
     def rows_for_patch(patch):
-        paths = patch_file_paths(patch)
-        lines = patch_locations(patch) if line_tagged else {}
-        return [
-            row for tags, head_line, row in observation_rows
-            if (not tags or tags & paths)
-            and (head_line is None or head_line in lines.get(next(iter(tags)), {}))
-        ]
+        return observation_rows_for_patch(observation_rows, patch, line_tagged=line_tagged)
 
-    def sources_for_patch(patch):
-        paths = patch_file_paths(patch)
-        return [source for source in sources if not source.paths or paths.intersection(source.paths)]
+    dependency_locations = patch_locations(diff) if versioned_imports or any(
+        source.anchor_line is not None for source in sources
+    ) else {}
 
-    def context_for_patch(patch):
+    def dependency_for_patch(patch):
+        return dependency_evidence_for_patch(versioned_imports, sources, patch, dependency_locations)
+
+    def context_for_patch(patch, rows=None):
         paths = patch_file_paths(patch)
         imports = [item for item in removed_imports if item.anchor_path in paths]
         calls = [item for item in call_candidates if item.anchor_path in paths]
         launches = [item for item in launch_candidates if item.anchor_path in paths]
         native = [item for item in native_imports if item.anchor_path in paths]
-        versioned = [item for item in versioned_imports if item.anchor_path in paths]
+        versioned, excerpts = dependency_for_patch(patch)
         writes = [item for item in output_writes if item.anchor_path in paths]
         revisions = [item for item in revision_affinity if item.anchor_path in paths]
         return render_context(
-            rows_for_patch(patch), sources_for_patch(patch), imports, calls, launches, native, versioned, writes, revisions,
+            rows_for_patch(patch) if rows is None else rows,
+            excerpts, imports, calls, launches, native, versioned, writes, revisions,
         )
 
     full_context = render_context(
@@ -1273,20 +1527,55 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         native_imports, versioned_imports, output_writes, revision_affinity,
     )
     selector_rows = cache(selector_lifecycle_for_patch) if selector_lifecycle_for_patch is not None else None
+    change_paths = patch_file_paths(diff) if include_split_change_inventory and scope == "hunk" else set()
+    inventory_for = cache(partial(split_change_inventory, changed_paths=change_paths))
+    typeorm_rows = None
+    if typeorm_columns_for_patch is not None:
+        from marshal_core.review_typeorm_columns import typeorm_column_guidance
+
+        typeorm_rows = cache(typeorm_columns_for_patch)
+    selector_contract_rows = None
+    if js_selectors_for_patch is not None:
+        from marshal_core.review_js_selector_contracts import render_js_selector_observations
+
+        selector_contract_rows = cache(js_selectors_for_patch)
+    trim_linked = False
     if scope == "patch":
         patches = [diff]
     elif scope == "file":
         patches = file_sections(diff)
     elif scope == "hunk":
-        render_unit = context_for_patch if tagged or source_tags or candidate_tags else None
-        if separate_support_files and not full_context:
-            patches = large_patch_units(diff, max_input_chars, max_calls // len(lenses))
-        else:
-            patches = hunk_units(diff, full_context, max_input_chars, context_for_patch=render_unit)
+        render_unit = context_for_patch if tagged or source_tags or candidate_tags else lambda _: full_context
         max_groups = max_calls // len(lenses)
+        has_linked_rows = any("local_check" in row for _, _, row in observation_rows)
+
+        def required_context(unit):
+            return context_for_patch(unit, [row for row in rows_for_patch(unit) if "local_check" not in row])
+
+        patches, trim_linked = plan_hunk_review(
+            diff, max_input_chars, max_groups, context_for_patch=render_unit,
+            required_context=required_context if has_linked_rows else None,
+            separate_support_files=separate_support_files,
+        )
+        if trim_linked:
+            render_unit = required_context
+        if (typeorm_rows is not None or selector_contract_rows is not None or change_paths) and len(patches) < max_groups:
+            def additional_context(unit):
+                related = render_unit(unit)
+                rows = typeorm_rows(unit) if typeorm_rows else []
+                selectors = selector_contract_rows(unit) if selector_contract_rows else []
+                inventory, _ = inventory_for(unit)
+                return "\n\n".join(filter(None, (
+                    related,
+                    typeorm_column_guidance(rows) if rows else "",
+                    inventory,
+                    render_js_selector_observations(selectors) if selectors else "",
+                )))
+
+            patches = reserve_hunk_context(patches, max_input_chars, max_groups, additional_context)
         if selector_rows is not None and len(patches) < max_groups:
             def reserved_context(unit):
-                related = render_unit(unit) if render_unit is not None else full_context
+                related = render_unit(unit)
                 if rows := selector_rows(unit):
                     compact_rows = list(selector_lifecycle_variants(rows))[-1]
                     return "\n\n".join(filter(None, (related, selector_lifecycle_guidance(compact_rows))))
@@ -1298,9 +1587,16 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
     if len(lenses) * len(patches) > max_calls:
         raise ValueError("the planned review exceeds the configured call limit")
     priority_units = set()
-    if tagged or source_tags or candidate_tags:
-        unit_rows = [rows_for_patch(patch) for patch in patches]
-        contexts = [context_for_patch(patch) for patch in patches]
+    if tagged or source_tags or candidate_tags or trim_linked:
+        available_rows = [rows_for_patch(patch) for patch in patches]
+        unit_rows = [
+            fit_linked_observations(
+                patch, rows, partial(context_for_patch, patch), max_input_chars,
+                compact_binary_headers=compact_binary_headers,
+            ) if trim_linked else rows
+            for patch, rows in zip(patches, available_rows, strict=True)
+        ]
+        contexts = [context_for_patch(patch, rows) for patch, rows in zip(patches, unit_rows, strict=True)]
         if (prioritize_impact and len(patches) > 1 and isinstance(model, ChatCompletionsModel)
                 and model._deadline is not None):
             priority_units = {
@@ -1312,10 +1608,18 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
                 )
             }
         if observation_metadata is not None:
-            observation_metadata["units"] = [
-                {"unit": i, "count": len(rows), "context_sha256": sha256(related.encode()).hexdigest()}
-                for i, (rows, related) in enumerate(zip(unit_rows, contexts, strict=True), 1)
-            ]
+            observation_metadata["units"] = []
+            for i, (rows, related) in enumerate(zip(unit_rows, contexts, strict=True), 1):
+                unit = {"unit": i, "count": len(rows), "context_sha256": sha256(related.encode()).hexdigest()}
+                if check_ids := list(dict.fromkeys(row["check_id"] for row in rows if "check_id" in row)):
+                    unit["check_ids"] = check_ids
+                if len(rows) < len(available_rows[i - 1]):
+                    selected = {id(row) for row in rows}
+                    unit["omitted_count"] = len(available_rows[i - 1]) - len(rows)
+                    unit["omitted_check_ids"] = list(dict.fromkeys(
+                        row["check_id"] for row in available_rows[i - 1] if id(row) not in selected
+                    ))
+                observation_metadata["units"].append(unit)
     else:
         contexts = [full_context] * len(patches)
 
@@ -1350,34 +1654,99 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
                     break
         return units
 
+    typeorm_column_units = collect_unit_observations(typeorm_rows, typeorm_column_guidance) if typeorm_rows else []
+    node_http_units = []
+    if node_http_for_patch is not None:
+        from marshal_core.review_node_http_contracts import node_http_guidance
+
+        node_http_units = collect_unit_observations(node_http_for_patch, node_http_guidance)
+    inventory_units = []
+    if len(patches) > 1 and change_paths:
+        for index, unit in enumerate(patches):
+            overview, count = inventory_for(unit)
+            if overview and append_unit_context(index, overview):
+                inventory_units.append({"unit": index + 1, "paths_included": count})
+    async_state_units = []
+    if async_state_for_patch is not None:
+        from marshal_core.review_async_state import render_async_state_evidence
+
+        for index, unit in enumerate(patches):
+            rows = async_state_for_patch(unit)
+            while rows and not append_unit_context(index, render_async_state_evidence(rows)):
+                rows.pop()
+            if rows:
+                async_state_units.append({"unit": index + 1, "observations": rows})
+    js_selector_units = (collect_unit_observations(selector_contract_rows, render_js_selector_observations)
+                         if selector_contract_rows else [])
+    js_value_units = []
+    if js_value_contracts_for_patch is not None:
+        from marshal_core.review_js_value_contracts import render_js_value_contracts
+
+        js_value_units = collect_unit_observations(js_value_contracts_for_patch, render_js_value_contracts)
+    ts_constructor_units = []
+    if ts_constructor_arity_for_patch is not None:
+        from marshal_core.review_ts_constructor_arity import render_constructor_arity
+
+        ts_constructor_units = collect_unit_observations(ts_constructor_arity_for_patch, render_constructor_arity)
+    reconciliation_units = []
+    if state_reconciliation_for_patch is not None:
+        from marshal_core.review_state_reconciliation import render_reconciliation
+
+        reconciliation_units = collect_unit_observations(state_reconciliation_for_patch, render_reconciliation)
+    npm_lock_constraint_units = collect_unit_observations(
+        partial(npm_lock_constraints_for_patch, npm_lock_checks) if npm_lock_checks else None,
+        npm_lock_constraint_guidance, npm_lock_constraint_variants,
+    )
     tuple_ordering_units = collect_unit_observations(tuple_ordering_for_patch, tuple_sort_guidance)
     selector_lifecycle_units = collect_unit_observations(
         selector_rows, selector_lifecycle_guidance, selector_lifecycle_variants,
     )
+    worker_recycle_units = collect_unit_observations(worker_recycle_for_patch, worker_recycle_guidance)
     yaml_literal_units = collect_unit_observations(yaml_literals_for_patch, yaml_literal_guidance)
     go_numeric_units = collect_unit_observations(go_numeric_for_patch, go_numeric_guidance)
     go_map_units = collect_unit_observations(go_map_state_for_patch, go_map_state_guidance)
     js_promise_units = collect_unit_observations(js_promise_identity_for_patch, js_promise_identity_guidance)
     vite_pending_units = collect_unit_observations(vite_pending_for_patch, vite_pending_guidance)
     pandas_update_units = collect_unit_observations(pandas_update_for_patch, pandas_update_guidance)
+    bucket_cleanup_units = collect_unit_observations(bucket_cleanup_for_patch, bucket_cleanup_guidance)
+    pull_lifecycle_units = collect_unit_observations(pull_lifecycle_for_patch, pull_lifecycle_guidance)
+    pandas_fwf_units = collect_unit_observations(pandas_fwf_for_patch, pandas_fwf_guidance)
     numpy_finiteness_units = collect_unit_observations(numpy_finiteness_for_patch, numpy_finiteness_guidance)
     numpy_membership_units = collect_unit_observations(numpy_membership_for_patch, numpy_membership_guidance)
     rust_forwarding_units = collect_unit_observations(rust_forwarding_for_patch, rust_forwarding_guidance)
+    rust_slice_contract_units = collect_unit_observations(rust_slice_contract_for_patch, rust_slice_contract_guidance)
+    dotnet_empty_array_units = collect_unit_observations(dotnet_empty_array_for_patch, dotnet_empty_array_guidance)
+    dotnet_generated_empty_units = collect_unit_observations(dotnet_generated_empty_for_patch, dotnet_generated_empty_guidance)
+    dotnet_byte_rebind_units = collect_unit_observations(dotnet_byte_rebind_for_patch, dotnet_byte_rebind_guidance)
     php_trait_units = collect_unit_observations(php_traits_for_patch, php_trait_guidance)
     php_prefix_units = collect_unit_observations(php_prefix_for_patch, php_prefix_guidance)
     python_wrapper_units = collect_unit_observations(python_wrappers_for_patch, python_wrapper_guidance)
+    python_exception_flow_units = collect_unit_observations(
+        python_exception_flow_for_patch, python_exception_flow_guidance,
+    )
+    python_stream_contract_units = collect_unit_observations(
+        python_stream_contracts_for_patch, python_stream_contract_guidance,
+    )
+    package_constructor_units = collect_unit_observations(
+        package_constructor_for_patch, package_constructor_guidance,
+    )
     markdown_fence_units = collect_unit_observations(markdown_fences_for_patch, markdown_fence_guidance)
     markdown_label_units = []
     for unit in markdown_fence_units:
         rows = markdown_label_locations(unit["observations"])
         if rows and append_unit_context(unit["unit"] - 1, markdown_label_guidance(rows)):
             markdown_label_units.append({"unit": unit["unit"], "observations": rows})
-    for annotation in (*tuple_ordering_units, *selector_lifecycle_units, *yaml_literal_units, *go_numeric_units,
+    for annotation in (*npm_lock_constraint_units, *tuple_ordering_units, *selector_lifecycle_units, *worker_recycle_units,
+                       *yaml_literal_units, *go_numeric_units,
                        *go_map_units, *js_promise_units,
                        *vite_pending_units,
-                       *pandas_update_units,
-                       *numpy_finiteness_units, *numpy_membership_units, *rust_forwarding_units,
-                       *php_trait_units, *php_prefix_units, *python_wrapper_units,
+                       *pandas_update_units, *pandas_fwf_units, *pull_lifecycle_units, *bucket_cleanup_units,
+                       *numpy_finiteness_units, *numpy_membership_units, *rust_forwarding_units, *rust_slice_contract_units,
+                       *dotnet_empty_array_units, *dotnet_generated_empty_units, *dotnet_byte_rebind_units,
+                       *php_trait_units, *php_prefix_units, *python_wrapper_units, *python_exception_flow_units,
+                       *python_stream_contract_units,
+                       *package_constructor_units, *typeorm_column_units, *node_http_units, *async_state_units,
+                       *js_selector_units, *js_value_units, *ts_constructor_units, *reconciliation_units,
                        *markdown_fence_units, *markdown_label_units):
         annotation["context_sha256"] = sha256(contexts[annotation["unit"] - 1].encode()).hexdigest()
     prepared = [prepare_review_input(patch, related, compact=compact_binary_headers)
@@ -1432,24 +1801,36 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
                 call["elapsed_s"] = round(call["elapsed_s"] + perf_counter() - started, 3)
             if model.retry_events:
                 break
+    status = "complete" if all(call["status"] == "complete" for call in calls) else "degraded"
+    findings = [finding for call in calls for finding in call["findings"]]
+    if scenario_pass:
+        scenario_unit = min(priority_units, default=1)
+        scenario = _run_lens(model, "scenarios", users[scenario_unit - 1], max_output_tokens, False,
+                             prioritize_impact, max_input_chars, defer_output_recovery=True)
+        calls.append({"unit": scenario_unit, **scenario})
+        seen = {finding["key"] for finding in findings}
+        for finding in scenario["findings"]:
+            if finding["key"] not in seen:
+                findings.append(finding)
+                seen.add(finding["key"])
     for call in calls:
         indexed = locations[call["unit"] - 1]
         call["patch_location_checks"] = {
             finding["key"]: patch_location_status(indexed, finding["file"], finding["line"])
             for finding in call["findings"]
         }
-    findings = [finding for call in calls for finding in call["findings"]]
     if prioritize_impact:
         rank = {"high": 0, "mid": 1, "low": 2}
         findings.sort(key=lambda finding: rank[finding["severity"]])
         for destination in verified_by_status.values():
             destination.sort(key=lambda item: "impact" not in item)
     return {
-        "status": "complete" if all(call["status"] == "complete" for call in calls) else "degraded",
+        "status": status,
         **({"verified_regressions": verified_regressions} if evidence is not None or verified_regressions else {}),
         **({"verified_persistent_failures": verified_persistent_failures} if verified_persistent_failures else {}),
         **({"verified_newly_applicable_failures": verified_newly_applicable_failures}
            if verified_newly_applicable_failures else {}),
+        **({"verified_controls": verified_controls} if verified_controls else {}),
         **({"removed_import_candidates": [item.model_dump() for item in removed_imports]}
            if evidence is not None and evidence.removed_imports is not None else {}),
         **({"call_compatibility_candidates": [item.model_dump() for item in call_candidates]}
@@ -1470,23 +1851,48 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
         **({"css_contracts": measured_units} if check_css_contracts else {}),
         **({"tuple_ordering_units": tuple_ordering_units} if tuple_ordering_for_patch is not None else {}),
         **({"selector_lifecycle_units": selector_lifecycle_units} if selector_lifecycle_for_patch is not None else {}),
+        **({"worker_recycle_units": worker_recycle_units} if worker_recycle_for_patch is not None else {}),
         **({"yaml_literal_units": yaml_literal_units} if yaml_literals_for_patch is not None else {}),
         **({"go_numeric_units": go_numeric_units} if go_numeric_for_patch is not None else {}),
         **({"go_map_state_units": go_map_units} if go_map_state_for_patch is not None else {}),
         **({"js_promise_identity_units": js_promise_units} if js_promise_identity_for_patch is not None else {}),
         **({"vite_pending_units": vite_pending_units} if vite_pending_for_patch is not None else {}),
         **({"pandas_update_units": pandas_update_units} if pandas_update_for_patch is not None else {}),
+        **({"go_bucket_cleanup_units": bucket_cleanup_units} if bucket_cleanup_for_patch is not None else {}),
+        **({"go_pull_lifecycle_units": pull_lifecycle_units} if pull_lifecycle_for_patch is not None else {}),
+        **({"pandas_fwf_units": pandas_fwf_units} if pandas_fwf_for_patch is not None else {}),
         **({"numpy_finiteness_units": numpy_finiteness_units} if numpy_finiteness_for_patch is not None else {}),
         **({"numpy_membership_units": numpy_membership_units} if numpy_membership_for_patch is not None else {}),
         **({"rust_forwarding_units": rust_forwarding_units} if rust_forwarding_for_patch is not None else {}),
+        **({"rust_slice_contract_units": rust_slice_contract_units} if rust_slice_contract_for_patch is not None else {}),
+        **({"dotnet_empty_array_units": dotnet_empty_array_units} if dotnet_empty_array_for_patch is not None else {}),
+        **({"dotnet_generated_empty_units": dotnet_generated_empty_units} if dotnet_generated_empty_for_patch is not None else {}),
+        **({"dotnet_byte_rebind_units": dotnet_byte_rebind_units} if dotnet_byte_rebind_for_patch is not None else {}),
         **({"php_trait_units": php_trait_units} if php_traits_for_patch is not None else {}),
         **({"php_prefix_units": php_prefix_units} if php_prefix_for_patch is not None else {}),
         **({"python_wrapper_units": python_wrapper_units} if python_wrappers_for_patch is not None else {}),
+        **({"python_exception_flow_units": python_exception_flow_units}
+           if python_exception_flow_for_patch is not None else {}),
+        **({"python_stream_contract_units": python_stream_contract_units}
+           if python_stream_contracts_for_patch is not None else {}),
+        **({"package_constructor_units": package_constructor_units}
+           if package_constructor_for_patch is not None else {}),
+        **({"typeorm_column_units": typeorm_column_units} if typeorm_columns_for_patch is not None else {}),
+        **({"split_change_inventory": inventory_units} if change_paths else {}),
+        **({"node_http_units": node_http_units} if node_http_for_patch is not None else {}),
+        **({"async_state_units": async_state_units} if async_state_for_patch is not None else {}),
+        **({"js_selector_units": js_selector_units} if js_selectors_for_patch is not None else {}),
+        **({"js_value_units": js_value_units} if js_value_contracts_for_patch is not None else {}),
+        **({"ts_constructor_arity_units": ts_constructor_units} if ts_constructor_arity_for_patch is not None else {}),
+        **({"state_reconciliation_units": reconciliation_units} if state_reconciliation_for_patch is not None else {}),
         **({"markdown_fence_units": markdown_fence_units} if markdown_fences_for_patch is not None else {}),
         **({"markdown_label_units": markdown_label_units} if markdown_label_units else {}),
+        **({"npm_lock_constraint_units": npm_lock_constraint_units} if npm_lock_checks else {}),
         **({"compacted_binary_headers": compressed} if compact_binary_headers else {}),
         "scope": scope, "units": [sha256(patch.encode()).hexdigest() for patch in patches],
-        "lenses": list(lenses), "calls": calls, "findings": findings,
+        "lenses": [*lenses, "scenarios"] if scenario_pass else list(lenses),
+        "calls": calls, "findings": findings,
+        **({"scenario_pass": {"unit": scenario_unit, "status": scenario["status"]}} if scenario_pass else {}),
         "aggregation": aggregate_review(findings),
         **({"checks": check_results} if check_results is not None else {}),
         **({"trace_edge_cases": True} if trace_edge_cases else {}),
@@ -1496,6 +1902,6 @@ def review_patch(diff: str, model: ReviewModel, *, context: str = "",
             "bundle_sha256": sha256(evidence.model_dump_json().encode()).hexdigest(),
             "repository": evidence.repository, "base_revision": evidence.base_revision,
             "head_revision": evidence.head_revision, "source_count": len(sources),
-            "units": [len(sources_for_patch(patch)) for patch in patches],
+            "units": [len(dependency_for_patch(patch)[1]) for patch in patches],
         }} if evidence is not None else {}),
     }

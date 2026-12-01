@@ -4,7 +4,7 @@ from hashlib import sha256
 import json
 from typing import Literal, NotRequired, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_serializer, model_validator
 
 from marshal_core.review_api import ReviewObservation, ReviewObservations
 from marshal_core.review_checks import CheckEvidence, compare_checks
@@ -49,12 +49,22 @@ class ValueFixture(BaseModel):
     verify: FixtureVerification | None = None
     environment: dict[str, JsonValue] | None = None
     impact: Literal["startup_blocked", "workflow_blocked", "data_loss", "wrong_result"] | None = None
+    base_details: dict[str, JsonValue] | None = None
+    head_details: dict[str, JsonValue] | None = None
 
     @model_validator(mode="after")
     def validate_head_line(self):
         if self.head_line is not None and len(self.paths) != 1:
             raise ValueError("a fixture head_line requires exactly one path")
         return self
+
+    @model_serializer(mode="wrap")
+    def omit_unused_recorded_details(self, handler):
+        row = handler(self)
+        for field in ("base_details", "head_details"):
+            if getattr(self, field) is None:
+                row.pop(field, None)
+        return row
 
 
 class ValueFixtureSet(BaseModel):
@@ -164,6 +174,10 @@ def build_value_fixture_evidence(
             impact=fixture.impact,
             base=_observed_payload(fixture.check.base), head=_observed_payload(fixture.check.head),
             contract=_fixture_contract(fixture.check),
+            recorded_details={
+                side: details for side, details in (("base", fixture.base_details), ("head", fixture.head_details))
+                if details is not None
+            } or None,
         )
         for fixture in fixtures.fixtures
         if fixture.check.id not in incomparable

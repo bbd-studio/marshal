@@ -272,6 +272,9 @@ def cmd_review_api(a) -> int:
     from marshal_core.review_api import LENSES, ChatCompletionsModel, ReviewEvidenceBundle, ReviewObservations, review_patch
     from marshal_core.review_checks import CheckEvidence
 
+    if a.explain_measured_regressions and not a.evidence_bundle:
+        return _fail("--explain-measured-regressions requires --evidence-bundle")
+
     name = a.model or os.environ.get("MARSHAL_MODEL")
     base_url = a.base_url or os.environ.get("MARSHAL_API_BASE_URL")
     key = os.environ.get("MARSHAL_API_KEY")
@@ -293,7 +296,7 @@ def cmd_review_api(a) -> int:
     checks = reports[0] if len(reports) == 1 else reports or None
     evidence = ReviewEvidenceBundle.model_validate_json(Path(a.evidence_bundle).read_bytes()) if a.evidence_bundle else None
     model = ChatCompletionsModel(name, base_url, key, disable_thinking=a.disable_thinking,
-                                 review_timeout=a.review_timeout)
+                                 reasoning_effort=a.reasoning_effort, review_timeout=a.review_timeout)
     result = review_patch(
         patch, model,
         context=context, lenses=tuple(a.lens or LENSES), max_input_chars=a.max_input_chars,
@@ -301,10 +304,61 @@ def cmd_review_api(a) -> int:
         trace_edge_cases=a.trace_edge_cases, observations=observations,
         evidence=evidence, prioritize_impact=a.prioritize_impact,
     )
+    if a.explain_measured_regressions:
+        from marshal_core.review_measured_regressions import review_measured_regressions
+
+        measured = review_measured_regressions(
+            patch, model, evidence, max_input_chars=a.max_input_chars, max_output_tokens=a.max_output_tokens,
+        )
+        by_key = {finding["key"]: finding for finding in result["findings"]}
+        for finding in measured["findings"]:
+            if (existing := by_key.get(finding["key"])) is not None:
+                existing["measured_evidence"] = finding["measured_evidence"]
+            else:
+                result["findings"].append(finding)
+        if a.prioritize_impact:
+            rank = {"high": 0, "mid": 1, "low": 2}
+            result["findings"].sort(key=lambda finding: rank[finding["severity"]])
+        result["aggregation"] = aggregate_review(result["findings"])
+        result["measured_regression_review"] = measured
+        if measured["status"] == "degraded":
+            result["status"] = "degraded"
+    if a.recheck_empty and not result["findings"]:
+        from marshal_core.review_empty import recheck_empty_review
+
+        recheck = recheck_empty_review(
+            patch, context, model, a.max_input_chars, max_output_tokens=a.max_output_tokens,
+        )
+        result["findings"] = recheck["findings"]
+        result["aggregation"] = aggregate_review(result["findings"])
+        result["empty_review_recheck"] = recheck
+        if recheck["status"] == "degraded":
+            result["status"] = "degraded"
     if model.retry_events:
         result["provider_retries"] = model.retry_events
     _emit(result)
     return 0 if result["status"] == "complete" else 2
+
+
+def cmd_review_control_references(a) -> int:
+    from marshal_core.review_control_references import ControlDecisions, check_control_references
+
+    report = json.loads(Path(a.report).read_bytes())
+    decisions = ControlDecisions.model_validate_json(Path(a.decisions).read_bytes())
+    return _emit(check_control_references(report, decisions))
+
+
+def cmd_review_package_entry(a) -> int:
+    from marshal_core.review_package_artifact import check_package_entry
+
+    report = json.loads(Path(a.report).read_bytes())
+    return _emit(check_package_entry(report, Path(a.archive)))
+
+
+def cmd_review_package_constructor(a) -> int:
+    from marshal_core.review_package_constructor import check_package_constructor
+
+    return _emit(check_package_constructor(Path(a.source), Path(a.archive), a.integrity))
 
 
 def cmd_review_evidence(a) -> int:
@@ -355,7 +409,16 @@ def cmd_review_git(a) -> int:
         compact_binary_headers=a.compact_binary_headers,
         stdlib_interpreters=tuple(a.stdlib_python),
         split_large_patch=a.split_large_patch,
+        include_split_change_inventory=a.split_change_inventory,
         value_fixtures=fixtures,
+        scenario_pass=a.scenario_pass,
+        check_python_exception_flow=a.check_python_exception_flow,
+        npm_constructor_archives=tuple(a.npm_constructor_archive),
+        typeorm_archives=tuple(a.typeorm_archive),
+        function_source=a.function_source,
+        trace_workflows=a.trace_workflows,
+        check_async_state=a.check_async_state,
+        check_js_source_contracts=a.check_js_source_contracts,
     )
     if model.retry_events:
         result["provider_retries"] = model.retry_events
@@ -365,8 +428,10 @@ def cmd_review_git(a) -> int:
 
 def cmd_checks_junit(a) -> int:
     from pydantic import TypeAdapter
-    from marshal_core.review_checks import JUnitBaseNotApplicable, junit_check_evidence
+    from marshal_core.review_checks import JUnitBaseNotApplicable, junit_check_evidence, junit_review_evidence
 
+    if (a.test_checkout is None) != (a.test_side is None) or (a.test_checkout and not a.evidence_bundle):
+        return _fail("--test-checkout and --test-side must be used together with --evidence-bundle")
     diff = sys.stdin.read() if a.diff == "-" else Path(a.diff).read_text(encoding="utf-8")
     base_not_applicable = ()
     if a.base_not_applicable:
@@ -378,6 +443,13 @@ def cmd_checks_junit(a) -> int:
         base_revision=a.base_revision, head_revision=a.head_revision,
         definition_sha256=a.definition_sha256, base_not_applicable=base_not_applicable,
     )
+    if a.evidence_bundle:
+        bundle = junit_review_evidence(evidence, a.evidence_bundle)
+        if a.test_checkout:
+            from marshal_core.review_junit_sources import attach_junit_test_sources
+
+            bundle = attach_junit_test_sources(bundle, a.test_checkout, a.test_side)
+        return _emit(bundle.model_dump())
     return _emit(evidence.model_dump())
 
 
@@ -1326,12 +1398,19 @@ def build_parser() -> argparse.ArgumentParser:
                      help="total review time in seconds, enabling one shared provider recovery attempt")
     api.add_argument("--scope", choices=("patch", "file", "hunk"), default="patch")
     api.add_argument("--max-calls", type=int, default=12)
-    api.add_argument("--disable-thinking", action="store_true",
-                     help="disable thinking using the provider's request field")
+    reasoning = api.add_mutually_exclusive_group()
+    reasoning.add_argument("--disable-thinking", action="store_true",
+                           help="disable thinking using the provider's request field")
+    reasoning.add_argument("--reasoning-effort", choices=("minimal", "low", "medium", "high"),
+                           help="reasoning effort to request from the selected model")
     api.add_argument("--trace-edge-cases", action="store_true",
                      help="ask the edge-case lens for explicit base/head behavior comparisons")
     api.add_argument("--prioritize-impact", action="store_true",
                      help="prioritize high-impact functional failures")
+    api.add_argument("--explain-measured-regressions", action="store_true",
+                     help="explain and cite fixtures that pass on base and fail on head")
+    api.add_argument("--recheck-empty", action="store_true",
+                     help="recheck changed branches and state transitions when the review returns no findings")
     api.set_defaults(func=cmd_review_api)
 
     git_review = sub.add_parser("review-git", help="investigate and review a local Git revision pair with an API-key model")
@@ -1343,6 +1422,22 @@ def build_parser() -> argparse.ArgumentParser:
     git_review.add_argument("--base-url", help="Chat Completions base URL (defaults to MARSHAL_API_BASE_URL)")
     git_review.add_argument("--max-calls", type=int, default=3,
                             help="model calls for the planned review, excluding one shared recovery attempt")
+    git_review.add_argument("--scenario-pass", action="store_true",
+                            help="add one final review call tracing representative inputs on base and head")
+    git_review.add_argument("--check-python-exception-flow", action="store_true",
+                            help="attach evidence when a Python exception handler changes its control flow")
+    git_review.add_argument("--npm-constructor-archive", action="append", type=Path, default=[],
+                            help="attach constructor evidence from a local npm archive matched to the head lockfile")
+    git_review.add_argument("--typeorm-archive", action="append", type=Path, default=[],
+                            help="verify changed PostgreSQL column types with a local TypeORM npm archive")
+    git_review.add_argument("--function-source", action="store_true",
+                            help="permit bounded enclosing-function source lookups during Python and JS/TS review")
+    git_review.add_argument("--trace-workflows", action="store_true",
+                            help="follow ordinary workflows with paired base/head source lookups")
+    git_review.add_argument("--check-async-state", action="store_true",
+                            help="attach pinned JS/TS source for timeouts and state handoffs")
+    git_review.add_argument("--check-js-source-contracts", action="store_true",
+                            help="attach pinned JS/TS category and value-conversion source contracts")
     git_review.add_argument("--max-input-chars", type=int, default=95_000)
     git_review.add_argument("--max-output-tokens", type=int, default=4700)
     git_review.add_argument("--review-timeout", type=float, default=300,
@@ -1361,6 +1456,8 @@ def build_parser() -> argparse.ArgumentParser:
                             help="include unchanged library calls and tuple ordering context in changed Python functions")
     git_review.add_argument("--split-large-patch", action="store_true",
                             help="review oversized Git diffs in complete hunk groups within the call limit")
+    git_review.add_argument("--split-change-inventory", action="store_true",
+                            help="give split review groups a bounded inventory of changes in other groups")
     git_review.add_argument("--stdlib-python", type=Path, action="append", default=[],
                             help="absolute trusted Python executable for additional standard-library observations")
     git_review.add_argument("--fallback-model", help="backup model for a transient provider failure")
@@ -1371,6 +1468,24 @@ def build_parser() -> argparse.ArgumentParser:
     git_review.add_argument("--dependency-source", action="append", default=[], metavar="PACKAGE=CHECKOUT",
                             help="local tagged dependency source, reusable across reviews")
     git_review.set_defaults(func=cmd_review_git)
+
+    control_refs = sub.add_parser("review-control-references", help="check passing-control references in advisory decisions")
+    control_refs.add_argument("report", help="JSON report from review-api or review-git")
+    control_refs.add_argument("decisions", help="advisory decisions JSON")
+    control_refs.set_defaults(func=cmd_review_control_references)
+
+    package_entry = sub.add_parser("review-package-entry", help="verify reviewed ESM imports against a local npm archive")
+    package_entry.add_argument("report", help="JSON report from review-git")
+    package_entry.add_argument("archive", help="nominated npm .tgz for the selected release")
+    package_entry.set_defaults(func=cmd_review_package_entry)
+
+    package_constructor = sub.add_parser(
+        "review-package-constructor", help="check constructor fallbacks against a pinned npm archive",
+    )
+    package_constructor.add_argument("source", help="local JavaScript or TypeScript consumer source")
+    package_constructor.add_argument("archive", help="nominated npm .tgz for the selected release")
+    package_constructor.add_argument("--integrity", required=True, help="archive integrity from the dependency lockfile")
+    package_constructor.set_defaults(func=cmd_review_package_constructor)
 
     evidence = sub.add_parser("review-evidence", help="assemble pinned source and runtime observations")
     evidence.add_argument("diff", help="unified diff path or - for stdin")
@@ -1388,6 +1503,11 @@ def build_parser() -> argparse.ArgumentParser:
                        help="hash identifying the shared test definitions, inputs and configuration")
     junit.add_argument("--base-not-applicable",
                        help="JSON array declaring tests for capabilities unavailable on base")
+    junit.add_argument("--evidence-bundle", metavar="REPOSITORY",
+                       help="emit a review-api evidence bundle with linked JUnit observations")
+    junit.add_argument("--test-checkout", type=Path, help="local Git checkout containing the authored Python tests")
+    junit.add_argument("--test-side", choices=("base", "head"),
+                       help="revision used for the shared test definitions in both reports")
     junit.set_defaults(func=cmd_checks_junit)
 
     values = sub.add_parser("checks-values", help="check expected JSON values or equivalent paths")

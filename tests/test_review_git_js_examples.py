@@ -4,7 +4,7 @@ import subprocess
 import pytest
 
 from marshal_core.review_git import review_git
-from marshal_core.review_git_js_examples import observe_js_examples
+from marshal_core.review_git_js_examples import observe_js_examples, observe_js_numeric_examples
 
 
 FINDING = {
@@ -43,6 +43,24 @@ def test_javascript_observations_skip_unverified_expressions(trigger):
     assert observe_js_examples([FINDING | {"trigger": trigger}]) == []
 
 
+def test_javascript_numeric_observations_compare_literal_expectations():
+    finding = FINDING | {"evidence": "Compare `Math.floor((2 - 6) * -3) === -12` and `1e+03 / 4`."}
+    assert observe_js_numeric_examples([finding]) == [
+        {"finding": "sample", "example": "Math.floor((2 - 6) * -3) === -12",
+         "output": 12.0, "expected": -12.0, "equal": False},
+        {"finding": "sample", "example": "1e+03 / 4", "output": 250.0},
+    ]
+
+
+@pytest.mark.parametrize("statement", [
+    "Math.floor(fetch(1))", "Math.random()", "x * 3", "1 / 0", "0x1 * 4", "00 + 1",
+    "3 + 4 # comment", "Number(2)", "3 ** 1000", "--3 + 2", "1++2",
+])
+def test_javascript_numeric_observations_require_closed_finite_arithmetic(statement):
+    finding = FINDING | {"evidence": f"`{statement}`"}
+    assert observe_js_numeric_examples([finding]) == []
+
+
 @pytest.mark.parametrize("group", [False, True])
 def test_git_review_reports_literal_measurement_without_rewriting_finding(tmp_path, group):
     def git(*args):
@@ -66,7 +84,8 @@ def test_git_review_reports_literal_measurement_without_rewriting_finding(tmp_pa
         name = "offline"
 
         def complete(self, system, user, max_tokens):
-            findings = [FINDING] if "a/src/schema.ts" in json.loads(user)["patch"] else []
+            findings = [FINDING | {"evidence": "`Math.floor(3.7) === 4`."}] if (
+                "a/src/schema.ts" in json.loads(user)["patch"]) else []
             return json.dumps({"findings": findings}), {}
 
     settings = dict(max_calls=3, split_large_patch=group, max_input_chars=1000 if group else 10000)
@@ -77,4 +96,7 @@ def test_git_review_reports_literal_measurement_without_rewriting_finding(tmp_pa
     row, = after["literal_example_observations"]
     assert row["finding"] == after["findings"][0]["key"]
     assert row["output"] == [""]
+    [numeric] = after["numeric_example_observations"]
+    assert numeric["finding"] == after["findings"][0]["key"]
+    assert numeric["equal"] is False and numeric["output"] == 3.0
     assert after["example_validation"] == []

@@ -203,3 +203,40 @@ def junit_check_evidence(
         head=observation(identity, head, head_revision, head_digest),
     ) for identity in sorted(base.keys() | head.keys())]
     return CheckEvidence(patch_sha256=sha256(diff.encode()).hexdigest(), checks=checks)
+
+
+def junit_review_evidence(evidence: CheckEvidence, repository: str):
+    """Link comparable JUnit verdict changes to the review context."""
+    from marshal_core.review_api import ReviewEvidenceBundle, ReviewObservation
+
+    changes = []
+    control = None
+    for row in compare_checks(evidence.checks)["comparisons"]:
+        if row["status"] == "incomparable":
+            continue
+        before, after = row["base"], row["head"]
+        classname, name = json.loads(row["id"])
+        before_value = {"status": before["status"]}
+        after_value = {"status": after["status"]}
+        details = {"base": {"diagnostic": before["evidence"]}, "head": {"diagnostic": after["evidence"]}}
+        if before["status"] == after["status"] == "fail":
+            before_value.update(details["base"])
+            after_value.update(details["head"])
+            details = None
+        observation = ReviewObservation(
+            input={"classname": classname, "test": name}, check_id=row["id"],
+            base=before_value, head=after_value, recorded_details=details,
+        )
+        if row["status"] != "unchanged" or before["status"] == "fail":
+            changes.append(observation)
+        elif control is None:
+            control = observation
+    observations = changes or ([control] if control is not None else [])
+    if not observations:
+        raise ValueError("a JUnit review bundle requires at least one comparable check")
+    sample = evidence.checks[0]
+    return ReviewEvidenceBundle(
+        repository=repository, patch_sha256=evidence.patch_sha256,
+        base_revision=sample.base.revision, head_revision=sample.head.revision,
+        checks=evidence.checks, observations=observations,
+    )

@@ -10,7 +10,7 @@ import pytest
 from marshal_core import cli
 import marshal_core.review_api as review_api
 from marshal_core.review_api import (
-    OBSERVATION_CHECK_POLICY, OBSERVATION_CONTEXT, ChatCompletionsModel,
+    OBSERVATION_CHECK_POLICY, OBSERVATION_CONTEXT, OBSERVATION_UNCHANGED_FAILURE_POLICY, ChatCompletionsModel,
     ReviewError, ReviewEvidenceBundle, ReviewObservations, review_patch,
 )
 from marshal_core.review_checks import (
@@ -19,6 +19,26 @@ from marshal_core.review_checks import (
 from marshal_core.review_patch_locations import patch_locations
 from marshal_core.review_patch_units import hunk_units, review_input
 from marshal_core.review_value_fixtures import ValueFixtureSet, build_value_fixture_evidence
+
+
+def test_observation_labels_only_identical_failed_outputs():
+    failed = {"base": "fail", "head": "fail", "comparison": "unchanged"}
+    rows = [
+        {"base": {"x": 1, "y": 2}, "head": {"y": 2, "x": 1}, "local_check": failed,
+         "recorded_details": {"base": {"path": "older"}, "head": {"path": "newer"}}},
+        {"base": {"x": 1}, "head": {"x": 2}, "local_check": failed},
+        {"base": {"x": 1}, "head": {"x": True}, "local_check": failed},
+        {"base": 1, "head": 1},
+    ]
+    context = review_api.render_observation_context(rows)
+    intro = OBSERVATION_CONTEXT + "Some observations include a local contract check. "
+    prefix = intro + OBSERVATION_UNCHANGED_FAILURE_POLICY
+    assert context.startswith(prefix)
+    sent = json.loads(context.removeprefix(prefix))
+    assert sent[0]["local_check"] == {**failed, "same_failed_outcome": True}
+    assert sent[0]["recorded_details"] == rows[0]["recorded_details"]
+    assert sent[1:] == rows[1:]
+    assert all("same_failed_outcome" not in row.get("local_check", {}) for row in rows)
 
 
 PATCH = "diff --git a/demo.py b/demo.py\n--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
@@ -41,6 +61,41 @@ def reply(findings):
         }}],
         "usage": {"prompt_tokens": 100, "completion_tokens": 50},
     })
+
+
+@pytest.mark.parametrize("scenario_fails", [False, True])
+def test_scenario_pass_preserves_primary_review(scenario_fails):
+    class Model:
+        name = "mock"
+
+        def __init__(self):
+            self.requests = []
+
+        def complete(self, system, user, max_tokens):
+            self.requests.append((system, user, max_tokens))
+            if review_api.SCENARIO_PROMPT not in system:
+                return json.dumps({"findings": [FINDING]}), {}
+            if scenario_fails:
+                raise ReviewError("scenario timed out", kind="provider_timeout")
+            additional = FINDING | {"title": "Ordinary workflow fails", "severity": "high"}
+            return json.dumps({"findings": [FINDING, additional]}), {}
+
+    baseline_model = Model()
+    baseline = review_patch(PATCH, baseline_model, lenses=("correctness",), max_calls=1,
+                            prioritize_impact=True)
+    extended_model = Model()
+    extended = review_patch(PATCH, extended_model, lenses=("correctness",), max_calls=1,
+                            prioritize_impact=True, scenario_pass=True)
+
+    primary, supplemental = extended_model.requests
+    assert primary == baseline_model.requests[0]
+    assert supplemental[1:] == primary[1:]
+    assert extended["status"] == baseline["status"] == "complete"
+    assert extended["scenario_pass"] == {"unit": 1, "status": "degraded" if scenario_fails else "complete"}
+    assert extended["findings"][-1:] == baseline["findings"]
+    assert [row["title"] for row in extended["findings"][:-1]] == (
+        [] if scenario_fails else ["Ordinary workflow fails"]
+    )
 
 
 @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), -float("inf")])
@@ -462,6 +517,9 @@ def test_shared_retry_prioritizes_verified_regression(priority_initial_fails, or
                               checks=checks, observations=observations, prioritize_impact=True)
 
     assert retries == [important if priority_initial_fails else PATCH]
+    first_unit, second_unit = report["observations"]["units"]
+    assert "check_ids" not in first_unit
+    assert second_unit["check_ids"] == ["startup"]
     assert len(model.retry_events) == 1 and model.retry_events[0]["status"] == "recovered"
     recovered = report["calls"][int(priority_initial_fails)]
     if priority_initial_fails or ordinary_failure == "length":
@@ -830,6 +888,10 @@ def test_review_cli_links_only_local_statuses_to_the_matching_observation(
     assert result["checks"]["comparisons"][0]["status"] == "fixed"
     assert "local trace" in result["checks"]["comparisons"][0]["base"]["evidence"]
     assert result["observations"]["linked_check_rows"] == 1
+    control, = result["verified_controls"]
+    assert control["check_id"] == checks.checks[0].id
+    assert control["comparison"] == "fixed"
+    assert {key: control[key] for key in row} == row
 
 
 def test_review_rejects_unknown_and_incomparable_observation_links_before_provider():
@@ -899,7 +961,7 @@ def test_review_cli_uses_same_fixture_for_observation_and_local_check(tmp_path, 
         contents = json.loads(kwargs["json"]["messages"][1]["content"])
         context = contents["related_source"]
         prefix = (OBSERVATION_CONTEXT + "A local contract check is attached to each observation. "
-                  + OBSERVATION_CHECK_POLICY)
+                  + OBSERVATION_UNCHANGED_FAILURE_POLICY)
         assert context.startswith(prefix)
         received.extend(json.loads(context.removeprefix(prefix)))
         response = reply([])
@@ -915,7 +977,7 @@ def test_review_cli_uses_same_fixture_for_observation_and_local_check(tmp_path, 
         "local_check": {"base": "pass", "head": "fail", "comparison": "regression"},
     }, {
         "input": {"size": 2}, "base": raised, "head": raised,
-        "local_check": {"base": "fail", "head": "fail", "comparison": "unchanged"},
+        "local_check": {"base": "fail", "head": "fail", "comparison": "unchanged", "same_failed_outcome": True},
     }, {
         "input": {"size": 3}, "base": {"status": "not_applicable"},
         "head": {"status": "observed", "value": 3}, "impact": "wrong_result",
@@ -1143,11 +1205,12 @@ def test_observation_head_line_routes_between_hunks_in_the_same_file():
     assert len(received) == 2
 
 
-@pytest.mark.parametrize(("base_url", "thinking_field", "expected"), [
-    ("https://review.example/v1", "enable_thinking", False),
-    ("https://api.deepseek.com", "thinking", {"type": "disabled"}),
+@pytest.mark.parametrize(("model_name", "base_url", "thinking_field", "expected"), [
+    ("mock", "https://review.example/v1", "enable_thinking", False),
+    ("mock", "https://api.deepseek.com", "thinking", {"type": "disabled"}),
+    ("MiniMax-M3", "https://api.minimax.io/v1", "thinking", {"type": "disabled"}),
 ])
-def test_output_limit_keeps_token_usage(base_url, thinking_field, expected):
+def test_output_limit_keeps_token_usage(model_name, base_url, thinking_field, expected):
     def handle(request):
         payload = json.loads(request.content)
         assert payload[thinking_field] == expected
@@ -1160,13 +1223,44 @@ def test_output_limit_keeps_token_usage(base_url, thinking_field, expected):
         })
 
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
-        model = ChatCompletionsModel("mock", base_url, "test-key",
+        model = ChatCompletionsModel(model_name, base_url, "test-key",
                                      disable_thinking=True, client=client)
         result = review_patch(PATCH, model, lenses=("correctness",), max_output_tokens=8)
     assert result["status"] == "degraded"
     call, = result["calls"]
     assert call["usage"] == {"completion_tokens": 8, "cached_input_tokens": 3, "reasoning_tokens": 7}
     assert call["error"] == "provider did not complete generation (length)"
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "stop"])
+def test_minimax_m3_output_recovery_retries_without_thinking(finish_reason):
+    payloads = []
+    retained = FINDING | {"title": "Finding emitted before truncation"}
+
+    def handle(request):
+        payloads.append(json.loads(request.content))
+        if len(payloads) == 1:
+            body = ('{"findings":[' + json.dumps(retained) + ',{"title":'
+                    if finish_reason == "length" else 'invalid JSON')
+            return httpx.Response(200, json={
+                "choices": [{"finish_reason": finish_reason, "message": {"content": body}}],
+                "usage": {"completion_tokens": 100},
+            })
+        return reply([FINDING])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        model = ChatCompletionsModel("MiniMax-M3", "https://api.minimax.io/v1", "test-key",
+                                     reasoning_effort="low", client=client, review_timeout=30)
+        result = review_patch(PATCH, model, lenses=("correctness",), max_output_tokens=100)
+
+    first, retry = payloads
+    assert first["reasoning_split"] is retry["reasoning_split"] is True
+    assert first["reasoning_effort"] == "low" and "thinking" not in first
+    assert retry["thinking"] == {"type": "disabled"} and "reasoning_effort" not in retry
+    assert result["status"] == "complete"
+    expected = {FINDING["title"], retained["title"]} if finish_reason == "length" else {FINDING["title"]}
+    assert {row["title"] for row in result["findings"]} == expected
+    assert model.retry_events[0]["thinking"] == "disabled"
 
 
 @pytest.mark.parametrize("findings", [[], [FINDING]])
@@ -1341,10 +1435,11 @@ def test_checks_junit_pairs_results_and_requires_explicit_new_applicability(tmp_
     declaration.write_text(json.dumps([
         {"classname": "bench", "name": "new_supported", "reason": "Introduced by the patch"},
     ]))
-    assert cli.main(["checks-junit", str(patch), "--base-report", str(old),
-                     "--head-report", str(new), "--base-revision", "base", "--head-revision",
-                     "head", "--definition-sha256", "a" * 64,
-                     "--base-not-applicable", str(declaration)]) == 0
+    args = ["checks-junit", str(patch), "--base-report", str(old),
+            "--head-report", str(new), "--base-revision", "base", "--head-revision",
+            "head", "--definition-sha256", "a" * 64,
+            "--base-not-applicable", str(declaration)]
+    assert cli.main(args) == 0
     evidence = CheckEvidence.model_validate_json(capsys.readouterr().out)
     assert evidence.patch_sha256 == sha256(PATCH.encode()).hexdigest()
     statuses = {row["title"]: row["status"] for row in compare_checks(evidence.checks)["comparisons"]}
@@ -1356,6 +1451,64 @@ def test_checks_junit_pairs_results_and_requires_explicit_new_applicability(tmp_
     assert "lost the first row" in regression.head.evidence
     added = next(check for check in evidence.checks if check.title == "bench::new_supported")
     assert "Introduced by the patch" in added.base.evidence
+    assert cli.main([*args, "--evidence-bundle", "example"]) == 0
+    bundle = ReviewEvidenceBundle.model_validate_json(capsys.readouterr().out)
+    assert bundle.checks == evidence.checks
+    assert {row.check_id for row in bundle.observations} == {regression.id, added.id}
+
+    class Recorder:
+        name = "recording-model"
+
+        def complete(self, system, user, max_tokens):
+            assert "lost the first row" in json.loads(user)["related_source"]
+            return '{"findings":[]}', {}
+
+    report = review_patch(PATCH, Recorder(), evidence=bundle, lenses=("correctness",))
+    first, = report["verified_regressions"]
+    assert first["check_id"] == regression.id
+    assert first["input"] == {"classname": "bench", "test": "regression"}
+
+
+def test_junit_bundle_pins_parameterized_test_definition_to_oracle(tmp_path, capsys):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+            text=True,
+        )
+
+    git("init", "-q")
+    (repo / "tests").mkdir()
+    tracked = repo / "tests" / "test_pipeline.py"
+    tracked.write_text("class Workflow:\n    def test_read(self):\n        assert 'base definition'\n")
+    git("add", ".")
+    git("commit", "-qm", "Base")
+    base = git("rev-parse", "HEAD").strip()
+    tracked.write_text("class Workflow:\n    def test_read(self):\n        assert 'head definition'\n")
+    git("commit", "-qam", "Head")
+    head = git("rev-parse", "HEAD").strip()
+    patch = tmp_path / "change.diff"
+    patch.write_text(git("diff", "--no-ext-diff", "--no-textconv", "--no-color", base, head, "--"))
+    tracked.write_text("uncommitted contents\n")
+    left = tmp_path / "base.xml"
+    right = tmp_path / "head.xml"
+    test_case = '<testcase classname="tests.test_pipeline.Workflow" name="test_read[0]">'
+    left.write_text(f"<testsuite>{test_case}</testcase></testsuite>")
+    right.write_text(f'<testsuite>{test_case}<failure message="changed result"/></testcase></testsuite>')
+    args = [
+        "checks-junit", str(patch), "--base-report", str(left), "--head-report", str(right),
+        "--base-revision", base, "--head-revision", head, "--definition-sha256", "a" * 64,
+        "--evidence-bundle", "example", "--test-checkout", str(repo), "--test-side", "base",
+    ]
+    assert cli.main(args) == 0
+    bundle = ReviewEvidenceBundle.model_validate_json(capsys.readouterr().out)
+    excerpt, = bundle.sources
+    assert excerpt.revision == base
+    assert excerpt.start_line == 2 and excerpt.path == "tests/test_pipeline.py"
+    assert "base definition" in excerpt.text
+    assert "head definition" not in excerpt.text and "uncommitted" not in excerpt.text
 
 
 def test_junit_rejects_applicability_declarations_that_conflict_with_reports():

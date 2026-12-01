@@ -194,6 +194,9 @@ for selected versions and source commits, `candidate_count` and `candidates_sent
 for evidence delivery, and `omitted_candidates` for budget exclusions. Raw
 `versioned_import_candidates` describe source-backed compatibility candidates;
 they are separate from model `findings` and do not establish operational impact.
+When full Node ESM dependency excerpts exceed the budget, Marshal can send the
+verified import candidate and local consumer evidence. `compacted_candidates`
+records the pinned paths and hashes of excerpts omitted from the model input.
 The CLI exits with 0 for a complete report, 2 for a degraded report that must be
 inspected, and 1 for invalid input or configuration. A degraded report can retain
 useful findings; an empty report with partial coverage is not an all-clear.
@@ -218,9 +221,25 @@ counts both investigation and review calls, and the result includes the lookups
 and investigation usage. The checkout must have the relevant Git objects locally.
 Go investigations can specify `receiver` and a method name as `term` to look
 up a declaration on that receiver type.
+
+For whole-patch reviews, `--trace-workflows` guides the investigation through
+the producer and consumer of changed state. A source search also returns a
+bounded excerpt from the other pinned revision. This can help verify which
+version of a value reaches a worker, an external dependency or a later
+lifecycle step. The flag uses the existing investigation call budget.
+
+Use `--typeorm-archive PATH` with a local TypeORM npm release to check changed
+explicit column types against that release's PostgreSQL driver. Marshal matches
+the direct dependency and archive integrity in the pinned lockfile, including
+pnpm v9 workspace catalogs. The report records which review group received the
+evidence. Verify PostgreSQL entity registration when assessing startup impact.
 Use `review-git --value-fixtures fixtures.json` to include paired runtime results.
 The fixture file uses the same format as `review-api --value-fixtures` and must use
 the resolved base and head commit IDs and the digest of the full Git diff.
+When grouped review cannot fit all fixture observations within the request or
+call budget, it preserves patch coverage and prioritizes regressions and fixes
+in model requests. The report keeps all local check results and lists
+`omitted_check_ids` for groups with reduced observation coverage.
 Add `--dependency-source PACKAGE=CHECKOUT` for a reusable local source checkout
 with release tags. Marshal compares newly required named Python imports against
 exact pins it finds in tracked build YAML. Model investigations can also search
@@ -228,6 +247,12 @@ the supplied tagged releases. Available tags describe source access and do not
 imply that a project deploys each version.
 Cross-repository checks also run when `--split-large-patch` groups a large diff.
 Dependency candidates and their pinned source are routed to relevant changed files.
+Grouped planning can retain dependency evidence when large runtime observations
+must be reduced in the model request.
+If a supported compact dependency excerpt preserves more verified regressions,
+Marshal sends the structured candidate and records the omitted excerpts.
+Both whole-patch and grouped planning can compact an earlier dependency's
+excerpts to fit another structured candidate.
 When evidence cannot fit the character or call budget, it is listed under
 `cross_repository.omitted_candidates`; the review is degraded rather than silently
 claiming full coverage. Ordinary reviews report the same coverage information.
@@ -235,6 +260,12 @@ claiming full coverage. Ordinary reviews report the same coverage information.
 For JavaScript and TypeScript, install `pip install -e '.[javascript]'` and supply
 the npm package name as its source alias, for example
 `--dependency-source @example/sdk=/path/to/sdk-source`.
+For changed npm lock entries or manifest ranges checked through that source, Marshal can include
+the owning manifest's declared range and whether the locked version satisfies
+it. These checks cover stable versions and the supported exact, wildcard,
+caret and tilde declarations. The report records prompt delivery by unit.
+For a stale importer with a supported recorded range, the report identifies
+both declarations and compares the pinned version to the live manifest.
 Marshal checks added static named/default imports and unchanged consumers affected
 by a dependency pin change. Configuration changes include consumers under the
 changed configuration directory. Large scans narrow the file list to quoted
@@ -245,15 +276,66 @@ nested workspace installations. Supported locked ranges are exact versions, full
 three-component `^`/`~` ranges and `*`, with conservative prerelease handling.
 The provider checkout must contain the matching release tag and a root
 `package.json` with the same package name and version.
+For lockfile-only changes, the finding evidence cites the selected dependency's
+version line. It can cite an existing version when an installation is removed
+and resolution falls back to that version.
+Grouped reviews send dependency candidates and their anchored excerpts to groups
+that show the cited line. An anchor outside the displayed diff uses file scope.
+Anchored dependency evidence is budgeted separately by dependency and location,
+so a large excerpt can be omitted while other evidence from the lockfile is sent.
 
 The JS/TS check models Node ESM runtime exports: literal entries and subpaths,
-`import`/`default` conditions, and bounded relative named/star re-export graphs.
+ordered nested `node`/`import`/`default` conditions, and bounded relative
+named/star re-export graphs. An unmatched nested branch falls back to later
+conditions. A selected `null` branch blocks resolution.
+Export target arrays try alternatives in order during target selection. Once
+a path is selected, its file and exports are checked without trying a later
+target. Empty or exhausted targets preserve their blocking outcome.
+`blocked_package_export` records the blocking package.json line, subpath and
+condition chain. A top-level `exports: null` uses legacy entry resolution.
+Exact subpath mappings take precedence over single-star patterns. Among
+matching patterns, Node prefers the longest prefix before the star and then
+the longest full key. A missing mapping or an unmatched condition is recorded
+with its own reason in `blocked_package_export`.
+Each module in a re-export graph is parsed once per selected release and entry.
+Source scanning uses its own per-file byte limit, independently of the model
+input budget.
+For local named export clauses, the scan checks module-scoped bindings.
+`export_binding_failure` identifies the undeclared binding and the source line
+that prevents the provider module from linking.
+For named re-exports, the same record includes the resolved `target_path` when
+the requested member is absent from the target's checked exports.
+`module_path_failure` records a relative re-export or static import target
+absent from the pinned Git tree. The static import check covers explicit JS
+paths in the scanned modules, including side-effect imports. Missing Git
+objects and paths through symlinks remain coverage gaps. The installed artifact
+may supply files generated during packaging.
+If a Git review reports `missing_entry` or `archive_imports`, run
+`review-package-entry REPORT ARCHIVE` with a local npm tarball. Marshal records
+`archive_imports` when reviewed imports select a new or changed npm lock digest.
+The command matches the nominated archive's package name and version, resolves
+the entry using its manifest, and records the result with the archive SHA-256.
+When the report records requested members, the command also checks their
+supported static Node ESM exports and records any known linking failure.
+When the selected npm lock entry includes `integrity`, Marshal checks the exact
+tarball bytes against the strongest supported digest listed in that entry
+(SHA-256, SHA-384, or SHA-512). A mismatch or unsupported integrity record
+leaves the entry and export checks unavailable. Without a lock digest, the
+result describes only the nominated tarball.
+The original review report stays intact.
+For supported relative ESM targets, the scan also checks requested named and
+default members. `import_binding_failure` records the target and local alias.
+The scan resolves these references after computing exports, so ordinary import
+cycles can reuse a known export surface. CommonJS imports retain path checks.
+`ambiguous_export` records distinct bindings exposed under one name through
+star exports. Forwarding paths to the same binding agree, and explicit exports
+take precedence. The report identifies the affected named reference.
 Type-only imports are excluded. Published entry files must exist in the selected
 Git tree; Marshal does not build or execute dependency code to obtain them.
 The `cross_repository` report lists selected versions, source commits, checks,
 and explicit gaps. Missing parsers, source objects, unsupported resolution and
 budget omissions make configured coverage partial and the review degraded.
-CommonJS, browser-specific conditions, export patterns, pnpm/Bun lockfiles,
+CommonJS, browser-specific conditions, pnpm/Bun lockfiles,
 provider monorepo package discovery, automatic repository downloads and installed
 npm artifact verification remain outside this check's scope. Local Git source is
 evidence of that source revision, not proof that an npm artifact is identical.
@@ -275,8 +357,9 @@ When a related unchanged Python module reads the same flags, its pinned
 source and the two defaults are included as `static_option_candidates`.
 
 Use `--split-large-patch` to review a Git diff that exceeds the single-request
-character limit. Marshal keeps whole hunks, separates implementation and support
-files when the call budget allows, and reports the number of completed groups.
+character limit. Marshal keeps a file's hunks together when the character and
+call budgets allow. It separates implementation and support files when possible
+and reports the number of completed groups.
 Paired runtime evidence counts toward the character limit and follows its tagged
 files into the review groups.
 This path uses the diff in each group as its source. A failed group produces
@@ -298,19 +381,41 @@ their transport recovery share the earlier deadline.
 For host-observed runtime evidence, use `--check-stdlib` or
 `--check-native-contracts`. The standard-library option includes
 `io.TextIOWrapper` observations for closing, releasing, or detaching a wrapper
-over another stream's buffer. The native option also supplies standalone
+over another stream's buffer. It also traces matching CPython worker-recycle
+dispatch when a stale idle permit can suppress replacement and records
+verified direct-replacement repairs. The native option also supplies standalone
 YAML indentation measurements for matching changes to Rust literal block writers.
 It supplies Go decimal round-trip measurements when changed float formatting
 feeds a text unmarshaling callback.
 It also identifies matching Go value-map lookups that pass the address of a
 local struct field, supplies an independent mutation control, and shows
 recognized writebacks to the matching key in the current or base source.
+It traces early close through the Go in-process store adapter when a matching
+proxy cancellation leaves an `iter.Pull2` producer suspended. It also traces
+matching bucket merges whose row limit can bypass reader cleanup.
 For matching TypeScript Promise trackers, it can trace Set registration and
 cleanup identities through a newly constructed local import.
 For matching TypeScript module walks with a Vite 7.3.1 dependency declaration,
 it can attach measured pending-transform reuse and shared-leaf controls.
 It includes pinned parameter order at recognized Rust constructor calls that
 reverse adjacent arguments with the same declared type.
+For a recognized Polars slice call with an early length cap, it compares
+row counts using the pinned bounds helper. Supported caps include
+`usize::min`, length methods with a pinned `usize` field, and absolute
+`std::cmp::min` or `core::cmp::min` calls. When the optimizer, executor
+and sorting branch match, the report also locates the public tail path.
+The slice check follows a short chain of immutable length bindings within
+the same branch and reports where the forwarded length was capped.
+For matching .NET configuration code, it traces the JSON empty-array
+marker into the reflection binder and records the affected interface or
+matching repair.
+It also checks the generated `.NET GetValue` guard against the pinned
+emitter and generated baselines, with structured outcomes for matching
+repairs that restore parsing of explicitly empty values.
+For a matching reflection `byte[]` branch, it records how repeated
+binding changes existing bytes and distinguishes empty from missing input.
+For matching .NET GetValue emission rules, it checks the pinned generated
+baselines for empty-string handling and records null-only guard repairs.
 With a supplied tagged dependency checkout, it can also show PHP trait methods
 shared with a newly declared project method and direct trait imports of that method.
 For PHP formatting loops, it can trace a newly added prefix recount to the
@@ -320,6 +425,11 @@ replace false-valued children with `None`.
 It also supplies pandas label-alignment measurements at recognized
 `DataFrame.update` call sites. Whole-patch review can include a pinned
 cross-file call to the enclosing function when it resolves the import.
+For matching pandas `read_fwf` changes, it traces explicit-width
+projections through the parser dispatch and reports the selected-name
+check and its downstream invalid-count control.
+It also tracks the default `'infer'` value up to the parser's width inference
+and records early validation that counts the placeholder's characters.
 For Python and Cython validation, it supplies measured NumPy behavior when
 a changed finiteness check reads the input after a recognized float64 conversion.
 For matching NumPy binary-membership checks on Series, it includes measured
@@ -507,6 +617,19 @@ This field stays in the local evidence and report. The impact option
 prioritizes consequential fixtures and model findings, including when a
 model lens omits a verified check.
 
+Add `--explain-measured-regressions` to `review-api --evidence-bundle` to spend one
+additional model call explaining fixtures that pass on base and fail on head.
+Each accepted finding cites a changed location and includes the exact fixture input
+and both recorded outcomes in `measured_evidence`. The ordinary review lenses also run.
+If the model cannot explain a fixture, its measured result remains available in
+`verified_regressions`.
+
+Add `--recheck-empty` to compare reachable branches and state changes after an empty
+report. This spends one additional model call, plus a verification call if the
+follow-up proposes severe findings. Severe drafts without confirmation stay in
+`empty_review_recheck.unconfirmed_severe` for inspection. The report records both
+calls' status and token usage.
+
 Use `review-api change.diff --observations observations.json` to include local execution
 results in the model input. The file contains `patch_sha256` (SHA-256 of the supplied diff),
 `base_revision`, `head_revision`, and an `observations` array. Give each entry the same
@@ -519,7 +642,7 @@ Each observation can include `"paths":["path/in/repo.py"]`. With file or hunk sc
 sends that row only to units containing one of its paths. Omit the field for a row relevant to
 every unit. Use exact repository-relative paths from the diff, including either name of a
 rename. The report includes the observation count and context digest for each unit when paths
-are supplied.
+are supplied. A unit with linked checks also lists their IDs.
 An observation with one path can also set `head_line` to a line shown in that file's
 head-side patch. Marshal sends it only to the units that show that line.
 
@@ -543,6 +666,13 @@ An observation can include a `check_id` from `--checks` when the check exercised
 fixture. Marshal sends its comparable base/head statuses and change classification alongside
 that row. It uses the statuses to ask the model to distinguish a repaired failure from a
 failure on head. The check's evidence text stays in the local report.
+The `verified_controls` report field retains the input and both recorded
+outcomes for linked checks that pass on head, including checks for repaired behavior.
+`review-control-references REPORT DECISIONS` checks references in an advisory JSON
+object with a `findings` array. Each entry contains the finding `key`, a `decision`
+of `keep` or `refuted`, a `reason`, and an optional `check_id`. A valid reference
+identifies a passing check supplied to the finding's review unit. Confirm that
+the control exercised the claimed trigger before using it to assess a finding.
 
 Use `review-api change.diff --value-fixtures fixtures.json` when the test runner can
 produce both outcomes together. The file contains `patch_sha256`, `base_revision`,
@@ -552,6 +682,10 @@ Marshal evaluates the check and links the same recorded outcomes to its result. 
 whose outcomes are incomparable stay in the local report. Additional evidence files can
 still be supplied with `--checks`. Python callers can use `build_value_fixture_evidence`
 from `marshal_core.review_value_fixtures`.
+
+Optional `base_details` and `head_details` objects attach observations from the same
+fixture runs, such as diagnostics, output shape, or a state trace. The `check` field
+continues to determine the pass/fail comparison.
 
 Direct fixtures and linked `--checks` with `--observations` also retain verified
 failures in the same `verified_*` report fields when present.
@@ -607,6 +741,16 @@ python -m marshal_core.cli checks-junit change.diff \
 
 Tests are paired by classname and name. Missing, skipped and setup-error cases are reported as
 incomparable. Run each CI matrix separately if its reports reuse the same test names.
+
+Add `--evidence-bundle REPOSITORY` to emit a bundle for `review-api --evidence-bundle`.
+The bundle links comparable changed verdicts and persistent failures to their test names
+and diagnostics. If all comparable tests passed, it includes a passing control.
+The complete set of checks is included in either format.
+
+With an evidence bundle, use `--test-checkout CHECKOUT --test-side base` or
+`--test-side head` to attach Python test definitions from the revision that supplied
+the tests for both runs. Use resolved commit IDs for the two revisions. Marshal
+locates definitions by JUnit classname and test name in the tracked tree.
 
 Pass `--base-not-applicable checks.json` to declare checks for capabilities unavailable on base.
 The file contains an array of objects with `classname`, `name` and `reason`. `classname` may be

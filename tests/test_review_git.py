@@ -103,7 +103,8 @@ def test_git_cli_uses_paired_fixtures_in_investigation_and_final_review(tmp_path
         "base_revision": git("rev-parse", "HEAD^").strip(),
         "head_revision": git("rev-parse", "HEAD").strip(),
         "definition_sha256": "a" * 64,
-        "fixtures": [{"input": {"value": "0"}, "paths": ["example.py"], "impact": "wrong_result", "check": {
+        "fixtures": [{"input": {"value": "0"}, "paths": ["example.py"], "impact": "wrong_result",
+                      "base_details": {"serialized": "0"}, "head_details": {"serialized": 0}, "check": {
             "id": "typed-value", "title": "Zero remains a string", "expected": "0",
             "base": {"status": "observed", "value": "0"}, "head": {"status": "observed", "value": 0},
         }}],
@@ -129,6 +130,12 @@ def test_git_cli_uses_paired_fixtures_in_investigation_and_final_review(tmp_path
     check, = result["verified_regressions"]
     assert check["check_id"] == "typed-value" and check["impact"] == "wrong_result"
     assert len(prompts) == 2 and all('"comparison": "regression"' in prompt for prompt in prompts)
+    assert all("Preserve the observed entry point" in prompt for prompt in prompts)
+    assert all("Use passing fixtures to bound the trigger and impact" in prompt for prompt in prompts)
+    assert all('"recorded_details": {"base": {"serialized": "0"}, "head": {"serialized": 0}}' in prompt
+               for prompt in prompts)
+    assert check["base"] == {"status": "observed", "value": "0"}
+    assert check["recorded_details"]["head"] == {"serialized": 0}
     assert "Pinned head source local@" in prompts[1]
     payload["head_revision"] = "different"
     fixtures.write_text(json.dumps(payload))
